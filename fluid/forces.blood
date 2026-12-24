@@ -1,0 +1,193 @@
+// Metres, seconds, z up. s points down the hall, toward the camera.
+// Kernel exports use the Blood slice ABI so a host can own all storage.
+namespace deluge
+
+@inline(always)
+priv fn cap(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+priv fn ease(x: f32) -> f32 {
+    let a = cap(x, 0.0, 1.0)
+    return a * a * (3.0 - 2.0 * a)
+}
+
+// Fast, continuous periodic forcing. One cycle per unit.
+priv fn pulse(phase: f32) -> f32 {
+    let offset = phase + 256.0
+    let base = offset.to_u64()
+    let x = offset - base.to_f32()
+    let t = 4.0 * x - 2.0
+    if t < 0.0 {
+        return -t * (t + 2.0)
+    }
+    return t * (t - 2.0)
+}
+
+// Park-Miller stream. All products fit checked u64 arithmetic.
+priv fn advance(a: u64) -> u64 {
+    return (a * 48271) % 2147483647
+}
+
+priv fn uniform(a: u64) -> f32 {
+    return a.to_f32() * 0.0000000004656612873
+}
+
+// A single telescoping panel uncovers the left jamb. Right lift stays shut.
+priv fn gate(t: f32) -> f32 {
+    return 0.498 * ease(t / 0.337)
+}
+
+@export("deluge_gate")
+pub fn gate_width(t: f32) -> f32 {
+    return gate(t)
+}
+
+// Pressure outlets at the reservoir / set interface. The tank pressure
+// determines speed via the squared velocity head. A short induction delay
+// lets the low wall returns arrive behind the first leak. The moving panel
+// and the two hidden returns all feed the SAME projection solve.
+//
+// Inlet phase is integrated per stratum. Keep fractional particles between
+// substeps so the flow rate stays independent of both dt and resolution.
+@export("deluge_emit")
+pub fn emit(mut pts: [f32], mut phase: [f32], mut flow: [f32], n: u64, seed: u64, sx: u64, sz: u64, h: f32, t: f32, dt: f32, control: [f32]) -> u64 {
+    let m = n
+    let dx = 0.5 * h
+    let opening = gate(t)
+    let a = advance(71 + seed)
+    let len = sx * 2
+    let fade = 1.0 - 0.45 * ease((t - 0.33) / 0.93)
+    let wide = 1.0 - ease((t - 0.38) / 0.32)
+    for k in 0..sz * 2 {
+        let z = (k.to_f32() + 0.5) * dx
+        if z > 2.105 {
+            break
+        }
+        for i in 0..len {
+            let x = (i.to_f32() + 0.5 - sx.to_f32()) * dx
+            let ax = x
+            if ax < 0.0 {
+                ax = -ax
+            }
+            if ax > 2.13 {
+                continue
+            }
+            let head: f32 = 0.0
+            let side: f32 = 0.0
+            let up: f32 = 0.0
+            let swirl = pulse(1.42 * z + 2.1 * x - 3.4 * t) + 0.45 * pulse(7.3 * x - 4.9 * z + 8.1 * t)
+            let strip = control[1] * wide * ease((t - 0.056) / 0.048)
+            // Early shallow sheet across the sill.
+            if z < strip * (1.0 + 0.14 * swirl) {
+                head = (8.15 + 0.14 * swirl + 0.14 * pulse(x + 3.0 * t)) * control[0]
+                up = 0.016 + 0.071 * swirl
+                side = 0.11 * swirl
+                if ax > 0.44 {
+                    side -= x * 0.19
+                }
+            }
+            // Flanking corridors hidden behind the two returns.
+            if ax > 1.563 {
+                let delay: f32 = 0.045
+                if x > 0.0 {
+                    delay = 0.098
+                }
+                let life = ease((t - delay) / 0.087) * (1.0 - ease((t - 0.33) / 0.32))
+                let lip = control[2] * (1.0 + 0.19 * swirl) * life
+                if x > 0.0 {
+                    lip *= 0.94
+                }
+                if z < lip {
+                    head = control[3] * (1.0 + 0.07 * swirl - 0.12 * z) * (0.82 + 0.18 * life)
+                    if x > 0.0 {
+                        head *= 0.94
+                    }
+                    // The inside of each return turns part of the surge up,
+                    // clearing the step and striking the radiator farther on.
+                    let kick = ease((z - 0.089) / 0.19) * (1.0 - ease((t - 0.215) / 0.148))
+                    let wall = ease((ax - 1.62) / 0.33)
+                    let deflect = 0.63 + 0.29 * wall + 0.16 * swirl
+                    up = 0.17 + 0.59 * swirl + 0.58 * z + 5.48 * kick * deflect
+                    side = 0.59 * swirl - 0.72 * kick * x - 0.49 * x * wall
+                    if x > 0.0 {
+                        side += (0.22 - 0.77 * wall) * kick
+                        up += 0.36 * kick
+                    } else {
+                        up += 1.24 * kick
+                    }
+                }
+            }
+            // Inside the lift the hydrostatic velocity profile is approximated
+            // by the first terms of sqrt(2 g (H-z)), then the head decays.
+            let rip = ease((t - 0.161 + 0.047 * swirl) / 0.34)
+            let height = (2.094 - 1.30 * rip) * (0.18 + 0.82 * ease((t - 0.026 + 0.016 * swirl) / 0.083))
+            if x > -1.619 && x < -1.619 + opening && z < height {
+                let core = ease(t / 0.16)
+                head = control[4] * (1.0 - 0.164 * z - 0.023 * z * z) * fade
+                head += swirl * 0.62
+                let turning = ease((z - 1.06) / 0.82) * (1.0 - ease((t - 0.22) / 0.076))
+                side = -control[5] + 1.34 * pulse(0.56 * z + 3.3 * t) + 0.73 * swirl
+                side += 3.44 * turning * ease((x + 1.59) / 0.128)
+                // Deflection under the top track. A small part of the
+                // advancing edge fans across the face of the second leaf.
+                let arc = ease((z - 1.54) / 0.34) * ease((x + 1.635) / 0.060)
+                let curl = arc * (1.0 - ease((t - 0.165) / 0.08))
+                let sweep = 1.0 - ease((t - 0.062) / 0.102)
+                side += 8.72 * sweep * (1.0 - ease(z / 1.77))
+                side += 1.45 * curl
+                head += 1.86 * curl
+                up = (0.15 + 0.21 * z) * core + 0.79 * swirl + 0.67 * turning
+                if z > 1.9 {
+                    up *= 0.12
+                }
+                // The high lip breaks intermittently into a thin fast sheet.
+                let fan = ease((z - 1.72) / 0.22) * ease((t - 0.108) / 0.056) * (1.0 - ease((t - 0.208) / 0.068))
+                side += (2.66 + 1.12 * swirl) * fan
+                up += 2.62 * curl + 1.86 * fan
+                // Thin streams separate around the leading edge.
+                let spur = ease((t - 0.048) / 0.037) * (1.0 - ease((t - 0.149) / 0.095))
+                side += 1.22 * pulse(2.4 * z - 7.61 * t) * spur
+                up += 0.86 * pulse(9.62 * x + 7.9 * t) * spur
+                if z > 1.985 {
+                    side += 0.9 * fan
+                }
+            }
+            if head < 0.2 {
+                continue
+            }
+            let col = i + k * len
+            let face = i / 2 + (k / 2) * sx
+            flow[face] += head * 0.25
+            let count = phase[col] + head * dt / dx
+            let copies = count.to_u64()
+            phase[col] = count - copies.to_f32()
+            for j in 0..copies {
+                let p = 7 * m
+                if p + 6 >= pts.len() {
+                    return m + 1
+                }
+                a = advance(a)
+                pts[p] = x + dx * (uniform(a) - 0.5) * 0.68
+                a = advance(a)
+                pts[p + 1] = (phase[col] + j.to_f32()) * dx + 0.0001
+                pts[p + 2] = z + dx * (uniform(a) - 0.5) * 0.68
+                a = advance(a)
+                pts[p + 3] = side + (uniform(a) - 0.5) * 0.54
+                a = advance(a)
+                pts[p + 4] = head + (uniform(a) - 0.5) * 0.46
+                a = advance(a)
+                pts[p + 5] = up + (uniform(a) - 0.5) * 0.5
+                pts[p + 6] = m.to_f32()
+                m += 1
+            }
+        }
+    }
+    return m
+}

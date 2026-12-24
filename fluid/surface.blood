@@ -1,0 +1,200 @@
+// Surface reconstruction in units of one simulation cell h. Raw particle
+// positions have a positive guard band of at least 4h on every side.
+namespace deluge
+
+@inline(always)
+priv fn bucket(x: f32, s: f32, z: f32, row: u64, slab: u64, inv: f32) -> u64 {
+    return (x * inv).to_u64() + row * (s * inv).to_u64() + slab * (z * inv).to_u64()
+}
+
+// Stable counting sort. Packed ranges avoid linked-list random reads while
+// retaining the source index for persistent spray, attributes and velocity.
+@export("deluge_bins")
+pub fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32], row: u64, slab: u64, inv: f32) {
+    let n = points.len() / 3
+    for i in 0..n {
+        let p = 3 * i
+        let b = bucket(points[p], points[p + 1], points[p + 2], row, slab, inv)
+        start[b] += 1
+    }
+    let total: u32 = 0
+    for end in mut start {
+        total += end
+        end = total
+    }
+    for i in 0..n {
+        let source = n - i - 1
+        let p = 3 * source
+        let b = bucket(points[p], points[p + 1], points[p + 2], row, slab, inv)
+        start[b] -= 1
+        let dest = start[b].to_u64()
+        let q = 3 * dest
+        ordered[q] = points[p]
+        ordered[q + 1] = points[p + 1]
+        ordered[q + 2] = points[p + 2]
+        ids[dest] = source.to_u32()
+    }
+}
+
+// The weighted neighbourhood covariance follows the local flow sheet. We
+// regularize before inversion instead of diagonalizing each small matrix.
+// det(metric) = 1 preserves kernel volume under anisotropic stretching.
+@export("deluge_density")
+pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], row: u64, slab: u64, inv: f32, nx: u64, plane: u64, voxels: f32, radius: f32, mean: f32, floor_z: f32) {
+    let inv2 = inv * inv
+    let support = radius * voxels
+    let r2 = support * support
+    for a in 0..ids.len() {
+        let p = 3 * a
+        let x = ordered[p]
+        let y = ordered[p + 1]
+        let z = ordered[p + 2]
+        let b = bucket(x, y, z, row, slab, inv) - 1 - row - slab
+        let w: f32 = 0.0
+        let mx: f32 = 0.0
+        let my: f32 = 0.0
+        let mz: f32 = 0.0
+        let xx: f32 = 0.0
+        let yy: f32 = 0.0
+        let zz: f32 = 0.0
+        let xy: f32 = 0.0
+        let xz: f32 = 0.0
+        let yz: f32 = 0.0
+        // Three adjacent x bins are a contiguous run.
+        for k in 0..3u64 {
+            for j in 0..3u64 {
+                let bin = b + slab * k + row * j
+                for other in start[bin].to_u64()..start[bin + 3].to_u64() {
+                    let o = 3 * other
+                    let dx = ordered[o] - x
+                    let dy = ordered[o + 1] - y
+                    let dz = ordered[o + 2] - z
+                    let q = 1.0 - (dx * dx + dy * dy + dz * dz) * inv2
+                    if q <= 0.0 {
+                        continue
+                    }
+                    let t = q * q
+                    let tx = t * dx
+                    let ty = t * dy
+                    let tz = t * dz
+                    w += t
+                    mx += tx
+                    my += ty
+                    mz += tz
+                    xx += tx * dx
+                    yy += ty * dy
+                    zz += tz * dz
+                    xy += tx * dy
+                    xz += tx * dz
+                    yz += ty * dz
+                }
+            }
+        }
+        weight[ids[a].to_u64()] = w
+        // Disconnected markers are rendered as separate moving droplets.
+        if w < 1.29 {
+            continue
+        }
+        let scale = 1.0 / w
+        mx *= scale
+        my *= scale
+        mz *= scale
+        xx = xx * scale - mx * mx
+        yy = yy * scale - my * my
+        zz = zz * scale - mz * mz
+        xy = xy * scale - mx * my
+        xz = xz * scale - mx * mz
+        yz = yz * scale - my * mz
+        let reg = 0.019 + 0.088 * (xx + yy + zz)
+        xx += reg
+        yy += reg
+        zz += reg
+        let a11 = yy * zz - yz * yz
+        let a22 = xx * zz - xz * xz
+        let a33 = xx * yy - xy * xy
+        let a12 = xz * yz - xy * zz
+        let a13 = xy * yz - xz * yy
+        let a23 = xy * xz - yz * xx
+        let det = xx * a11 + xy * a12 + xz * a13
+        let norm = std.f32.cbrt(det)
+        let factor = norm / (r2 * det)
+        let ax = a11 * factor
+        let ay = a22 * factor
+        let az = a33 * factor
+        let axy = 2.0 * a12 * factor
+        let axz = 2.0 * a13 * factor
+        let ayz = 2.0 * a23 * factor
+        let rx = std.f32.sqrt(r2 * xx / norm)
+        let ry = std.f32.sqrt(r2 * yy / norm)
+        let rz = std.f32.sqrt(r2 * zz / norm)
+        let cx = (x + mean * mx) * voxels
+        let cy = (y + mean * my) * voxels
+        let cz = (z + mean * mz) * voxels
+        // Bridge the wetting film at the foot of the wave. Amplify sparse
+        // sheet contributions gradually so the rim does not pop on/off.
+        let gain = 1.0 + 0.51 * (1.0 - ease((w - 1.35) / 5.6))
+        if z - floor_z < 0.48 {
+            gain *= 1.25
+        }
+        for k in (cz - rz).to_u64() + 1..(cz + rz).to_u64() + 1 {
+            let dz = k.to_f32() - cz
+            let base = 1.0 - az * dz * dz
+            for j in (cy - ry).to_u64() + 1..(cy + ry).to_u64() + 1 {
+                let dy = j.to_f32() - cy
+                let offset = k * plane + j * nx
+                let c = base - (ay * dy + ayz * dz) * dy
+                let line = axy * dy + axz * dz
+                for i in (cx - rx).to_u64() + 1..(cx + rx).to_u64() + 1 {
+                    let dx = i.to_f32() - cx
+                    let falloff = c - (ax * dx + line) * dx
+                    if falloff > 0.0 {
+                        field[offset + i] += gain * falloff * falloff * falloff
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Smooth the velocities in a compact neighbourhood of each surface vertex.
+// Use physical coordinates in the hash, Blender axes in the result.
+@export("deluge_velocities")
+pub fn velocities(ordered: [f32], start: [u32], ids: [u32], velocity: [f32], verts: [f32], mut result: [f32], row: u64, slab: u64, inv: f32) {
+    let inv2 = inv * inv
+    for a in 0..verts.len() / 3 {
+        let p = 3 * a
+        let x = verts[p]
+        let y = verts[p + 1]
+        let z = verts[p + 2]
+        let b = bucket(x, y, z, row, slab, inv) - 1 - row - slab
+        let w: f32 = 0.0
+        let vx: f32 = 0.0
+        let vy: f32 = 0.0
+        let vz: f32 = 0.0
+        for k in 0..3u64 {
+            for j in 0..3u64 {
+                let bin = b + k * slab + j * row
+                for other in start[bin].to_u64()..start[bin + 3].to_u64() {
+                    let o = 3 * other
+                    let dx = ordered[o] - x
+                    let dy = ordered[o + 1] - y
+                    let dz = ordered[o + 2] - z
+                    let q = 1.0 - (dx * dx + dy * dy + dz * dz) * inv2
+                    if q > 0.0 {
+                        let t = q * q * q
+                        let v = 3 * ids[other].to_u64()
+                        w += t
+                        vx += t * velocity[v]
+                        vy += t * velocity[v + 1]
+                        vz += t * velocity[v + 2]
+                    }
+                }
+            }
+        }
+        if w > 0.000001 {
+            result[p] = vx / w
+            result[p + 1] = -vy / w
+            result[p + 2] = vz / w
+        }
+    }
+}

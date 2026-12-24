@@ -1,0 +1,60 @@
+namespace deluge
+
+test "panel travel is monotone and limited by its stop" {
+    assert gate_width(-0.1) == 0.0
+    let last: f32 = 0.0
+    for i in 0..121u64 {
+        let width = gate_width(i.to_f32() / 144.0)
+        assert width >= last
+        assert width <= 0.4981
+        last = width
+    }
+    assert last > 0.4979
+}
+
+test "one pressure cell eliminates divergence and respects a closed face" {
+    let p = Vec.filled<f32>(125, 0.0)
+    let velocity = Vec.filled<f32>(375, 0.0)
+    let mass = Vec.filled<f32>(375, 0.0)
+    let solid = Vec.filled<u8>(125, 0)
+    let wet = Vec.filled<u8>(125, 0)
+    let stencil = Vec.filled<f32>(2, 0.0)
+    let active = Vec.filled<u32>(1, 0)
+    wet[62] = 1
+    solid[61] = 1
+    velocity[189] = 5.0
+    let n = rhs(velocity, mass, solid, wet, mut p, mut stencil, mut active, 5, 25, 0.0)
+    assert n == 1
+    assert active[0] == 62
+    relax(mut p, stencil, active, 5, 25, 1, 1.0)
+    assert p[62] == -1.0
+    project(mut velocity, p, active, solid, 5, 25)
+    assert velocity[186] == 0.0
+    let divergence = velocity[189] - velocity[186] + velocity[202] - velocity[187] + velocity[263] - velocity[188]
+    assert divergence == 0.0
+}
+
+test "inlet reports insufficient capacity without writing beyond it" {
+    let points = Vec.filled<f32>(7, 0.0)
+    let phase = Vec.filled<f32>(80 * 80, 0.0)
+    let flow = Vec.filled<f32>(40 * 40, 0.0)
+    let controls = [1.06f32, 0.111, 0.454, 8.96, 8.90, 2.18]
+    let n = emit(mut points, mut phase, mut flow, 0, 78, 40, 40, 0.1, 0.2, 0.02, controls)
+    assert n == 2
+    assert points[1] > 0.0
+}
+
+test "a lone marker belongs to spray, not the continuous surface" {
+    let q = [6.0f32, 6.0, 6.0]
+    let sorted = Vec.filled<f32>(3, 0.0)
+    let start = Vec.filled<u32>(1001, 0)
+    let ids = Vec.filled<u32>(1, 0)
+    bins(q, mut start, mut sorted, mut ids, 10, 100, 0.8)
+    assert start[444] == 0
+    assert start[445] == 1
+    let weight = Vec.filled<f32>(1, 0.0)
+    let field = Vec.filled<f32>(1000, 0.0)
+    density(sorted, start, ids, mut weight, mut field, 10, 100, 0.8, 10, 100, 1.0, 1.0, 0.5, 4.0)
+    assert weight[0] == 1.0
+    assert field[666] == 0.0
+}

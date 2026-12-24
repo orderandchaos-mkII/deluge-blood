@@ -1,0 +1,4 @@
+Package {
+    name: "deluge"
+    ffi: Ffi { symbols: ["deluge_*"] }
+}

@@ -1,0 +1,15 @@
+#!/bin/bash
+# Blood 0.0.22 emits an inline stack-probe request. Apple clang 16 treats
+# that string as an external function name on arm64. Use the exact probe
+# emitted by this compiler for an equivalent native C frame on Darwin.
+set -eu
+args=("$@")
+if [[ $# -gt 0 && "${!#}" == *.ll && " $* " == *" --target=arm64-apple-macos"* ]]; then
+    temp=$(mktemp -d "${TMPDIR:-/tmp}/deluge-ir.XXXXXXXX")
+    trap 'rm -f "$temp/module.ll"; rmdir "$temp"' EXIT
+    sed 's/"probe-stack"="inline-asm"/"probe-stack"="__chkstk_darwin"/g' "${!#}" > "$temp/module.ll"
+    args[$#-1]="$temp/module.ll"
+    /usr/bin/clang "${args[@]}"
+else
+    exec /usr/bin/clang "$@"
+fi

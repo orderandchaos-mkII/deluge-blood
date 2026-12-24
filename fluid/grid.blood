@@ -1,0 +1,253 @@
+// Staggered MAC solver. Pressure and cell type at centers. u, v, w are
+// stored on the negative x, s, z faces. Two guard cells surround the set.
+namespace deluge
+
+@inline(always)
+priv fn scatter(mut g: [f32], mut mass: [f32], b: u64, row: u64, slab: u64, u: f32, x: f32, y: f32, z: f32) {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let iz = z.to_u64()
+    let dx = x - ix.to_f32()
+    let dy = y - iy.to_f32()
+    let dz = z - iz.to_f32()
+    let base = ix * 3 + iy * row + iz * slab + b
+    let wz = 1.0 - dz
+    for k in 0..2u64 {
+        let wy = 1.0 - dy
+        for j in 0..2u64 {
+            let q = base + row * j + slab * k
+            let w = wz * wy
+            let r = w * dx
+            let l = w - r
+            mass[q] += l
+            mass[q + 3] += r
+            g[q] += l * u
+            g[q + 3] += r * u
+            wy = dy
+        }
+        wz = dz
+    }
+}
+
+@export("deluge_scatter")
+pub fn deposit(pts: [f32], mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, slab: u64, inv: f32) {
+    let row3 = 3 * nx
+    let slab3 = 3 * slab
+    let half = nx.to_f32() * 0.5
+    let n = pts.len() / 7
+    for a in 0..n {
+        let p = 7 * a
+        let x = pts[p] * inv + half
+        let y = pts[p + 1] * inv + 2.0
+        let z = pts[p + 2] * inv + 2.0
+        let q = x.to_u64() + nx * y.to_u64() + slab * z.to_u64()
+        occupied[q] = 1
+        scatter(mut g, mut mass, 0, row3, slab3, pts[p + 3], x, y - 0.5, z - 0.5)
+        scatter(mut g, mut mass, 1, row3, slab3, pts[p + 4], x - 0.5, y, z - 0.5)
+        scatter(mut g, mut mass, 2, row3, slab3, pts[p + 5], x - 0.5, y - 0.5, z)
+    }
+}
+
+// Keep the unprojected field for FLIP differences. For faces at a solid,
+// substitute the normal speed of that solid (or prescribed boundary flux).
+@export("deluge_faces")
+pub fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f32], nx: u64, slab: u64, dt: f32) {
+    for i in slab..solid.len() {
+        let b = 3 * i
+        let edge = solid[i] == 1
+        let w = mass[b]
+        if w > 0.000001 {
+            old[b] = g[b] / w
+            g[b] = old[b]
+            if edge || solid[i - 1] == 1 {
+                g[b] = 0.0
+            }
+        }
+        w = mass[b + 1]
+        if w > 0.000001 {
+            old[b + 1] = g[b + 1] / w
+            g[b + 1] = old[b + 1]
+            if edge || solid[i - nx] == 1 {
+                g[b + 1] = 0.0
+            }
+        }
+        w = mass[b + 2]
+        if w > 0.000001 {
+            old[b + 2] = g[b + 2] / w
+            g[b + 2] = old[b + 2] - dt * 9.81
+            if edge || solid[i - slab] == 1 {
+                g[b + 2] = 0.0
+            }
+        }
+    }
+    for k in 2..solid.len() / slab - 2 {
+        for x in 2..nx - 2 {
+            let i = k * slab + 2 * nx + x
+            g[3 * i + 1] = inlet[(k - 2) * nx + x]
+        }
+    }
+}
+
+// Gauge pressure in velocity units dt/(rho*h). Dirichlet on the free
+// surface, Neumann against walls. Warm-start in cells that stay wet.
+@export("deluge_rhs")
+pub fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f32], mut stencil: [f32], mut cells: [u32], nx: u64, slab: u64, drift: f32) -> u64 {
+    let n: u64 = 0
+    for i in 0..solid.len() {
+        if occupied[i] == 0 || solid[i] == 1 {
+            pressure[i] = 0.0
+            continue
+        }
+        let b = 3 * i
+        let right = b + 3
+        let top = b + 3 * slab + 2
+        let front = b + 3 * nx + 1
+        let div = g[right] - g[b] + g[front] - g[b + 1] + g[top] - g[b + 2]
+        let closed = solid[i - 1] + solid[i + 1] + solid[i - nx] + solid[i + nx] + solid[i - slab] + solid[i + slab]
+        if closed == 6 {
+            pressure[i] = 0.0
+            continue
+        }
+        let density = (mass[b] + mass[right] + mass[b + 1] + mass[front] + mass[b + 2] + mass[top]) / 48.0
+        let correction = drift * cap(density - 1.045, 0.0, 0.75)
+        stencil[2 * n] = correction - div
+        stencil[2 * n + 1] = 1.0 / (6.0 - closed.to_f32())
+        cells[n] = i.to_u32()
+        n += 1
+    }
+    return n
+}
+
+// Sparse symmetric successive over-relaxation. The alternating order avoids
+// biasing the solution toward a particular end of the hall.
+@export("deluge_relax")
+pub fn relax(mut pressure: [f32], stencil: [f32], cells: [u32], nx: u64, slab: u64, passes: u64, omega: f32) {
+    for pass in 0..passes {
+        let reverse = pass % 2 == 1
+        for a in 0..cells.len() {
+            let j = a
+            if reverse {
+                j = cells.len() - 1 - a
+            }
+            let i = cells[j].to_u64()
+            let lr = pressure[i - 1] + pressure[i + 1]
+            let fb = pressure[i - nx] + pressure[i + nx]
+            let ud = pressure[i - slab] + pressure[i + slab]
+            let target = (lr + fb + ud + stencil[2 * j]) * stencil[2 * j + 1]
+            pressure[i] += omega * (target - pressure[i])
+        }
+    }
+}
+
+// Apply each pressure impulse once to all its non-solid faces.
+@export("deluge_project")
+pub fn project(mut g: [f32], pressure: [f32], cells: [u32], solid: [u8], nx: u64, slab: u64) {
+    for a in 0..cells.len() {
+        let i = cells[a].to_u64()
+        let b = 3 * i
+        let p = pressure[i]
+        if solid[i - 1] == 0 {
+            g[b] -= p
+        }
+        if solid[i + 1] == 0 {
+            g[b + 3] += p
+        }
+        if solid[i - nx] == 0 {
+            g[b + 1] -= p
+        }
+        if solid[i + nx] == 0 {
+            g[b + 3 * nx + 1] += p
+        }
+        if solid[i - slab] == 0 {
+            g[b + 2] -= p
+        }
+        if solid[i + slab] == 0 {
+            g[b + 3 * slab + 2] += p
+        }
+    }
+}
+
+@inline(always)
+priv fn sample_field(g: [f32], b: u64, row: u64, slab: u64, x: f32, y: f32, z: f32) -> f32 {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let iz = z.to_u64()
+    let dx = x - ix.to_f32()
+    let dy = y - iy.to_f32()
+    let dz = z - iz.to_f32()
+    let q = ix * 3 + iy * row + iz * slab + b
+    let l = 1.0 - dx
+    let r = 1.0 - dy
+    let low = (l * g[q] + dx * g[q + 3]) * r + (l * g[q + row] + dx * g[q + row + 3]) * dy
+    let h = q + slab
+    let high = (l * g[h] + dx * g[h + 3]) * r + (l * g[h + row] + dx * g[h + row + 3]) * dy
+    return (1.0 - dz) * low + dz * high
+}
+
+@export("deluge_transport")
+pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32) {
+    let half = nx.to_f32() * 0.5
+    let row3 = nx * 3
+    let slab3 = slab * 3
+    let n = pts.len() / 7
+    let radius = 0.165 / inv
+    for a in 0..n {
+        let p = a * 7
+        let x = pts[p] * inv + half
+        let y = pts[p + 1] * inv + 2.0
+        let z = pts[p + 2] * inv + 2.0
+        let u = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
+        let v = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
+        let w = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
+        let du = pts[p + 3] - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
+        let dv = pts[p + 4] - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
+        let dw = pts[p + 5] - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
+        // Sub-voxel drift at solid boundaries destabilizes thin floor
+        // layers. Use a more PIC-like transfer in that small boundary band.
+        let free = cap((pts[p + 2] - 0.061) * 6.7, 0.0, 1.0)
+        let mix = blend - 0.078 * (1.0 - free)
+        pts[p + 3] = cap(u + mix * du, -16.0, 16.0)
+        pts[p + 4] = cap(v + mix * dv, -16.0, 16.0)
+        pts[p + 5] = cap(w + mix * dw, -16.0, 16.0)
+        // Retain a fraction of the sub-grid residual during transport to
+        // avoid overdamping free sheets. The MAC field supplies the rest.
+        u += advect * free * mix * du
+        v += advect * free * mix * dv
+        w += advect * free * mix * dw
+        // Test face crossings in each direction.
+        let tx = pts[p] + dt * cap(u, -16.0, 16.0)
+        let ty = pts[p + 1] + dt * cap(v, -16.0, 16.0)
+        let tz = pts[p + 2] + dt * cap(w, -16.0, 16.0)
+        let ix = x.to_u64()
+        let iy = y.to_u64()
+        let iz = z.to_u64()
+        let xp = tx * inv + half
+        let yp = ty * inv + 2.0
+        let zp = tz * inv + 2.0
+        let cx = xp.to_u64()
+        let cy = yp.to_u64()
+        let cz = zp.to_u64()
+        if cx != ix && solid[cx + nx * iy + slab * iz] == 1 {
+            tx = (ix.to_f32() - half + cap(xp - ix.to_f32(), 0.025, 0.975)) / inv
+            pts[p + 3] *= -0.16
+            cx = ix
+        }
+        if cy != iy && solid[cx + nx * cy + slab * iz] == 1 {
+            ty = (iy.to_f32() - 2.0 + cap(yp - iy.to_f32(), 0.025, 0.975)) / inv
+            pts[p + 4] *= -0.14
+            cy = iy
+        }
+        if cz != iz && solid[cx + nx * cy + slab * cz] == 1 {
+            tz = (iz.to_f32() - 2.0 + cap(zp - iz.to_f32(), 0.025, 0.975)) / inv
+            pts[p + 5] *= -0.12
+        }
+        if tz < radius {
+            tz = radius
+            pts[p + 3] *= 0.995
+            pts[p + 4] *= 0.995
+        }
+        pts[p] = tx
+        pts[p + 1] = cap(ty, 0.0001, reach)
+        pts[p + 2] = tz
+    }
+}
