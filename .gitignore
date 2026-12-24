@@ -1,0 +1,18 @@
+# Local production media, input archive, baked caches and large renders
+reference/
+output/
+audio/
+.work/
+cache/
+*.abc
+*.blend[1-9]
+
+# User's Blood setup and package caches
+hello/
+install.sh
+.blood/
+
+# Python and macOS
+__pycache__/
+*.py[cod]
+.DS_Store
