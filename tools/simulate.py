@@ -12,7 +12,7 @@ from kernel import Kernels
 ORIGIN = np.array([-2.5,-0.5,-0.5], dtype=np.float32)
 PRECISION = 8000.0
 # Inlet speed factor, sill gap, flank level and speed, jamb speed and bias.
-DEFAULTS = [1.06, 0.111, 0.454, 8.96, 8.90, 2.18]
+DEFAULTS = [1.316, .076, .358, 6.9, 7.36, 1.88]
 
 def read_points(folder, frame):
     data = (Path(folder) / f"{frame:04d}.bin").read_bytes()
@@ -49,7 +49,7 @@ def solid_mask(nx,ny,nz,h):
     return solid
 
 class Simulation:
-    def __init__(self, core, h, rate, passes, control, blend=0.997, advect=0.42):
+    def __init__(self, core, h, rate, passes, control, blend=0.994, advect=0.26):
         self.core, self.h, self.passes = core,h,passes
         self.control, self.blend = np.array(control, dtype=np.float32),blend
         self.rate, self.advect = rate, advect
@@ -132,6 +132,6 @@ if __name__ == "__main__":
     cli.add_argument("--every", type=int, default=1)
     cli.add_argument("--out", default=".work/bake")
     cli.add_argument("--control", type=float, nargs=6, default=DEFAULTS)
-    cli.add_argument("--blend", type=float, default=.997)
-    cli.add_argument("--advect",type=float,default=.42)
+    cli.add_argument("--blend", type=float, default=.994)
+    cli.add_argument("--advect",type=float,default=.26)
     bake(cli.parse_args())

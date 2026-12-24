@@ -198,3 +198,68 @@ pub fn velocities(ordered: [f32], start: [u32], ids: [u32], velocity: [f32], ver
         }
     }
 }
+
+// Integrate density through the shallow runout. In water only a few cells
+// deep, the silhouette of individual markers otherwise dominates the glints.
+@export("deluge_columns")
+pub fn columns(field: [f32], mut depth: [f32], plane: u64, bottom: u64, limit: u64, mass: f32, spacing: f32) {
+    for k in bottom..limit {
+        let start = k * plane
+        for j in 0..plane {
+            depth[j] += spacing * cap(field[start + j] / mass, 0.0, 1.20)
+        }
+    }
+}
+
+// A sliding box sum with zero padding. Three passes approximate a Gaussian.
+@export("deluge_filter")
+pub fn filter_depth(input: [f32], mut output: [f32], rows: u64, cols: u64, stride: u64, step: u64, radius: u64) {
+    let scale = 1.0 / (2 * radius + 1).to_f32()
+    for j in 0..rows {
+        let p = j * step
+        let sum: f32 = 0.0
+        for i in 0..cols + radius {
+            if i < cols {
+                sum += input[p + i * stride]
+            }
+            if i > radius * 2 {
+                sum -= input[p + (i - 1 - radius * 2) * stride]
+            }
+            if i >= radius {
+                output[p + (i - radius) * stride] = sum * scale
+            }
+        }
+    }
+}
+
+// Regularize only the grounded pool, retaining free sheets, splashes near
+// the props, and the breakup against the lens housing. The two wider
+// scales carry the wave and its front. A small raw contribution keeps
+// capillary-sized normal changes under the overhead reflection.
+@export("deluge_runout")
+pub fn runout(mut field: [f32], depth: [f32], mid: [f32], low: [f32], nx: u64, plane: u64, limit: u64, x0: f32, s0: f32, spacing: f32, iso: f32, strength: f32) {
+    for i in 0..plane {
+        let x = (i % nx).to_f32() * spacing + x0
+        let s = (i / nx).to_f32() * spacing + s0
+        let bank = ease((x + 1.36) / 0.54) * (1.0 - ease((x - 0.94) / 0.48))
+        let hall = ease((s - 0.33) / 0.76) * (1.0 - ease((s - 5.57) / 0.68))
+        let grounded = ease((mid[i] - 0.003) / 0.022)
+        let shallow = 1.0 - ease((low[i] - 0.296) / 0.14)
+        let amount = strength * bank * hall * grounded * shallow
+        if amount < 0.0001 {
+            continue
+        }
+        let d = 0.78 * low[i] + 0.156 * mid[i] + 0.064 * depth[i]
+        let crest = cap(d, 0.002, 0.503)
+        for k in 0..limit {
+            let z = k.to_f32() * spacing + s0
+            if z < -0.015 {
+                continue
+            }
+            let w = amount * (1.0 - ease((z - 0.469) / 0.17))
+            let c = cap(1.0 + (crest - z) / (1.60 * spacing),0.0,2.0)
+            let j = i + k * plane
+            field[j] += (c * iso - field[j]) * w
+        }
+    }
+}

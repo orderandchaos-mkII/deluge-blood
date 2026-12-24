@@ -1,0 +1,175 @@
+// Wall contact, oblique splash footprints and persistent run-off.
+// A strip is [x0,s0, tangent_x,tangent_s, normal_x,normal_s, length,u0].
+// The normal points into the room. World and unfolded coordinates use metres.
+namespace deluge
+
+@export("deluge_contacts")
+pub fn contacts(points: [f32], previous: [f32], panels: [f32], mut touched: [u8], mut events: [f32], h: f32, rate: f32, last: f32, ceiling: f32) -> u64 {
+    let n: u64 = 0
+    let reach = 0.94 * h
+    for a in 0..previous.len() / 3 {
+        let i = 3 * a
+        let x = points[i]
+        let s = points[i + 1]
+        let z = points[i + 2]
+        if s > last + h || z < 0.003 || z > ceiling || (x > -1.71 && x < 1.71 && s > reach) {
+            continue
+        }
+        for wall in 0..panels.len() / 8 {
+            let p = 8 * wall
+            let label = (wall + 1).to_u8()
+            if touched[a] == label {
+                continue
+            }
+            let dx = x - panels[p]
+            let ds = s - panels[p + 1]
+            let nx = panels[p + 4]
+            let ns = panels[p + 5]
+            let d = dx * nx + ds * ns
+            if d < -0.58 * h || d > reach {
+                continue
+            }
+            let tx = panels[p + 2]
+            let ts = panels[p + 3]
+            let along = dx * tx + ds * ts
+            if along < -0.25 * h || along > panels[p + 6] + 0.25 * h {
+                continue
+            }
+            let u = (x - previous[i]) * rate
+            let v = (s - previous[i + 1]) * rate
+            let normal_speed = -u * nx - v * ns
+            // New markers leave the sill. Only returning fluid can mark it.
+            if normal_speed < 0.018 {
+                continue
+            }
+            let e = 7 * n
+            if e + 6 >= events.len() {
+                return n + 1
+            }
+            touched[a] = label
+            events[e] = panels[p + 7] + along
+            events[e + 1] = z
+            events[e + 2] = normal_speed
+            events[e + 3] = u * tx + v * ts
+            events[e + 4] = (z - previous[i + 2]) * rate
+            events[e + 5] = a.to_f32()
+            events[e + 6] = wall.to_f32()
+            n += 1
+            break
+        }
+    }
+    return n
+}
+
+// Integrate an oriented, feathered footprint into the wall film. All
+// footprints are clipped to the atlas. Saturation bounds the standing film.
+priv fn dab(mut film: [f32], nx: u64, ny: u64, x: f32, y: f32, radius: f32, ux: f32, uy: f32, stretch: f32, amount: f32) {
+    let extent = radius * stretch + 1.0
+    let x0 = cap(x - extent, 0.0, nx.to_f32()).to_u64()
+    let y0 = cap(y - extent, 0.0, ny.to_f32()).to_u64()
+    let x1 = cap(x + extent + 1.0, 0.0, nx.to_f32()).to_u64()
+    let y1 = cap(y + extent + 1.0, 0.0, ny.to_f32()).to_u64()
+    let inv = 1.0 / (radius * radius)
+    let shape = 1.0 - 1.0 / (stretch * stretch)
+    for j in y0..y1 {
+        let dy = j.to_f32() - y
+        for i in x0..x1 {
+            let dx = i.to_f32() - x
+            let forward = dx * ux + dy * uy
+            let d = 1.0 - (dx * dx + dy * dy - shape * forward * forward) * inv
+            if d > 0.0 {
+                let k = j * nx + i
+                film[k] = cap(film[k] + amount * d * (2.0 - d), 0.0, 2.16)
+            }
+        }
+    }
+}
+
+// The patch grows for several exposures. A marker's identity seeds all
+// daughter drops so the leading edge expands coherently from the impact.
+@export("deluge_spread")
+pub fn spread(events: [f32], mut film: [f32], nx: u64, ny: u64, ppm: f32, base: f32, h: f32, age: u64) {
+    for i in 0..events.len() / 7 {
+        let p = 7 * i
+        let speed = cap(events[p + 2], 0.0, 12.0)
+        let vx = events[p + 3]
+        let vy = events[p + 4]
+        let tangent = std.f32.sqrt(vx * vx + vy * vy + 0.001)
+        let ux = vx / tangent
+        let uy = vy / tangent
+        let a = advance(271 + events[p + 5].to_u64() * 1613 + events[p + 6].to_u64() * 8671)
+        let size = 0.52 + 0.74 * uniform(a)
+        let root = std.f32.sqrt(speed)
+        let progress = 1.0 - 0.78 * (1.0 - ease((age.to_f32() + 1.0) / 4.0))
+        let reach = (0.55 + 0.315 * root) * h * size
+        let r = (0.46 + 0.54 * progress) * reach * ppm
+        let stretch = 1.0 + cap(tangent * 0.153, 0.0, 1.61)
+        let x = events[p] * ppm
+        let y = (base + events[p + 1]) * ppm
+        let amt = (0.10 + 0.094 * root) * (h / 0.02)
+        dab(mut film,nx,ny,x + ux * r * (stretch - 1.0),y + uy * r * (stretch - 1.0),r,ux,uy,stretch,amt)
+        // High-energy hits throw fingers and beads beyond the parent stain.
+        a = advance(a)
+        if speed < 0.47 || uniform(a) > 0.13 * root {
+            continue
+        }
+        let jets = 2 + (speed * 0.57).to_u64()
+        for j in 0..jets {
+            a = advance(a)
+            let sx = 2.0 * uniform(a) - 1.0 + 0.48 * ux
+            a = advance(a)
+            let sy = 2.0 * uniform(a) - 1.0 + 0.48 * uy
+            let inv = 1.0 / std.f32.sqrt(sx * sx + sy * sy + 0.0001)
+            sx *= inv
+            sy *= inv
+            a = advance(a)
+            let travel = (reach * stretch + (0.015 + 0.047 * speed) * uniform(a) * uniform(a)) * ppm
+            a = advance(a)
+            let drop = cap(size * (0.0011 + 0.0042 * uniform(a) * uniform(a)) * ppm, 0.82, 5.9)
+            if age < 3 {
+                dab(mut film,nx,ny,x + progress * travel * sx,y + progress * travel * sy,drop * 0.73,sx,sy,2.6,amt * 0.43)
+            } else {
+                dab(mut film,nx,ny,x + travel * sx,y + travel * sy,drop,sx,sy,1.0 + 0.19 * speed,amt * 2.8)
+            }
+        }
+    }
+}
+
+// Finite-volume film on vertical panels. A mobile layer runs downslope;
+// adhesion leaves a stained layer behind. Lateral flow favours channels
+// already carrying liquid. Each source distributes exactly its excess flux.
+@export("deluge_drain")
+pub fn drain(mut film: [f32], mut temp: [f32], mut stain: [f32], mut pixels: [u8], nx: u64, ny: u64, step: f32) {
+    for y in 1..ny {
+        let b = y * nx
+        for x in 1..nx - 1 {
+            let i = b + x
+            let d = film[i]
+            if d < 0.0004 {
+                continue
+            }
+            let dest = i - nx
+            let slip = cap((d - 0.105) * 0.81, 0.0, 1.0)
+            let speed = 0.42 * slip * slip * (0.92 + 0.21 * pulse(x.to_f32() * 0.337 + 0.0018 * y.to_f32()))
+            let flux = d * cap(step * speed, 0.0, 0.88)
+            let bias = cap((film[dest + 1] - film[dest - 1]) * 0.35, -0.105, 0.105)
+            temp[i] += d - flux
+            temp[dest - 1] += flux * (0.112 - bias)
+            temp[dest] += flux * 0.776
+            temp[dest + 1] += flux * (0.112 + bias)
+        }
+    }
+    for i in 0..film.len() {
+        let d = temp[i]
+        if d > stain[i] {
+            stain[i] = d
+        }
+        if stain[i] > 0.001 {
+            let settled = 0.56 * stain[i] / (stain[i] + 0.28)
+            let wet = 0.60 * d / (d + 0.49)
+            pixels[i] = (255.0 * cap(settled + wet, 0.0, 1.0)).to_u8()
+        }
+        film[i] = d
+        temp[i] = 0.0
+    }
+}

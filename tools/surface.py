@@ -41,12 +41,14 @@ def load_motion(folder, index, rate):
 
 class Mesher:
     def __init__(self, folder, voxels=2.35, radius=.955, mean=.385, level=.474,
-                 adaptivity=.014):
+                 adaptivity=.014, stride=1, pool=.985):
         self.core = Kernels()
         self.folder = folder
         meta = json.loads((Path(folder) / "shot.json").read_text())
         self.rate = meta["rate"]
-        self.h = meta["h"]
+        self.h = meta["h"] * stride ** (1/3)
+        self.stride = stride
+        self.pool = pool
         self.voxels = voxels
         self.radius = radius
         self.mean = mean
@@ -57,7 +59,35 @@ class Mesher:
 
     def frame(self, index):
         points, flow = load_motion(self.folder, index, self.rate)
-        return self.reconstruct(points, flow)
+        s = self.stride
+        return self.reconstruct(np.ascontiguousarray(points[::s]), np.ascontiguousarray(flow[::s]))
+
+    def settle_floor(self, field, origin):
+        """Reconstruct the shallow, connected part of the surge by depth."""
+        nz,ny,nx = field.shape
+        plane = nx*ny
+        dx = self.h/self.voxels
+        bottom = int(np.ceil(-origin[2]/dx))
+        limit = min(nz-2, bottom + round(.649/dx))
+        if limit < bottom+3:
+            return
+        depth = np.zeros(plane,np.float32)
+        self.core.columns(field, depth, plane, bottom, limit, self.iso/.474, dx)
+        temp = np.empty_like(depth)
+
+        def blur(data, extent):
+            result = np.empty_like(data)
+            radius = max(1,round(extent/dx))
+            for _ in range(3):
+                self.core.filter(data, temp, ny, nx, 1, nx, radius)
+                self.core.filter(temp, result, nx, ny, nx, 1, radius)
+                data = result
+            return result
+
+        mid = blur(depth,.032)
+        low = blur(mid,.125)
+        self.core.runout(field, depth, mid, low, nx, plane, limit, origin[0], origin[1],
+                         dx, self.iso, self.pool)
 
     def reconstruct(self, points, flow):
         if not len(points):
@@ -79,6 +109,8 @@ class Mesher:
         weight = np.empty(len(points), np.float32)
         self.core.density(ordered, start, ids, weight, field, *bins, nx, nx * ny,
                           self.voxels, self.radius, self.mean, -origin[2])
+        if self.pool > 0:
+            self.settle_floor(field, origin*h)
         t1 = time.perf_counter()
         # Negative density yields an outward facing contour. Swapping x and
         # z and inverting s retains handedness in Blender.

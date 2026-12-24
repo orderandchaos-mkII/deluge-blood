@@ -58,3 +58,44 @@ test "a lone marker belongs to spray, not the continuous surface" {
     assert weight[0] == 1.0
     assert field[666] == 0.0
 }
+
+test "horizontal filtering conserves an interior depth pulse" {
+    let a = [0.0f32, 0.0, 3.0, 0.0, 0.0]
+    let output = Vec.filled<f32>(5, 0.0)
+    filter_depth(a, mut output, 1, 5, 1, 1, 1)
+    assert output[0] == 0.0
+    assert output[1] == 1.0
+    assert output[2] == 1.0
+    assert output[3] == 1.0
+    assert output[4] == 0.0
+}
+
+test "a hit marks the wall once and records the incident speed" {
+    let prev = [0.35f32, 0.045, 0.75]
+    let now = [0.35f32, 0.005, 0.78]
+    let panel = [0.0f32,0.0, 1.0,0.0, 0.0,1.0, 2.0,0.50]
+    let touched = Vec.filled<u8>(1,0)
+    let events = Vec.filled<f32>(7,0.0)
+    let n = contacts(now,prev,panel,mut touched,mut events,0.02,100.0,4.0,3.0)
+    assert n == 1
+    assert events[0] > 0.849
+    assert events[0] < 0.851
+    assert events[2] > 3.99
+    assert events[2] < 4.01
+    assert contacts(now,prev,panel,mut touched,mut events,0.02,100.0,4.0,3.0) == 0
+}
+
+test "the film drains downward and leaves a mark" {
+    let film = Vec.filled<f32>(100,0.0)
+    let scratch = Vec.filled<f32>(100,0.0)
+    let stain = Vec.filled<f32>(100,0.0)
+    let pixels = Vec.filled<u8>(100,0)
+    film[75] = 2.0
+    drain(mut film,mut scratch,mut stain,mut pixels,10,10,1.0)
+    assert film[65] > 0.0
+    assert film[85] == 0.0
+    assert pixels[75] > 0
+    film[75] = 0.0
+    drain(mut film,mut scratch,mut stain,mut pixels,10,10,1.0)
+    assert pixels[75] > 0
+}

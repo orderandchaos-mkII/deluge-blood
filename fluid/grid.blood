@@ -243,8 +243,8 @@ pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, sla
         }
         if tz < radius {
             tz = radius
-            pts[p + 3] *= 0.995
-            pts[p + 4] *= 0.995
+            pts[p + 3] *= 0.999
+            pts[p + 4] *= 0.999
         }
         pts[p] = tx
         pts[p + 1] = cap(ty, 0.0001, reach)

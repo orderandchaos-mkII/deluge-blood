@@ -9,7 +9,7 @@ H = (489.0 - CY) / PPM
 FPS = 24
 LEAD = 35
 RATE = 144
-END = 180
+END = 192
 HALF_WIDTH = 2.19
 REACH = D + 0.70
 HEIGHT = 3.7
@@ -30,10 +30,11 @@ def volumes():
         for a,b,x in RETURNS:
             yield "wall", (side*(x+0.35), (a+b)/2, 1.97), (0.70, b-a, 3.98)
         yield "radiator", (side * 1.764, 1.99, 0.49), (0.23, 0.60, 0.89)
-        yield "table", (side * 1.555, 2.384, 0.534), (0.46, 0.415, 0.098)
+        table = 1.626 if side < 0 else 1.697
+        yield "table", (side * table, 2.384, 0.534), (0.46, 0.415, 0.098)
         for dx in (-0.19,0.19):
             for ds in (-0.173,0.173):
-                yield "table leg", (side * (1.555 + dx), 2.384+ds, 0.25), (0.071,0.07,0.49)
+                yield "table leg", (side * (table + dx), 2.384+ds, 0.25), (0.071,0.07,0.49)
         yield "seat", (side * 1.79, 3.035, 0.267), (0.735, 0.935, 0.315)
         yield "back", (side * 2.092, 3.035, 0.611), (0.144, 0.944, 0.62)
         for ds in (-0.412,0.412):
