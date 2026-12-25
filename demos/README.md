@@ -27,12 +27,12 @@ for transfer in 0.98 apic
 do
     for n in 12 24 48
     do
-        .work/dam/measure "$n" 120 "$transfer" > ".work/dam/$transfer-$n.csv"
+        .work/dam/measure "$n" 120 "$transfer" summary > ".work/dam/$transfer-$n.csv"
     done
 done
 ```
 
-Each CSV includes the leading marker position, column height, volume, energy and pressure residuals. Elapsed time is machine dependent.
+The `summary` flag prints a validation row to standard error while standard output carries the full CSV. Add `pool` for parallel particle updates. Each CSV includes the leading marker position, column height, volume, energy and pressure residuals. Elapsed time is machine dependent.
 
 ## Elevator
 

@@ -234,13 +234,13 @@ Define $Z=y_{tip}/a$, $H=z_{top}/(2a)$, $\tau=t\sqrt{g/a}$ and $T=\sqrt{2}\,\tau
 | FLIP 0.98 | 12 | 18,432 | 1.274 | 2.026 | 0.801 | 0.483 |
 | FLIP 0.98 | 24 | 73,728 | 1.346 | 2.110 | 0.800 | 0.474 |
 | FLIP 0.98 | 48 | 294,912 | 1.391 | 2.144 | 0.801 | 0.467 |
-| APIC | 12 | 18,432 | 1.296 | 2.054 | 0.800 | 0.488 |
+| APIC | 12 | 18,432 | 1.295 | 2.054 | 0.800 | 0.488 |
 | APIC | 24 | 73,728 | 1.378 | 2.139 | 0.800 | 0.472 |
 | APIC | 48 | 294,912 | 1.385 | 2.136 | 0.801 | 0.467 |
 
 At 24 cells, FLIP arrival errors were +1.95% and −1.40%. APIC was closer on the longer interval, with −0.03% error, while its shorter interval was 4.40% late. Neither transfer converged monotonically across all four measurements. The front statistic uses the leading marker plus a quarter-cell offset, making it sensitive to a single detached particle. The column measurement averages per-strip maxima in the first cell next to the back wall. The CSV includes alternative bulk-front and mass-depth estimates. Constant particle count fixes nominal volume by construction and cannot diagnose local compression.
 
-The [reproduction commands](demos/README.md#dam-break) regenerate all six series. The [measurement code](demos/dam_break/main.blood) samples every 0.025 units of $\tau$. Use columns `Z_tip` and `T` for crossings, and `H` at `tau=1` and `tau=2`.
+The [reproduction commands](demos/README.md#dam-break) regenerate all six series. The [measurement code](demos/dam_break/main.blood) samples every 0.025 units of $\tau$. The [station calculation](demos/dam_break/summary.blood) uses `Z_tip` and `T` for crossings, and `H` at `tau=1` and `tau=2`. It rounds to three decimals after subtracting the initial crossing time.
 
 The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a slab illuminated from two directions, Fresnel limits, moving droplets and localized wall tint. [Intersection tests](render/volume_tests.blood) compare sphere chords against geometry and exercise roots hidden between same-sign endpoints.
 

@@ -1,0 +1,56 @@
+// Reduce the same samples written to CSV. Interpolate in double precision
+// and round only after subtracting the first crossing of the start station.
+namespace dam
+
+@derive(Copy)
+priv struct Stations {
+    previous: f64 = 0.0
+    times: [f64; 3] = [-1.0,-1.0,-1.0]
+    h1: f64 = -1.0
+    h2: f64 = -1.0
+}
+
+priv fn record_sample(mut s: Stations,frame: u64,front: f64,height: f64) {
+    let targets = [1.44f64,3.0,4.11]
+    if frame > 0 && front > s.previous {
+        for i in 0..3u64 {
+            let target = targets[i]
+            if s.times[i] < 0.0 && s.previous < target && front >= target {
+                let fraction = (target-s.previous)/(front-s.previous)
+                s.times[i] = ((frame-1).to_f64()+fraction)*std.f64.sqrt(2.0)/40.0
+            }
+        }
+    }
+    if frame == 40 { s.h1 = height }
+    if frame == 80 { s.h2 = height }
+    s.previous = front
+}
+
+priv fn summary_row(s: Stations) -> Option<str> {
+    if s.h1 < 0.0 || s.h2 < 0.0 { return .None }
+    for t in s.times { if t < 0.0 { return .None } }
+    let early = std.text.fmt_f64_fixed(s.times[1]-s.times[0],3)
+    let late = std.text.fmt_f64_fixed(s.times[2]-s.times[0],3)
+    let h1 = std.text.fmt_f64_fixed(s.h1,3)
+    let h2 = std.text.fmt_f64_fixed(s.h2,3)
+    .Some("$early | $late | $h1 | $h2")
+}
+
+test "station reduction interpolates first crossings and samples the two column heights" {
+    let s = Stations {}
+    for i in 0..80u64 { record_sample(mut s,i,1.0+0.05*i.to_f64(),1.0-0.005*i.to_f64()) }
+    assert summary_row(s) is .None
+    record_sample(mut s,80,5.0,0.6)
+    record_sample(mut s,81,1.2,0.55)
+    record_sample(mut s,82,5.0,0.54)
+    let .Some(line) = summary_row(s) else { assert false
+        return }
+    assert line == "1.103 | 1.888 | 0.800 | 0.600"
+}
+
+test "arrival differences near a rounding boundary keep their precision" {
+    let s = Stations { times:[0.9511529443300856,2.246651550715335,3.005405231704047],h1:0.8,h2:0.488 }
+    let .Some(line) = summary_row(s) else { assert false
+        return }
+    assert line == "1.295 | 2.054 | 0.800 | 0.488"
+}
