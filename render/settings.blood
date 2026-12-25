@@ -43,7 +43,19 @@ pub fn RenderSettings.prepare(settings: RenderSettings,xyz: [f32],spacing: f32,l
                               move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
                               needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
     let field = deluge.reconstruct_parallel(xyz,spacing,settings.surface)?
-    let volume = Volume.new_parallel(field)
+    assemble_view(settings,Volume.new_parallel(field),liquid,scene,drops)
+}
+
+/// Identical geometry and lighting for clients without a task provider.
+pub fn RenderSettings.prepare_serial(settings: RenderSettings,xyz: [f32],spacing: f32,liquid: Liquid,
+                                     move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
+                                     fails { deluge.SurfaceError } {
+    let field = deluge.reconstruct(xyz,spacing,settings.surface)?
+    assemble_view(settings,Volume.new(field),liquid,scene,drops)
+}
+
+priv fn assemble_view(settings: RenderSettings,move volume: Volume,liquid: Liquid,
+                      move scene: Environment,move drops: Vec<deluge.Droplet>) -> View {
     let light = if settings.scatter is .Some(lights) { Irradiance.new(volume.field,lights) } else { Irradiance {} }
     let beads = if settings.spray { drops } else { Vec.new<deluge.Droplet>() }
     View { volume,scene,liquid,light,drops:beads,transport:settings.transport }

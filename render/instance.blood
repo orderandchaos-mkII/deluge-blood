@@ -2,8 +2,9 @@
 // ray once per group. Both the shape and texture stay fixed in local space.
 namespace optics
 
-/// A thread-safe shader supplied by the client. Pattern zero uses the
-/// object's colour unchanged. Instances supply local space, blocks world space.
+/// Clients supply local-space textures for pieces and world-space textures
+/// for blocks. Pattern zero leaves the base colour unchanged. Parallel
+/// exposures also require std.Shareable.
 pub trait Texture {
     fn albedo(shader: Self,pattern: u64,point: V3,normal: V3,colour: V3) -> V3
 }
@@ -88,7 +89,7 @@ pub fn Instance.closest_with<T: Texture>(group: Instance,r: Ray,end: f32,shader:
             let v = inner(q,p.half,p.radius)
             let gap = std.f32.sqrt(v.dot(v))-p.radius
             if gap < 0.00018 {
-                let n = v.unit()
+                let n = if p.radius == 0.0 { box_normal(q,p.half.scale(-1.0),p.half) } else { v.unit() }
                 let world = turn(lean(n,p.cos,-p.sin),group.cos,-group.sin)
                 let diffuse = group.ambient+0.86*saturate(world.dot(group.key))
                 let edge = 1.0-saturate(-r.direction.dot(world))

@@ -76,3 +76,62 @@ test "adaptive sampling preserves constant radiance and obeys the voxel budget" 
         assert error is .Err(.TooLarge)
     }
 }
+
+@derive(Copy)
+priv struct Ramp {}
+
+impl Texture for Ramp {
+    fn albedo(shader: Ramp,pattern: u64,p: V3,n: V3,c: V3) -> V3 {
+        v3(saturate(p.x+0.5),saturate(p.y),saturate(n.z))
+    }
+}
+
+priv fn ramp_scene() -> Environment {
+    let scene = test_scene()
+    let floor = block(deluge.bounds(0.0,0.0,-0.05,10.0,10.0,0.1),ZERO)
+    floor.pattern = 1
+    scene.objects.push(floor)
+    scene
+}
+
+test "serial and pooled custom shaders agree at the adaptive sampling checkpoint" {
+    let g = deluge.Grid.new(0.8,0.8,0.6,0.05)
+    let sim = deluge.Solver.new(g,0,deluge.Options {})
+    sim.fill(deluge.bounds(0.0,0.4,0.25,0.4,0.4,0.4),0.0,0.0,0.0)
+    let f = sim.snapshot()
+    let mode = RenderSettings.new(.Final,32,20)
+    let view = mode.prepare_serial(f.xyz,f.h,Liquid {},ramp_scene(),[])?
+    let ex = mode.exposure
+    ex.samples = 8
+    let eight = view.expose_serial_with(ex,Ramp {})
+    ex.samples = 16
+    let sixteen = view.expose_serial_with(ex,Ramp {})
+    ex.min_samples = 5
+    ex.noise_limit = 2.0
+    let adaptive = view.expose_serial_with(ex,Ramp {})
+    let changed = false
+    provide { std.tasks.PoolTasks } {
+        let pooled = mode.prepare(f.xyz,f.h,Liquid {},ramp_scene(),[])?
+        let out = pooled.expose_with(ex,Ramp {})
+        for i in 0..out.len() {
+            assert adaptive[i] == eight[i] && out[i] == eight[i]
+            if sixteen[i] != eight[i] { changed = true }
+        }
+    }
+    assert changed
+}
+
+test "the far distance and one pixel wide plates work in world space" {
+    let lens = Lens { eye:ZERO,focal:1.0,cx:1.0,cy:1.0 }
+    let img = Image { width:1,height:2,channels:1,pixels:[0,255] }
+    let projection = Projection.from_plate(lens,2.0,2.0,img,1.0,1.0)
+    assert projection.at(0.25,0.0).max() == 0.0
+    assert projection.at(0.75,2.0).min() == 1.0
+    let env = Environment { projection,sky:ZERO }
+    env.objects.push(block(deluge.bounds(0.0,152.0,0.0,20.0,4.0,20.0),ONE))
+    let r = lens.pinhole(1.0,1.0)
+    assert env.look(r,true).id == 0
+    env.far_clip = 500.0
+    let hit = env.look(r,true)
+    assert hit.id == 1 && hit.t == 150.0 && hit.color.min() == 0.5
+}

@@ -9,6 +9,7 @@ pub struct Options {
     pub acceleration: [f32; 3] = [0.0,0.0,0.0]
     /// Normal velocity retained after a marker collides along each axis.
     pub restitution: [f32; 3] = [0.0,0.0,0.0]
+    pub seeding: Seeding = .Lattice
     pub transfer: Transfer = .Flip { fraction: 0.98 }
     pub residual_advection: f32 = 0.0
     pub compression: f32 = 0.0
@@ -85,10 +86,17 @@ pub fn Solver.fill(mut s: Solver, b: Box3, vx: f32,vy: f32,vz: f32) {
     s.seed { x,y,z => if b.contains(x,y,z) { .Some([vx,vy,vz]) } else { .None } }
 }
 
-/// Sample a user-defined region on the same eight-marker lattice as fill.
+/// Sample a user-defined region using the same marker placement as fill.
 /// Return a velocity in m/s to seed a position, or None to skip it.
 pub fn Solver.seed(mut s: Solver,sample: (f32,f32,f32) -> Option<[f32; 3]>) {
     let g = s.grid
+    let stream = 1u64
+    let span = 0.0f32
+    if s.config.seeding is .Stratified { seed,jitter } {
+        assert jitter >= 0.0 && jitter <= 1.0
+        stream = 1+seed%2147483646
+        span = 0.49*g.h*jitter
+    }
     for i in 0..g.size {
         if s.solid[i] != 0 { continue }
         let (cx,cy,cz) = g.center(i)
@@ -96,6 +104,14 @@ pub fn Solver.seed(mut s: Solver,sample: (f32,f32,f32) -> Option<[f32; 3]>) {
             let x = cx + ((k%2).to_f32()-0.5)*g.h*0.5
             let y = cy + (((k/2)%2).to_f32()-0.5)*g.h*0.5
             let z = cz + ((k/4).to_f32()-0.5)*g.h*0.5
+            if span > 0.0 {
+                stream = advance(stream)
+                x += span*(uniform(stream)-0.5)
+                stream = advance(stream)
+                y += span*(uniform(stream)-0.5)
+                stream = advance(stream)
+                z += span*(uniform(stream)-0.5)
+            }
             if sample(x,y,z) is .Some(v) { s.add(x,y,z,v[0],v[1],v[2]) }
         }
     }

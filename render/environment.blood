@@ -30,6 +30,9 @@ pub struct Projection {
 }
 
 pub fn Projection.from_plate(lens: Lens, width: f32, height: f32, img: Image, gain: f32, crop: f32) -> Projection {
+    assert width > 0.0 && height > 0.0 && crop > 0.0 && gain >= 0.0
+    assert img.width > 0 && img.height > 0 && (img.channels == 1 || img.channels == 3 || img.channels == 4)
+    assert img.pixels.len() == img.width*img.height*img.channels
     let values = Vec.filled<f32>(256,0.0)
     for i in 0..256u64 { values[i] = gain*srgb_to_linear(i.to_f32()/255.0) }
     let data = Vec.filled<V3>(img.width*img.height,ZERO)
@@ -49,13 +52,15 @@ pub fn Projection.from_plate(lens: Lens, width: f32, height: f32, img: Image, ga
 pub fn Projection.at(p: Projection, u: f32,v: f32) -> V3 {
     let x = deluge.cap((u/p.frame_width)*p.width.to_f32()-0.5,0.0,(p.width-1).to_f32())
     let y = deluge.cap(((v/p.frame_height-0.5)*p.crop+0.5)*p.height.to_f32()-0.5,0.0,(p.height-1).to_f32())
-    let i = std.num.min(x.to_u64(),p.width-2)
-    let j = std.num.min(y.to_u64(),p.height-2)
+    let step = std.num.min(1u64,p.width-1)
+    let down = std.num.min(1u64,p.height-1)
+    let i = std.num.min(x.to_u64(),p.width-1-step)
+    let j = std.num.min(y.to_u64(),p.height-1-down)
     let dx = x-i.to_f32()
     let dy = y-j.to_f32()
     let a = j*p.width+i
-    let b = a+p.width
-    p.data[a].mix(p.data[a+1],dx).mix(p.data[b].mix(p.data[b+1],dx),dy)
+    let b = a+down*p.width
+    p.data[a].mix(p.data[a+step],dx).mix(p.data[b].mix(p.data[b+step],dx),dy)
 }
 
 @derive(Copy)
@@ -93,6 +98,8 @@ pub fn card(position: V3,right: V3,up: V3,color: V3,feather: f32) -> Card {
 }
 
 pub struct Environment {
+    /// Maximum distance per ray segment in metres.
+    pub far_clip: f32 = 100.0
     pub sky: V3 = V3 { x:0.18,y:0.18,z:0.18 }
     pub projection: Projection
     pub objects: Vec<Object> = []
@@ -127,7 +134,7 @@ priv fn box_normal(p: V3,lo: V3,hi: V3) -> V3 {
 
 pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,shader: T) -> Background {
     let normal = ZERO
-    let t = 100.0f32
+    let t = env.far_clip
     let id: u64 = 0
     for i in 0..env.objects.len() {
         let obj = env.objects[i]
@@ -147,7 +154,7 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
         let p = env.projection
         strength = obj.reflection
         let camera = if p.capture is .Some(original) { original } else { p.lens }
-        if obj.project && p.width > 1 && p.height > 1 && camera.depth(pos) > 0.0 {
+        if obj.project && p.width > 0 && p.height > 0 && camera.depth(pos) > 0.0 {
             let (u,v) = project(camera,pos.x,pos.y,pos.z)
             if (u >= 0.0 && u <= p.frame_width && v>=0.0 && v <= p.frame_height) || primary {
                 c = p.at(u,v)

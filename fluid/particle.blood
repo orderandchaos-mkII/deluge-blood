@@ -12,6 +12,15 @@ pub struct Particle {
     pub vz: f32 = 0.0
 }
 
+/// Initial marker placement within the eight half-cell octants.
+/// Stratified applies deterministic position jitter before sampling a
+/// user predicate. A value of one spans 98% of each octant's width.
+@derive(Copy)
+pub enum Seeding {
+    Lattice
+    Stratified { seed: u64, jitter: f32 }
+}
+
 @derive(Copy)
 pub enum Transfer {
     Pic

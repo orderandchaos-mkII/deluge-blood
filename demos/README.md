@@ -23,9 +23,16 @@ Measure a collapsing column against the experiment described in the [validation 
 ```sh
 mkdir -p .work/dam
 tools/blood build dam.main --opt 3 -o .work/dam/measure
-.work/dam/measure 24 120 0.98 > .work/dam/flip.csv
-.work/dam/measure 24 120 apic > .work/dam/apic.csv
+for transfer in 0.98 apic
+do
+    for n in 12 24 48
+    do
+        .work/dam/measure "$n" 120 "$transfer" > ".work/dam/$transfer-$n.csv"
+    done
+done
 ```
+
+Each CSV includes the leading marker position, column height, volume, energy and pressure residuals. Elapsed time is machine dependent.
 
 ## Elevator
 

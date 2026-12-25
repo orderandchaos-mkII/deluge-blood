@@ -111,3 +111,32 @@ test "custom shapes seed a rotating velocity field outside curved obstacles" {
         assert sim.solid[g.cell(p.x,p.y,p.z)] == 0 && p.vx == 0.5-p.y && p.vy == p.x
     }
 }
+
+priv fn seeded_tank(mode: Seeding) -> Solver {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let tank = Solver.new(g,0,Options { seeding:mode })
+    g.obstacle(mut tank.solid,bounds(0.0,0.5,0.5,0.25,0.25,0.25))
+    tank.seed { x,y,z => .Some([x,y,z]) }
+    tank
+}
+
+test "stratified markers stay in their octants and reproduce the seed and volume" {
+    let a = seeded_tank(.Lattice)
+    let b = seeded_tank(.Stratified { seed:2026,jitter:1.0 })
+    let c = seeded_tank(.Stratified { seed:2026,jitter:1.0 })
+    let d = seeded_tank(.Stratified { seed:2027,jitter:1.0 })
+    assert a.particles.len() == 8*(8*8*8-8)
+    assert a.volume() == b.volume() && a.volume() == c.volume() && a.volume() == d.volume()
+    assert a.particles[0].x != b.particles[0].x && b.particles[0].x != d.particles[0].x
+    for i in 0..a.particles.len() {
+        let p = a.particles[i]
+        let q = b.particles[i]
+        let r = c.particles[i]
+        assert q.x == r.x && q.y == r.y && q.z == r.z
+        assert q.vx == q.x && q.vy == q.y && q.vz == q.z
+        assert b.solid[b.grid.cell(q.x,q.y,q.z)] == 0
+        assert std.f32.abs(q.x-p.x) < 0.25*a.grid.h
+        assert std.f32.abs(q.y-p.y) < 0.25*a.grid.h
+        assert std.f32.abs(q.z-p.z) < 0.25*a.grid.h
+    }
+}

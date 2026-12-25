@@ -9,7 +9,7 @@ Deluge is a native 3D fluid simulation and rendering library for [Blood](https:/
 
 Each image shows the same initial drop and pool after **146 ms**. Kinematic viscosity controls the motion. Absorption, scattering, refraction and roughness control the appearance. These are illustrative settings.
 
-[Getting started](#getting-started) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work)
+[Getting started](#getting-started) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Quality settings](#control-cost-and-appearance) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work)
 
 <details>
 <summary>Contact sheet of a free-surface flow with spray and wall deposits</summary>
@@ -20,7 +20,7 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 
 ## Getting started
 
-Use [Blood 0.0.22](https://github.com/anomalyco/blood) and Clang. Run the checks from the repository root.
+Download the library archive from [Releases](https://github.com/orderandchaos-mkII/deluge-blood/releases) or clone the repository. Use [Blood 0.0.22](https://github.com/anomalyco/blood) and Clang. Run the checks from the extracted directory or repository root.
 
 ```sh
 tools/blood check
@@ -30,7 +30,7 @@ tools/blood test --engine native
 
 The [launcher](tools/blood) selects the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes the Darwin stack probe in a temporary LLVM module to resolve the `_inline-asm` link error. It leaves the installed toolchain intact.
 
-The [standalone demos and run instructions](demos/README.md) are optional. Neither library package depends on them.
+The [standalone demos and run instructions](demos/README.md) come with the full repository. The library archive contains the two packages, their tests, the workspace manifest and the compiler launcher.
 
 ## 1. Library packages
 
@@ -38,6 +38,8 @@ The [standalone demos and run instructions](demos/README.md) are optional. Neith
 | --- | --- | --- |
 | [`deluge`](fluid/) | Particle transfer, pressure projection, diffusion, moving boundaries, spray, wall films and surface reconstruction | Blood standard library |
 | [`optics`](render/) | Ray traversal, dielectric transport, lighting, camera sampling and PNG I/O | `deluge` and the Blood standard library |
+
+Deluge models a single incompressible liquid on a uniform Cartesian grid. Kinematic viscosity is spatially uniform and Newtonian. Set it independently of colour or opacity. A liquid with a known dynamic viscosity μ and density ρ has kinematic viscosity ν = μ/ρ. This release does not model surface tension, mixing between immiscible liquids or non-Newtonian stresses.
 
 ### Use the solver independently
 
@@ -58,21 +60,31 @@ Package {
 ```blood
 namespace tank
 
-pub fn main() {
+priv fn simulate() -> deluge.Frame {
     let grid = deluge.Grid.new(0.20, 0.60, 0.30, 0.01)
-    let water = deluge.Solver.new(grid, grid.capacity(0.004), deluge.Options { transfer: .Apic })
+    let options = deluge.Options {
+        transfer: .Apic, viscosity: 0.000001,
+        seeding: .Stratified { seed: 723, jitter: 0.72 }
+    }
+    let water = deluge.Solver.new(grid, grid.capacity(0.004), options)
     let column = deluge.bounds(0.0, 0.05, 0.10, 0.20, 0.10, 0.20)
     water.fill(column, 0.0, 0.0, 0.0)
     let initial = water.volume()
-    for _ in 0..16u64 {
+    for _ in 0..96u64 {
         let dt = std.num.min(0.002f32, water.step_bound(water.speed(), 0.75))
         water.step(dt)
     }
-    assert initial > 0.0 && water.volume() == initial && water.wet > 0
+    assert water.particles.len() == 32000 && water.volume() == initial && water.wet > 0
+    water.snapshot()
+}
+
+pub fn main() {
+    let frame = simulate()
+    assert frame.number == 96
 }
 ```
 
-Run `blood run tank.main --release` in the new workspace. The example releases four litres of water into a tank with 1 cm cells. After 16 steps it checks that liquid occupies the grid and the total marker volume is unchanged.
+Run `blood run --release tank.main` in the new workspace. If you use the compiler launcher above, copy `tools/` too and run `tools/blood run --release tank.main`. The example releases four litres of water into a tank with 1 cm cells. It checks the count of 32,000 markers and the nominal volume after 96 steps.
 
 [Grid](fluid/domain.blood) dimensions are in metres. The x axis is centred on zero, y starts at the back wall and z increases upwards from the floor. `deluge.bounds` takes a centre followed by three full extents. Set static obstacles with `grid.obstacle(mut water.solid, box)` before filling.
 
@@ -80,6 +92,7 @@ Run `blood run tank.main --release` in the new workspace. The example releases f
 
 | [`deluge.Options`](fluid/solver.blood) | Default | Effect |
 | --- | --- | --- |
+| `seeding` | `.Lattice` | Regular placement or `.Stratified { seed, jitter }` with a repeatable seed and jitter from 0 to 1 |
 | `transfer` | `.Flip { fraction: 0.98 }` | Blend 98% FLIP with 2% PIC. Select `.Pic` or `.Apic` for the other transfer modes. |
 | `gravity` | `9.81` | Downward acceleration in m/s² |
 | `acceleration` | `[0, 0, 0]` | Additional body acceleration along x, y and z in m/s² |
@@ -96,19 +109,58 @@ Run `blood run tank.main --release` in the new workspace. The example releases f
 
 Use `step_bound` to limit the next time step. Include the fastest planned inlet velocity when estimating peak speed. Inspect `water.stats.iterations` and `water.stats.final_rms` after each step to monitor pressure convergence.
 
-The serial call mutates only the solver. For parallel execution call `water.step_parallel(dt)` inside `provide { std.tasks.PoolTasks } { ... }`. The solver uses the serial path below 16,384 markers or with a single worker. APIC stores one gradient per particle index. Appending particles is safe. Call `water.reset_affine()` after externally reordering or replacing particles. Switching to PIC or FLIP discards the gradients automatically.
+The serial `step` call mutates only the solver. For parallel execution call `water.step_parallel(dt)` inside `provide { std.tasks.PoolTasks } { ... }`. The solver uses the serial path below 16,384 markers or with a single worker. APIC stores one gradient per particle index. Appending particles is safe. Call `water.reset_affine()` after externally reordering or replacing particles. Switching to PIC or FLIP discards the gradients automatically.
 
 Use `solver.seed` for custom marker regions with spatially varying velocities and `grid.voxelize` for static obstacle predicates. A rectangular [inflow](fluid/boundary.blood) accepts any of the six domain faces. Clear the previous fluxes with `solver.clear_boundary()` before calling each source’s `emit(mut solver, speed, dt)` once per substep. For manual injection, pair `solver.prescribe(face, u, v, inward)` with marker insertion. Prescriptions persist until cleared. Repeated writes to a face cell update its speed in place. Coordinates are zero-based interior cell indices along the two remaining axes in x, y, z order. Positive velocity points inward.
 
 ### Render a particle cloud
 
-Add `render/` to the workspace and `Dep { name: "optics" }` to the client’s dependencies. The renderer can consume particles from Deluge or any source that supplies positions in metres.
+Copy `render/` alongside `fluid/`. Set the workspace members to `["fluid", "render", "tank"]` and the dependencies in `tank/package.blood` to `[Dep { name: "deluge" }, Dep { name: "optics" }]`. Keep `simulate` and replace only `main` with the function below. Run the same command to write `tank.png`.
 
-1. Pass a flat array of `f32` coordinates in `x, y, z` order, the grid cell width and `deluge.SurfaceOptions {}` to [`deluge.reconstruct`](fluid/field.blood). The result is a scalar field. Invalid coordinates or options return `.InvalidInput`. A field exceeding the size limit returns `.TooLarge`.
+```blood
+pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, deluge.SurfaceError } {
+    let frame = simulate()
+    let settings = optics.RenderSettings.new(.Standard, 640, 400)
+    settings.surface.floor = true
+    settings.surface.radius = 1.5
+    let lens = optics.Lens.look_at(optics.v3(0.54, -0.40, 0.38),
+        optics.v3(0.0, 0.18, 0.04), optics.v3(0.0, 0.0, 1.0), 855.0, 320.0, 200.0)
+    let projection = optics.Projection { lens, frame_width: 640.0, frame_height: 400.0 }
+    let scene = optics.Environment { projection, sky: optics.rgb8(57, 87, 118) }
+    let floor = deluge.bounds(0.0, 0.3, -0.01, 8.0, 8.0, 0.02)
+    scene.objects.push(optics.block(floor, optics.rgb8(210, 225, 232)))
+    scene.cards.push(optics.card(optics.v3(-0.4, 0.6, 0.55), optics.v3(0.5, 0.0, 0.0),
+        optics.v3(0.0, 0.2, 0.0), optics.ONE.scale(2.5), 0.2))
+    let liquid = optics.Liquid.from_transmission(optics.v3(0.27, 0.68, 0.85), 0.05)
+    let view = settings.prepare_serial(frame.xyz, frame.h, liquid, scene, [])?
+    let pixels = view.expose_serial(settings.exposure)
+    let image = optics.develop(pixels, 640, 400)
+    std.sys.Fs.write_atomic("tank.png", image.png())?
+}
+```
+
+The renderer also accepts a flat array of world positions from any particle source. Each triple holds x, y and z in metres. `frame.h` is the simulation cell width, with eight markers per full cell. For lower-level control, the same pipeline splits into three stages.
+
+1. Pass the `f32` position array, cell width and `deluge.SurfaceOptions {}` to [`deluge.reconstruct`](fluid/field.blood). The result is a scalar field. Invalid coordinates or options return `.InvalidInput`. A field exceeding the size limit returns `.TooLarge`.
 2. Move that field into [`optics.Volume.new(field)`](render/volume.blood). Use `volume.intersect(ray, near, far)` to query the first surface crossing. The result includes the ray parameter, surface normal and whether the ray enters the liquid.
 3. Combine the volume, a liquid material and an environment in [`optics.View`](render/light.blood). Call [`view.expose(settings)`](render/camera.blood) with a task provider to obtain linear RGB values. Convert them with `optics.develop(linear, width, height)` and call [`image.png()`](render/png.blood) for encoded bytes.
 
-Use `solver.snapshot()` for full-precision positions. [Render settings](render/settings.blood) offer editable `.Preview`, `.Standard` and `.Final` presets. A [camera](render/camera.blood) can look in any direction. A [liquid](render/light.blood) can be specified by linear RGB transmission at a reference thickness with `optics.Liquid.from_transmission(rgb, depth_metres)`. Changing the material leaves the simulation untouched.
+Use `solver.snapshot()` for full-precision positions, or fill a reusable `Vec<f32>` with `solver.positions(mut xyz)`. For parallel reconstruction and tracing, use `settings.prepare(...)` and `view.expose(...)` inside a `std.tasks.PoolTasks` provider. The serial and parallel paths use the same sample sequence. Custom [textures](render/instance.blood) work with `expose_serial_with` or `expose_with`. Parallel shaders must implement `std.Shareable`.
+
+### Control cost and appearance
+
+Start with an editable [render preset](render/settings.blood). All three accept arbitrary output dimensions. A change to rendering quality leaves the simulation untouched.
+
+| Preset | Surface samples per cell edge | Voxel cap | Samples per pixel | Interface limit | Spray and shadow grid |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `.Preview` | 1 | 32 million | 1 | 4 | Off |
+| `.Standard` | 2 | 128 million | 4 | 10 | On |
+| `.Final` | 3 | 512 million | 16 | 16 | On |
+
+- For **surface resolution**, set `settings.surface.samples_per_cell` to a value from 1 to 8. Doubling the linear resolution costs roughly eight times as many voxels. Call `deluge.plan_surface(xyz, h, settings.surface)?` before allocation to inspect `voxels()` and `work_bytes()`. Set `surface.memory_limit` in bytes to cap the estimated reconstruction arrays. This excludes input positions, the ray index, lighting, pixels and runtime overhead.
+- Control **ray sampling** by setting `settings.exposure.samples` to the maximum per pixel. A positive `noise_limit` allows early termination when every linear RGB channel meets the estimated standard error threshold. Checks run every four samples starting at or above `min_samples` (default 8). Zero disables early termination.
+- Bound the **transmitted light path** with `settings.transport.interfaces` and `cutoff`. Set `settings.scatter` to `.None` to skip the lighting grid. The [camera](render/camera.blood) accepts a world-space eye, target and up vector. Focal length and principal point use projection pixels. `scene.far_clip` limits each ray segment in metres.
+- For the **optical material**, `optics.Liquid {}` gives a clear dielectric with refractive index 1.333. `Liquid.from_transmission(rgb, depth)` takes linear RGB fractions in [0, 1] measured through a thickness in metres. Zero transmission maps to one part per million. Edit `ior`, `roughness` and `return_color` separately. Reuse a prepared view by changing `view.liquid` and exposing it again.
 
 For repeated rendering, [`pack_frame`](fluid/frames.blood) records particle positions at 16 bits per axis. A [separate cache](fluid/wet_cache.blood) stores wall coverage and airborne droplets. [Interpolation](fluid/interpolate.blood) operates before surface reconstruction. `sample_frame` interpolates append-only markers with birth positions on any axis-aligned plane or at the first recorded location. `sample_spray` matches drops by increasing ID.
 
@@ -116,7 +168,7 @@ For repeated rendering, [`pack_frame`](fluid/frames.blood) records particle posi
 
 ### 2.1 Momentum transfer and projection
 
-Each initially full cell contains eight equal-volume markers. Positions and velocities are single precision. The clock and dot-product accumulation use double precision. The [staggered grid](fluid/grid.blood) stores normal velocities on faces, with pressure and occupancy at cell centres. For each component, trilinear weights transfer particle momentum to grid faces. Empty faces next to liquid receive extrapolated values where possible. Solid faces carry prescribed normal speeds and tangential ghost samples impose free slip.
+Each initially full cell contains eight equal-volume markers. Following [Bridson and Müller-Fischer, §6.1](https://www.cs.ubc.ca/~rbridson/fluidsimulation/fluids_notes.pdf#page=61), the optional stratified sampler perturbs one marker per octant before evaluating the seed predicate. At maximum jitter the range spans 98% of the octant width. This breaks up regular rows in thin sheets. A partially filled cell can receive different marker counts for different seeds. Positions and velocities are single precision. The clock and dot-product accumulation use double precision. The [staggered grid](fluid/grid.blood) stores normal velocities on faces, with pressure and occupancy at cell centres. For each component, trilinear weights transfer particle momentum to grid faces. Empty faces next to liquid receive extrapolated values where possible. Solid faces carry prescribed normal speeds and tangential ghost samples impose free slip.
 
 Let $I_p$ interpolate the grid at marker $p$, $u^0$ denote the grid velocity before forcing, and $u^+$ the projected field. With FLIP fraction $b$ the velocity update is
 
@@ -188,19 +240,7 @@ Define $Z=y_{tip}/a$, $H=z_{top}/(2a)$, $\tau=t\sqrt{g/a}$ and $T=\sqrt{2}\,\tau
 
 At 24 cells, FLIP arrival errors were +1.95% and −1.40%. APIC was closer on the longer interval, with −0.03% error, while its shorter interval was 4.40% late. Neither transfer converged monotonically across all four measurements. The front statistic uses the leading marker plus a quarter-cell offset, making it sensitive to a single detached particle. The column measurement averages per-strip maxima in the first cell next to the back wall. The CSV includes alternative bulk-front and mass-depth estimates. Constant particle count fixes nominal volume by construction and cannot diagnose local compression.
 
-```sh
-mkdir -p .work/dam
-tools/blood build dam.main --opt 3 -o .work/dam/measure
-for transfer in 0.98 apic
-do
-    for n in 12 24 48
-    do
-        .work/dam/measure "$n" 120 "$transfer" > ".work/dam/$transfer-$n.csv"
-    done
-done
-```
-
-These commands regenerate all six measurement series in `.work/dam/`. The [measurement code](demos/dam_break/main.blood) samples every 0.025 units of $\tau$. Use columns `Z_tip` and `T` for crossings, and `H` at `tau=1` and `tau=2`.
+The [reproduction commands](demos/README.md#dam-break) regenerate all six series. The [measurement code](demos/dam_break/main.blood) samples every 0.025 units of $\tau$. Use columns `Z_tip` and `T` for crossings, and `H` at `tau=1` and `tau=2`.
 
 The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a slab illuminated from two directions, Fresnel limits, moving droplets and localized wall tint. [Intersection tests](render/volume_tests.blood) compare sphere chords against geometry and exercise roots hidden between same-sign endpoints.
 
@@ -221,7 +261,19 @@ Two trials measured the effect of parallel work on the same Apple Silicon machin
 
 Pooled gathering reduced elapsed time by 19.7% for 73,728 markers over 104 substeps. All numerical CSV columns agreed. The pressure iteration and initial scatter remain serial. The rendering trial used a separate 26 mm simulation with 1,477,000 markers, a 409 × 521 × 353 field and four primary samples per pixel at 960 × 540. Each pair produced byte-identical PNGs. Both scheduling and SIMD changed in the indexing test, so it does not isolate the contribution of either one.
 
-### 4.2 Related work
+### 4.2 Rendering cost
+
+We measured the same water surface at 146 ms with 167,280 markers on a 1 cm grid. The output was 640 × 400 pixels in all three cases. Measurements are median wall times over three runs on Apple Silicon with 12 workers and Blood 0.0.22 at `--opt 3`. Construction includes reconstruction, indexing and the optional lighting grid. Tracing includes camera sampling. Both exclude simulation, image encoding and file I/O.
+
+| Preset | Voxels | Construction | Tracing |
+| --- | ---: | ---: | ---: |
+| Preview | 520,905 | 25 ms | 24 ms |
+| Standard | 3,793,473 | 43 ms | 177 ms |
+| Final | 12,398,265 | 70 ms | 802 ms |
+
+The [measurement client](demos/README.md#materials) keeps the camera and liquid fixed. More surface samples increase memory use. More rays reduce sampling noise but cannot recover geometry missing from a coarse field. Timings depend on the scene and hardware.
+
+### 4.3 Related work
 
 | Research | Relation to the library |
 | --- | --- |
