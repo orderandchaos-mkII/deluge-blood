@@ -1,13 +1,28 @@
-# Local production media, input archive, baked caches and large renders
-*.flow
-*.pose
-*.wet
-*.wav
+# Only the README contact sheet is distributed with the sources.
+*.[Ww][Aa][Vv]
+*.m4a
+*.mp3
+*.aac
+*.flac
+*.aiff
 *.mp4
-*.partial
+*.mov
+*.webm
+*.png
+*.jpeg
+*.jpg
+!/docs/contact-sheet.jpg
+*.zip
 reference/
 output/
 audio/
+
+# Local simulation states, diagnostics and render intermediates
+*.flow
+*.pose
+*.wet
+*.csv
+*.partial
 .work/
 cache/
 *.abc

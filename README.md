@@ -1,16 +1,18 @@
 # Deluge
 
-**Particle–grid liquid simulation and optical rendering in Blood**
+Deluge is a 3D fluid simulation and rendering library written in [Blood](https://blood-lang.org/). The [solver](fluid/) runs independently of the [renderer](render/). Both use native Blood code for all numerical and optical calculations.
+
+[Use the library](#use-the-solver-independently) · [Run the demo](#reproduce-the-experiments) · [Validation](#3-validation-against-a-collapsing-column) · [Elevator case study](#4-case-study-in-cinematography)
 
 ## Abstract
 
-Deluge studies how particle transfer, free-surface reconstruction and light transport affect the appearance of a breaking liquid sheet. Two [Blood](https://blood-lang.org/) packages implement the solver and the renderer. A dry-bed collapse provides a numerical comparison with an experiment. An elevator flood tests the same solver with sustained injection, side-wall impacts and a camera close to the floor.
+We examine how particle transfer, free-surface reconstruction and light transport affect the appearance of a breaking liquid sheet. The first experiment compares a collapsing water column with laboratory measurements. The second uses the same solver to model a flood in an elevator lobby, where liquid strikes recessed walls, displaces a chair and reaches a camera close to the floor.
 
 At 24 cells across the initial column, a 98% FLIP blend predicted two measured front-travel intervals within 2%. The normalized column height at the later observation was 0.474 against 0.500. Refinement improved the longer travel interval while increasing the height discrepancy. In the cinematic case, 579 substeps produced 1,330,291 markers. An area threshold on the camera shield fixes the first coherent lens strike at 21 seconds in a 24-second cut. The pivot constraint on the chair, the shape of the crest and the height discrepancy in the validation case limit the conclusions.
 
-![Time-labelled contact sheet showing the simulated release, returning waves, displacement of the chair and lens coverage.](docs/contact-sheet.jpg)
+![Nine frames from the elevator demo. Liquid escapes from the left lift, splashes up both walls, turns the right chair and covers the lens.](docs/contact-sheet.jpg)
 
-*Figure 1. The elevator experiment, sampled from the finished 24 fps cut. Labels give elapsed seconds and zero-based frame numbers. A separate [near-camera study](#44-time-mapping-and-lens-contact) shows how the lobes rise into view.*
+*Figure 1. The elevator demo at 24 frames per second. Read left to right, then top to bottom. Each label gives the elapsed time and zero-based frame number. The last row brackets [lens contact at 21.00 s](#44-time-mapping-and-lens-contact).*
 
 ## Reproduce the experiments
 
@@ -24,9 +26,11 @@ tools/blood run dam.main --release -- 24 120 0.98
 demos/elevator/render.sh
 ```
 
-The last command builds, simulates, deposits spray on walls, traces the frames and verifies a **24-second, 24 fps** movie at `output/Deluge.mp4`. Run it from the repository root. The [driver](demos/elevator/render.sh) uses a POSIX shell for orchestration and FFmpeg with libx264 for the final low-pass filter, encoding and decode check. Set `FFMPEG` to the executable path if needed. All simulation, surface, ray, exposure and PNG kernels run in Blood. No Blender or Python installation is required.
+Run these commands from the repository root. The [elevator driver](demos/elevator/render.sh) builds the demo, simulates the release, deposits spray, calibrates lens contact and traces the frames. It writes a verified **24-second, 24 fps** movie to `output/Deluge.mp4`. Allow about 3 GiB of temporary storage. The shell coordinates the stages. FFmpeg with libx264 filters, encodes and decodes the final movie for verification. Set `FFMPEG` to the executable path if needed.
 
-The demo projects a local clean image at `reference/01.png` onto the set. Without it the geometric proxy renders in flat materials. The reference frame, other film images, audio and generated caches are excluded from the repository. Allow about 3 GiB of temporary storage. Each run uses a new directory under `.work/` and retains solver, deposition, guard coverage, timeline and timing CSVs. Set `KEEP_CACHE=1` to keep the particle frames, coating maps and PNGs as well. Only a verified movie replaces the previous output. To include sound, supply your own local WAV as the sole argument, for example `demos/elevator/render.sh audio/my-take.wav`. After rendering, `demos/elevator/contact.sh` writes `output/Deluge-contact.jpg` with FFmpeg’s drawtext filter. Set `FONT` to a local monospace font if necessary.
+The demo runs with geometric scenery and silent output on a clean checkout. Figure 1 uses a local background image projected onto that geometry. To use your own image, put it at `reference/01.png`. For sound, pass a local WAV from the demo directory as the only argument, for example `demos/elevator/render.sh demos/elevator/score.wav`. The source image, sound recording, movie and simulation caches stay local.
+
+Each run prints its directory under `.work/`. It retains measurements, the camera timeline and stage timings. Set `KEEP_CACHE=1` to keep particle states, coating maps and PNGs. Run [`demos/elevator/contact.sh`](demos/elevator/contact.sh) after a render to produce `output/Deluge-contact.jpg` using FFmpeg's drawtext filter. Set `FONT` to a monospace font file if necessary.
 
 ## 1. Library boundary
 
@@ -138,7 +142,7 @@ do
 done
 ```
 
-The [six measurement series](docs/data/dam/) contain the values underlying the table. The [measurement code](demos/dam_break/main.blood) samples every 0.025 units of $\tau$. Use columns `Z_tip` and `T` for crossings, and `H` at `tau=1` and `tau=2`. The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a slab illuminated from two directions, Fresnel limits, moving droplets and localized wall tint. [Intersection tests](render/volume_tests.blood) compare sphere chords against geometry and exercise roots hidden between same-sign endpoints.
+These commands regenerate all six measurement series in `.work/dam/`. The [measurement code](demos/dam_break/main.blood) samples every 0.025 units of $\tau$. Use columns `Z_tip` and `T` for crossings, and `H` at `tau=1` and `tau=2`. The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a slab illuminated from two directions, Fresnel limits, moving droplets and localized wall tint. [Intersection tests](render/volume_tests.blood) compare sphere chords against geometry and exercise roots hidden between same-sign endpoints.
 
 ## 4. Case study in cinematography
 
@@ -162,7 +166,7 @@ The [set model](demos/elevator/set.blood) widens behind the two visible wall ret
 | Cached simulation | 176 states at 192 Hz, 579 substeps, 1,330,291 markers and 9.124 m³ nominal injected volume at the last cached state |
 | Surface events | 198,064 primary contacts, 4,576 spray impacts, 17,851 airborne drops remaining at cache end, 315 wall texels/m |
 
-The [solver history](docs/data/elevator/measurements.csv) includes per-state substep counts, peak speeds, pressure residuals, angular velocity and impulse. The [deposition history](docs/data/elevator/deposition.csv) separates primary and airborne contacts and records their distribution over the walls. Volume is the marker count multiplied by $(h/2)^3$. The volume in the table includes cache states beyond the cut.
+The [solver driver](demos/elevator/main.blood) writes per-state substep counts, peak speeds, pressure residuals, angular velocity and impulse to `measurements.csv`. The [wall pass](demos/elevator/deposition.blood) records primary and airborne contacts and their distribution over the walls in `deposition.csv`. Volume is the marker count multiplied by $(h/2)^3$. The volume in the table includes cache states beyond the cut.
 
 The higher acceleration is an artistic fit. In trials at 9.81 m/s², the side jets rose above the transom and remained in the frame too long. At 27 m/s², the left crest collapsed early. Inlet timing and momentum also changed across trials, so the comparison cannot isolate gravity’s contribution. The simulation explores the framing and timing of a practical effect. It cannot estimate the hydraulic parameters used on set.
 
@@ -188,23 +192,15 @@ The close-up shows a continuous wash on the inside face of a recess and finer dr
 
 ### 4.4 Time mapping and lens contact
 
-![Nine successive views of the near-camera rush in the seventh staging trial, showing two red crests closing over the doors.](docs/lens-study.jpg)
-
-*Figure 2. Lens study from the seventh staging trial. Read left to right, then top to bottom. The sampled states are 130, 132–139. The two lobes leave an opening over the doors as they climb the protective screen. Figure 1 shows the selected take.*
-
 The [calibration pass](demos/elevator/time.blood) traces a 96 × 54 grid of pinhole rays through the reconstructed liquid close to the camera. We define first visible impact as at least 1.2% of these rays crossing a bulk surface within 88 mm of the shield on its scene side. This excludes the earlier, low strike on the base and ignores isolated spray. Eleven bisections of the bracketing sample interval locate the crossing. This event definition makes the timing repeatable. It is a chosen visual threshold.
 
 Let $n$ be a zero-based output frame and $c$ the measured contact sample. The first 36 frames hold the dry view. Subsequent frames use $s(n)=1+(n-36)(c-1)/468$. Here $c=134.14209$, equivalent to 0.69866 simulation seconds. The camera reaches that state at frame 504, **21.00 s** into the cut. Playback slows physical motion by approximately 28.1×. The final visible state is sample 154.341. Extra cache states provide headroom for calibration. The last three seconds continue through the advancing liquid.
 
-[Temporal sampling](fluid/interpolate.blood) interpolates stable marker identities in 3D **before** surface construction. New markers enter through the inlet in append order. A sorted merge matches airborne drops and ramps the projected area of births and deaths. Wall density is interpolated in surface coordinates. The tracer samples the aperture at each exposure. The [screen timeline](docs/data/elevator/timeline.csv) records the state and angle of all 576 exposures. The [coverage trace](docs/data/elevator/guard.csv) records the sampled fraction across the approach and impact.
+[Temporal sampling](fluid/interpolate.blood) interpolates stable marker identities in 3D **before** surface construction. New markers enter through the inlet in append order. A sorted merge matches airborne drops and ramps the projected area of births and deaths. Wall density is interpolated in surface coordinates. The tracer samples the aperture at each exposure. The calibration pass writes the state and chair angle of all 576 exposures to `timeline.csv` and the near-camera coverage during the approach and impact to `guard.csv`.
 
 The main visible discrepancies are the narrow side jets and the shape of the central crest. The simulated wash can also rise farther up the return than in the close-up. The reference images constrain appearance but do not provide a measured velocity field or ground-truth pressure.
 
-### 4.5 Sound and provenance
-
-[Wendy Carlos’s release notes](https://www.wendycarlos.com/%2Brls1.html) identify *Clockworks (Bloody Elevators)* as the teaser cue. [The film cue analysis](https://www.archiviokubrick.it/risorse/saggi/The_Music_in_The_Shining.pdf#page=10) discusses the music over Danny’s vision. The local edit uses a separately supplied 24-second *Kanon paschalny* WAV starting at frame zero. The public repository contains no recording. The driver accepts a local WAV and otherwise exports silent picture. The soundtrack choice is independent of the fluid experiment.
-
-### 4.6 Inspect or resume the take
+### 4.5 Inspect or resume the take
 
 ```sh
 mkdir -p .work
@@ -225,7 +221,20 @@ Blood’s tagged transfer modes keep incompatible parameters out of the same val
 
 For the 24-second cut in Figure 1, the bulk solve took 34.4 s and wall deposition took 10.5 s. With those states cached, the build and contact calibration took 2 s, tracing the 540 exposures on 12 Apple Silicon workers took 671 s, and encoding and decode verification took 9 s. These stage measurements sum to **12 min 7 s**. The dry opening reuses the first exposure for 36 additional frames.
 
-The [controlled trials](docs/performance.md) measured a 19.7% reduction in median dam-break time from pooled gathering. Pooled field construction and SIMD indexing reduced median end-to-end time for an earlier 960 × 540 exposure from 4.123 s to 1.799 s. Both measurements apply to their stated workloads. The pressure iteration and initial scatter remain serial.
+### 5.1 Parallel execution
+
+Two trials measured the effect of parallel work on the same Apple Silicon machine with 12 workers and Blood 0.0.22 at `--opt 3`. The [earlier revision](https://github.com/orderandchaos-mkII/deluge-blood/tree/ff5414e) provides the rendering baseline. The [parallel implementation](https://github.com/orderandchaos-mkII/deluge-blood/tree/04454bc) partitions particle updates into batches of up to 4,096 and field construction into slabs.
+
+| Workload | Baseline median | Revised median | Trials |
+| --- | ---: | ---: | ---: |
+| 24-cell dam break through sample 64, serial vs pooled gathering | 1,101 ms | 884 ms | 7 |
+| Frame 86, field load and construction | 2,300 ms | 382 ms | 5 |
+| Frame 86, volume indexing | 423 ms | 28 ms | 5 |
+| Frame 86, complete exposure | 4,123 ms | 1,799 ms | 5 |
+
+Pooled gathering reduced elapsed time by 19.7% for 73,728 markers over 104 substeps. All numerical CSV columns agreed. The pressure iteration and initial scatter remain serial. The rendering trial used a separate 26 mm simulation with 1,477,000 markers, a 409 × 521 × 353 field and four primary samples per pixel at 960 × 540. Each pair produced byte-identical PNGs. Both scheduling and SIMD changed in the indexing test, so it does not isolate the contribution of either one.
+
+### 5.2 Related work
 
 | Research | Relevance and remaining distinction |
 | --- | --- |
