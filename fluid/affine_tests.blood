@@ -31,3 +31,22 @@ test "a stationary APIC tank maintains pressure with no horizontal drift" {
     assert sim.stats.final_rms < 0.000002
     assert sim.speed() < 0.0001
 }
+
+test "switching away from APIC invalidates gradients and a dry step clears grid state" {
+    let grid = Grid.new(1.0,1.0,1.0,0.125)
+    let sim = Solver.new(grid,0,Options { transfer:.Apic })
+    sim.seed { x,y,z => if z < 0.4 { .Some([y-0.5,-x,0.0]) } else { .None } }
+    sim.step(0.001)
+    assert sim.gradients.len() == 9*sim.particles.len()
+    sim.config.transfer = .Pic
+    sim.step(0.001)
+    assert sim.gradients.is_empty()
+    sim.config.transfer = .Apic
+    sim.step(0.001)
+    assert sim.gradients.len() == 9*sim.particles.len()
+    sim.particles.clear()
+    sim.step(0.001)
+    assert sim.gradients.is_empty() && sim.wet == 0 && sim.stats.initial == 0.0
+    for v in sim.velocity { assert v == 0.0 }
+    for p in sim.pressure { assert p == 0.0 }
+}

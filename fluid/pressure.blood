@@ -10,6 +10,10 @@ pub struct Residual {
     pub initial: f32 = 0.0
     pub final_rms: f32 = 0.0
     pub maximum: f32 = 0.0
+    /// Pressure only. Connected regions bounded entirely by solid walls.
+    pub sealed_regions: u64 = 0
+    /// Largest absolute mean unsatisfied divergence times h, in m/s.
+    pub flux_mismatch: f32 = 0.0
 }
 
 @derive(Copy)
@@ -68,14 +72,14 @@ priv fn prepare(mut p: Projector, x: [f32], stencil: [f32], active: [u32], nx: u
         let k = active[j].to_u64()
         // Pressure stores the inverse integer diagonal for the relaxation
         // solver. A shifted Laplacian needs its full, noninteger diagonal.
-        let diag = if direct { stencil[2*j+1] } else { std.f32.round(1.0 / stencil[2*j+1]) }
+        let diag = if direct || stencil[2*j+1] == 0.0 { stencil[2*j+1] } else { std.f32.round(1.0 / stencil[2*j+1]) }
         let row = Row {
             xm: p.map[k-1], xp: p.map[k+1], ym: p.map[k-nx], yp: p.map[k+nx],
             zm: p.map[k-slab], zp: p.map[k+slab], diag
         }
         let d = diag - eliminated(p.row[row.xm.to_u64()]) - eliminated(p.row[row.ym.to_u64()]) - eliminated(p.row[row.zm.to_u64()])
         if d < 0.25 * diag { d = diag }
-        row.inv = 1.0 / d
+        row.inv = if d > 0.0 { 1.0f32/d } else { 1.0f32 }
         p.row[j+1] = row
         let sum = x[k-1] + x[k+1] + x[k-nx] + x[k+nx] + x[k-slab] + x[k+slab]
         let residual = stencil[2*j] + (sum - diag*x[k])
@@ -114,6 +118,74 @@ priv fn multiply(rows: [Row], d: [f32], mut ad: [f32], n: u64) -> f64 {
     dot
 }
 
+// The pressure graph has one constant null mode per connected component
+// with no face exposed to air. A missing neighbour with a contribution to
+// the diagonal is a free surface. Missing solid neighbours contribute zero.
+//
+// Reuse the now-empty cell map as an intrusive queue of row indices. Index
+// zero means unseen. Every component has a tail marker outside the graph.
+priv fn fix_gauges(mut p: Projector,mut x: [f32],stencil: [f32],active: [u32],nx: u64,slab: u64) -> (u64,f32) {
+    let regions = 0u64
+    let mismatch = 0.0f32
+    let end = 0xffff_ffffu32
+    let n = active.len()
+    assert n < p.map.len() && n < end.to_u64()
+    for first in 1..=n {
+        if p.map[first] != 0 { continue }
+        p.map[first] = end
+        let head = first
+        let tail = first
+        let sealed = true
+        while head != end.to_u64() {
+            let row = p.row[head]
+            let degree = 0u64
+            for neighbour in [row.xm,row.xp,row.ym,row.yp,row.zm,row.zp] {
+                if neighbour == 0 { continue }
+                degree += 1
+                let j = neighbour.to_u64()
+                if p.map[j] == 0 {
+                    p.map[tail] = neighbour
+                    p.map[j] = end
+                    tail = j
+                }
+            }
+            if row.diag > degree.to_f32() { sealed = false }
+            head = p.map[head].to_u64()
+        }
+        if !sealed { continue }
+        regions += 1
+        // Remove the unsolvable constant part of the RHS and record it.
+        // Shift the warm start before recomputing the residual so a large
+        // pressure datum from a previous solve cannot contaminate it.
+        let offset = x[active[first-1].to_u64()]
+        let total = 0.0f64
+        let count = 0u64
+        head = first
+        while head != end.to_u64() {
+            x[active[head-1].to_u64()] -= offset
+            total += stencil[2*(head-1)].to_f64()
+            count += 1
+            head = p.map[head].to_u64()
+        }
+        let mean = total/count.to_f64()
+        mismatch = std.num.max(mismatch,std.f32.abs(mean.to_f32()))
+        head = first
+        while head != end.to_u64() {
+            let k = active[head-1].to_u64()
+            let sum = x[k-1]+x[k+1]+x[k-nx]+x[k+nx]+x[k-slab]+x[k+slab]
+            let rhs = (stencil[2*(head-1)].to_f64()-mean).to_f32()
+            p.r[head] = rhs+(sum-p.row[head].diag*x[k])
+            head = p.map[head].to_u64()
+        }
+        // A rank-one diagonal term imposes x[first] = 0 on the compatible
+        // system. The residual is unchanged because the warm start is zero
+        // there. The original positive MIC factors remain a preconditioner.
+        p.row[first].diag += 1.0
+    }
+    std.slice.fill(mut p.map.slice_mut(1,n+1),0u32)
+    (regions,mismatch)
+}
+
 /// The pressure unknown has velocity units, p = dt * physical_p / (rho*h).
 /// 'active' must be sorted by cell index. The RHS builder enforces this.
 pub fn Projector.solve(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual {
@@ -125,6 +197,17 @@ priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u3
     if n == 0 { return Residual {} }
     p.reserve(x.len(),n)
     let initial = prepare(mut p,x,stencil,active,nx,slab,direct)
+    let sealed_regions = 0u64
+    let flux_mismatch = 0.0f32
+    if !direct {
+        let (regions,mismatch) = fix_gauges(mut p,mut x,stencil,active,nx,slab)
+        sealed_regions = regions
+        flux_mismatch = mismatch
+        if regions > 0 {
+            initial = 0.0
+            for i in 1..=n { initial += (p.r[i]*p.r[i]).to_f64() }
+        }
+    }
     let rr = initial
     let target = std.num.max(initial*(rel*rel).to_f64(), n.to_f64()*(abs*abs).to_f64())
     let iterations: u64 = 0
@@ -153,6 +236,6 @@ priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u3
     }
     let peak: f32 = 0.0
     for i in 1..=n { peak = std.num.max(peak,std.f32.abs(p.r[i])) }
-    Residual { iterations, initial: std.f32.sqrt((initial/n.to_f64()).to_f32()),
+    Residual { iterations,sealed_regions,flux_mismatch, initial: std.f32.sqrt((initial/n.to_f64()).to_f32()),
         final_rms: std.f32.sqrt((rr/n.to_f64()).to_f32()), maximum: peak }
 }

@@ -60,3 +60,36 @@ test "external acceleration and lossless snapshots do not require a renderer or 
     assert born.xyz[5] == 0.9 && recorded.xyz[5] == second.xyz[5]
     assert first.xyz.len() == 3 && first.number == 1 && second.number == 2
 }
+
+test "rewriting prescribed face speed uses one slot per boundary cell" {
+    let g = Grid.new(1.0,1.25,1.5,0.125)
+    let sim = Solver.new(g,0,Options { gravity:0.0 })
+    let faces: [Face; 6] = [.MinX,.MaxX,.MinY,.MaxY,.MinZ,.MaxZ]
+    let count = 0u64
+    for face in faces {
+        let (w,h) = g.face_size(face)
+        for v in 0..h {
+            for u in 0..w {
+                sim.prescribe(face,u,v,0.75)
+                count += 1
+            }
+        }
+    }
+    assert sim.imposed.len() == count
+    for i in 0..4u64 {
+        for face in faces {
+            let (w,h) = g.face_size(face)
+            for v in 0..h {
+                for u in 0..w { sim.prescribe(face,u,v,i.to_f32()) }
+            }
+        }
+    }
+    assert sim.imposed.len() == count
+    for flux in sim.imposed { assert std.f32.abs(flux.speed) == 3.0 }
+    sim.clear_boundary()
+    sim.prescribe(.MaxZ,0,0,0.5)
+    let inflow = Inflow { face:.MaxZ,u:0,v:0,width:1,height:1 }
+    inflow.emit(mut sim,1.0,0.0625)
+    assert sim.imposed.len() == 1 && sim.imposed[0].speed == -1.0
+    assert sim.particles.len() == 4
+}

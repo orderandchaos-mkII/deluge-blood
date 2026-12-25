@@ -1,0 +1,49 @@
+namespace deluge
+
+test "sealed compartments retain hydrostatic gradients independently of open liquid" {
+    let g = Grid.new(1.5,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { transfer:.Pic,relative_tolerance:0.000001,absolute_tolerance:0.00000001,max_iterations:160 })
+    g.obstacle(mut s.solid,bounds(-0.25,0.5,0.5,0.25,1.0,1.0))
+    g.obstacle(mut s.solid,bounds(0.25,0.5,0.5,0.25,1.0,1.0))
+    s.seed { x,_,z => if x < 0.25 || z < 0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    let dt = 0.005f32
+    for _ in 0..3u64 { s.step(dt) }
+    assert s.stats.sealed_regions == 2 && s.stats.flux_mismatch < 0.000001
+    assert s.speed() < 0.00001
+    for x in [-0.6f32,0.0,0.6] {
+        let base = g.cell(x,0.5,0.0625)
+        let height = if x < 0.25 { 7u64 } else { 3u64 }
+        let head = s.pressure[base]-s.pressure[base+height*g.slab]
+        assert std.f32.abs(head-height.to_f32()*dt*9.81) < 0.00001
+    }
+}
+
+test "an incompatible prescribed flux in a full tank stays finite and distributes its mismatch" {
+    let g = Grid.new(0.5,0.5,0.5,0.125)
+    let s = Solver.new(g,0,Options { gravity:0.0,transfer:.Pic,relative_tolerance:0.000001,absolute_tolerance:0.00000001,max_iterations:140 })
+    s.fill(bounds(0.0,0.25,0.25,0.5,0.5,0.5),0.0,0.0,0.0)
+    s.prescribe(.MinX,1,1,0.25)
+    s.step(0.001)
+    assert s.stats.sealed_regions == 1 && s.stats.flux_mismatch == 0.25/64.0
+    let rms = s.stats.final_rms
+    assert rms < 0.000001
+    let v = s.velocity
+    for i in 0..g.size {
+        if s.solid[i] != 0 { continue }
+        let f = 3*i
+        let divergence = v[f+3]-v[f]+v[f+3*g.nx+1]-v[f+1]+v[f+3*g.slab+2]-v[f+2]
+        assert std.f32.abs(divergence+0.25/64.0) < 0.000002
+    }
+}
+
+test "an isolated wet voxel reports its entire unbalanced flux" {
+    let g = Grid.new(0.5,0.5,0.5,0.125)
+    let s = Solver.new(g,0,Options { gravity:0.0 })
+    g.voxelize(mut s.solid) { x,y,z => x > -0.125 || y > 0.125 || z > 0.125 }
+    s.add(-0.1875,0.0625,0.0625,0.0,0.0,0.0)
+    s.prescribe(.MinX,0,0,0.75)
+    s.step(0.001)
+    assert s.wet == 1 && s.stats.sealed_regions == 1
+    assert s.stats.flux_mismatch == 0.75 && s.stats.final_rms == 0.0
+    assert s.pressure[g.cell(-0.1875,0.0625,0.0625)] == 0.0
+}

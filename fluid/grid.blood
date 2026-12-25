@@ -97,7 +97,13 @@ priv fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f
         let div = g[right] - g[b] + g[front] - g[b + 1] + g[top] - g[b + 2]
         let closed = solid[i - 1] + solid[i + 1] + solid[i - nx] + solid[i + nx] + solid[i - slab] + solid[i + slab]
         if closed == 6 {
+            // A trapped cell has no pressure gradient. Keep its row so
+            // an impossible normal flux is still visible to the caller.
             pressure[i] = 0.0
+            stencil[2*n] = -div
+            stencil[2*n+1] = 0.0
+            cells[n] = i.to_u32()
+            n += 1
             continue
         }
         let density = (mass[b] + mass[right] + mass[b + 1] + mass[front] + mass[b + 2] + mass[top]) / 48.0

@@ -8,6 +8,7 @@ pub enum Face { MinX, MaxX, MinY, MaxY, MinZ, MaxZ }
 @derive(Copy)
 priv struct Flux {
     dof: u64
+    slot: u64
     speed: f32
 }
 
@@ -46,16 +47,42 @@ priv fn boundary_face(g: Grid,face: Face,u: u64,v: u64) -> (u64,u64,f32) {
     (3*cell+axis,cell,1.0)
 }
 
+// Compact, lazy index over the six exterior rectangles. Repeated writes
+// to a time-varying boundary replace the speed without growing the list.
+priv fn set_flux(mut s: Solver,face: Face,u: u64,v: u64,dof: u64,speed: f32) {
+    let g = s.grid
+    let x = g.nx-4
+    let y = g.ny-4
+    let z = g.nz-4
+    if s.flux_slots.is_empty() { s.flux_slots = Vec.filled<u32>(2*(y*z+x*z+x*y),0) }
+    let plane = match face {
+        .MinX => u+y*v,
+        .MaxX => u+y*(v+z),
+        .MinY => 2*y*z+u+x*v,
+        .MaxY => 2*y*z+u+x*(v+z),
+        .MinZ => 2*(y+x)*z+u+x*v,
+        .MaxZ => 2*(y+x)*z+u+x*(v+y),
+    }
+    let index = s.flux_slots[plane].to_u64()
+    if index == 0 {
+        s.imposed.push(Flux { dof,slot:plane,speed })
+        s.flux_slots[plane] = s.imposed.len().to_u32()
+    } else {
+        s.imposed[index-1].speed = speed
+    }
+}
+
 /// Prescribe normal speed in m/s. Positive points into the domain.
 /// This sets pressure flux only. Supply markers separately or use Inflow.
 /// The most recent value wins and persists until clear_boundary().
 pub fn Solver.prescribe(mut s: Solver,face: Face,u: u64,v: u64,inward: f32) {
     assert std.f32.is_finite(inward)
     let (dof,_,sign) = boundary_face(s.grid,face,u,v)
-    s.imposed.push(Flux { dof,speed:sign*inward })
+    set_flux(mut s,face,u,v,dof,sign*inward)
 }
 
 pub fn Solver.clear_boundary(mut s: Solver) {
+    for flux in s.imposed { s.flux_slots[flux.slot] = 0 }
     s.imposed.clear()
 }
 
@@ -85,7 +112,7 @@ pub fn Inflow.emit(mut source: Inflow,mut s: Solver,speed: f32,dt: f32) {
         for u in source.u..source.u+source.width {
             let (dof,cell,sign) = boundary_face(g,source.face,u,v)
             if s.solid[cell] != 0 { continue }
-            s.imposed.push(Flux { dof,speed:sign*speed })
+            set_flux(mut s,source.face,u,v,dof,sign*speed)
             let (x,y,z) = g.center(cell)
             let axis = dof%3
             let velocity = [0.0f32,0.0,0.0]

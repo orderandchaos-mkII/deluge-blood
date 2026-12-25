@@ -41,3 +41,16 @@ test "a warmed serial step has no allocations or implicit copies, even with diff
     warmed_step(mut tank)
     assert tank.tick == 2
 }
+
+test "both implicit viscosity models reuse the warmed pressure and diffusion workspaces" {
+    let models: [ViscosityModel; 2] = [.Component,.Strain]
+    for model in models {
+        let tank = pool_case(.Apic)
+        tank.config.viscosity_model = model
+        tank.config.wall_friction = 0.5
+        tank.config.viscosity = 0.08
+        tank.step(0.0005)
+        warmed_step(mut tank)
+        assert tank.viscous_stats.iterations > 0 && std.f32.is_finite(tank.viscous_stats.final_rms)
+    }
+}

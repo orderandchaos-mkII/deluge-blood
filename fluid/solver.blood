@@ -31,6 +31,7 @@ pub struct Solver {
     pub wet: u64 = 0
     pub particles: Vec<Particle>
     priv imposed: Vec<Flux> = []
+    priv flux_slots: Vec<u32> = []
     pub solid: Vec<u8>
     pub moving: Vec<MovingFace> = []
     pub pressure: Vec<f32>
@@ -61,7 +62,6 @@ pub fn Solver.new(grid: Grid, capacity: u64, move config: Options) -> Solver {
         particles: Vec.with_capacity<Particle>(capacity),
         gradients: Vec.with_capacity<f32>(if config.transfer.is_affine() { 9*capacity } else { 0 }),
         diffusion: [],
-
         solid: grid.boundary(), pressure: Vec.filled<f32>(n,0.0),
         velocity: Vec.filled<f32>(3*n,0.0), original: Vec.filled<f32>(3*n,0.0),
         mass: Vec.filled<f32>(3*n,0.0), occupied: Vec.filled<u8>(n,0),
@@ -101,6 +101,12 @@ pub fn Solver.seed(mut s: Solver,sample: (f32,f32,f32) -> Option<[f32; 3]>) {
     }
 }
 
+/// Call after externally reordering or replacing particles. APIC lazily
+/// initializes new gradient rows to zero on the next step.
+pub fn Solver.reset_affine(mut s: Solver) {
+    s.gradients.clear()
+}
+
 pub fn Solver.speed(s: Solver) -> f32 {
     let peak: f32 = 0.0
     for p in s.particles {
@@ -127,14 +133,22 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     s.viscous_stats = Residual {}
     s.time += dt.to_f64()
     s.tick += 1
-    if s.particles.is_empty() { s.wet = 0
+    if !s.config.transfer.is_affine() || s.particles.is_empty() { s.reset_affine() }
+    if s.particles.is_empty() {
+        if s.wet > 0 {
+            std.slice.fill(mut s.velocity,0.0)
+            std.slice.fill(mut s.pressure,0.0)
+        }
+        s.wet = 0
         s.stats = Residual {}
-        return }
+        return
+    }
     std.slice.fill(mut s.velocity,0.0)
     std.slice.fill(mut s.original,0.0)
     std.slice.fill(mut s.mass,0.0)
     std.slice.fill(mut s.occupied,0u8)
     if s.config.transfer.is_affine() {
+        if s.gradients.len() > 9*s.particles.len() { s.gradients.truncate(9*s.particles.len()) }
         while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
         deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
     } else {

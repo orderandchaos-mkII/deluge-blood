@@ -96,9 +96,9 @@ Run `blood run tank.main --release` in the new workspace. The example releases f
 
 Use `step_bound` to limit the next time step. Include the fastest planned inlet velocity when estimating peak speed. Inspect `water.stats.iterations` and `water.stats.final_rms` after each step to monitor pressure convergence.
 
-The serial call mutates only the solver. For parallel execution call `water.step_parallel(dt)` inside `provide { std.tasks.PoolTasks } { ... }`. The solver uses the serial path below 16,384 markers or with a single worker. Keep marker order stable across steps because APIC gradients are indexed by particle position in the array.
+The serial call mutates only the solver. For parallel execution call `water.step_parallel(dt)` inside `provide { std.tasks.PoolTasks } { ... }`. The solver uses the serial path below 16,384 markers or with a single worker. APIC stores one gradient per particle index. Appending particles is safe. Call `water.reset_affine()` after externally reordering or replacing particles. Switching to PIC or FLIP discards the gradients automatically.
 
-Use `solver.seed` for custom marker regions with spatially varying velocities and `grid.voxelize` for static obstacle predicates. A rectangular [inflow](fluid/boundary.blood) accepts any of the six domain faces. Clear the previous fluxes with `solver.clear_boundary()` before calling each source’s `emit(mut solver, speed, dt)` once per substep. For manual injection, pair `solver.prescribe(face, u, v, inward)` with marker insertion. Coordinates are zero-based interior cell indices along the two remaining axes in x, y, z order. Positive velocity points inward.
+Use `solver.seed` for custom marker regions with spatially varying velocities and `grid.voxelize` for static obstacle predicates. A rectangular [inflow](fluid/boundary.blood) accepts any of the six domain faces. Clear the previous fluxes with `solver.clear_boundary()` before calling each source’s `emit(mut solver, speed, dt)` once per substep. For manual injection, pair `solver.prescribe(face, u, v, inward)` with marker insertion. Prescriptions persist until cleared. Repeated writes to a face cell update its speed in place. Coordinates are zero-based interior cell indices along the two remaining axes in x, y, z order. Positive velocity points inward.
 
 ### Render a particle cloud
 
@@ -128,15 +128,15 @@ A small PIC component damps particle noise. The `floor_drag` option reduces the 
 
 The [pressure solve](fluid/pressure.blood) uses the scaled unknown $q=\Delta t\,p/(\rho h)$. Each row has the number of open faces on the diagonal and $-1$ for each liquid neighbour. Air takes zero pressure. Prescribed wall flux enters the right-hand side. By default the projection cancels the unscaled sum of outgoing face velocities. Positive `compression` adds a bounded expansion term where the density estimate exceeds 1.045 times its nominal value. This changes the target divergence locally.
 
-Following [Bridson’s fluid simulation notes and PCG reference](https://www.cs.ubc.ca/~rbridson/fluidsimulation/), a warm-started conjugate-gradient iteration uses modified incomplete Cholesky with modification factor 0.97. It stops at the greater of absolute RMS tolerance and relative tolerance times initial RMS, on breakdown, or at the iteration limit. The reported final RMS measures the recursively updated linear residual. A fully enclosed liquid component may require a pressure gauge.
+Following [Bridson’s fluid simulation notes and PCG reference](https://www.cs.ubc.ca/~rbridson/fluidsimulation/), a warm-started conjugate-gradient iteration uses modified incomplete Cholesky with modification factor 0.97. It stops at the greater of absolute RMS tolerance and relative tolerance times initial RMS, on breakdown, or at the iteration limit. The reported final RMS measures the recursively updated linear residual. The solver identifies [sealed regions](fluid/pressure_tests.blood) from the pressure stencil. For each region, it fixes a reference pressure in the first cell and subtracts the mean right-hand side. This removes the constant null mode and distributes any incompatible flux evenly. A filled, closed tank cannot accept a net inflow without changing volume. Inspect `stats.sealed_regions` and `stats.flux_mismatch` alongside `stats.final_rms`. The mismatch is the largest absolute mean removed across all sealed regions, in m/s. The residual measures convergence of the corrected system.
 
 The [component solver](fluid/viscosity.blood) uses a face-centred Laplacian. With $a=\nu\Delta t/h^2$, it uses forward Euler for $a\le 0.162$ at free slip. Larger steps and wall friction select backward Euler. Both schemes skip unsupported air samples. The displacement bound in `step_bound` controls advection. Refining the step also improves temporal accuracy.
 
 The [coupled strain solver](fluid/strain.blood) follows the energy formulation of [Batty and Bridson, 2008](https://www.cs.ubc.ca/~rbridson/docs/batty-sca08-viscosity.pdf). Normal differences are evaluated at cell centres. Each edge shear combines two perpendicular velocity differences. With face masses $M$, difference operator $B$ and nonnegative stress weights $W$, the solve for the correction is
 
-$
+$$
 (M+B^T W B)\Delta u=-B^T W B u.
-$
+$$
 
 This implementation estimates volume fractions from deposited marker weights, uses voxel walls and omits unsupported shear stencils. It approximates the free surface condition. The [tests](fluid/strain_tests.blood) distinguish rigid rotation from pure shear and check momentum and energy. `solver.viscous_stats` reports the implicit residuals separately from pressure. Even at zero viscosity, transfer, contact drag and finite resolution affect apparent thickness.
 
@@ -206,7 +206,7 @@ The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a 
 
 ## 4. Performance and related work
 
-Blood’s tagged transfer modes keep incompatible parameters out of the same value. The parallel step borrows disjoint particle batches after projection. A separate barrier finishes affine gradients before the positions move. Reconstruction assigns disjoint output slabs and preserves accumulation order. Four-lane SIMD classifies voxel corners. A warmed serial APIC step has an allocation and copy budget of zero in the [regression test](fluid/concurrency_tests.blood).
+Blood’s tagged transfer modes keep incompatible parameters out of the same value. The parallel step borrows disjoint particle batches after projection. A separate barrier finishes affine gradients before the positions move. Reconstruction assigns disjoint output slabs and preserves accumulation order. Four-lane SIMD classifies voxel corners. The [regression tests](fluid/concurrency_tests.blood) give a warmed serial APIC step a budget of zero heap allocations and zero buffer copies for explicit diffusion and both implicit viscosity models. Growing the active set can require additional storage.
 
 ### 4.1 Parallel execution
 
