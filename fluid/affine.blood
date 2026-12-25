@@ -36,20 +36,20 @@ priv fn affine_scatter(mut g: [f32], mut m: [f32], c: [f32], r: u64, axis: u64, 
     }
 }
 
-pub fn deposit_affine(pts: [f32], c: [f32], mut velocity: [f32], mut mass: [f32], mut occ: [u8], grid: Grid) {
+priv fn deposit_affine(pts: [Particle], c: [f32], mut velocity: [f32], mut mass: [f32], mut occ: [u8], grid: Grid) {
     let row = grid.nx*3
     let slab = grid.slab*3
     let inv = 1.0/grid.h
-    for i in 0..pts.len()/7 {
-        let p = i*7
+    for i in 0..pts.len() {
+        let p = i
         let r = i*9
-        let x = pts[p]*inv + grid.nx.to_f32()*0.5
-        let y = pts[p+1]*inv + 2.0
-        let z = pts[p+2]*inv + 2.0
+        let x = pts[p].x*inv + grid.nx.to_f32()*0.5
+        let y = pts[p].y*inv + 2.0
+        let z = pts[p].z*inv + 2.0
         occ[x.to_u64()+y.to_u64()*grid.nx+z.to_u64()*grid.slab] = 1
-        affine_scatter(mut velocity,mut mass,c,r,0,row,slab,pts[p+3],x,y-0.5,z-0.5)
-        affine_scatter(mut velocity,mut mass,c,r+3,1,row,slab,pts[p+4],x-0.5,y,z-0.5)
-        affine_scatter(mut velocity,mut mass,c,r+6,2,row,slab,pts[p+5],x-0.5,y-0.5,z)
+        affine_scatter(mut velocity,mut mass,c,r,0,row,slab,pts[p].vx,x,y-0.5,z-0.5)
+        affine_scatter(mut velocity,mut mass,c,r+3,1,row,slab,pts[p].vy,x-0.5,y,z-0.5)
+        affine_scatter(mut velocity,mut mass,c,r+6,2,row,slab,pts[p].vz,x-0.5,y-0.5,z)
     }
 }
 
@@ -79,16 +79,16 @@ priv fn gradient(g: [f32], mut c: [f32], r: u64, axis: u64, row: u64, slab: u64,
     c[r+2] = (1.0-dy)*(cx-ax)+dy*(ex-bx)
 }
 
-pub fn affine_gradients(pts: [f32], velocity: [f32], mut c: [f32], grid: Grid) {
+priv fn affine_gradients(pts: [Particle], velocity: [f32], mut c: [f32], grid: Grid) {
     let row = grid.nx*3
     let slab = grid.slab*3
     let inv = 1.0/grid.h
-    for i in 0..pts.len()/7 {
-        let p = 7*i
+    for i in 0..pts.len() {
+        let p = i
         let r = 9*i
-        let x = pts[p]*inv + grid.nx.to_f32()*0.5
-        let y = pts[p+1]*inv + 2.0
-        let z = pts[p+2]*inv + 2.0
+        let x = pts[p].x*inv + grid.nx.to_f32()*0.5
+        let y = pts[p].y*inv + 2.0
+        let z = pts[p].z*inv + 2.0
         gradient(velocity,mut c,r,0,row,slab,x,y-0.5,z-0.5)
         gradient(velocity,mut c,r+3,1,row,slab,x-0.5,y,z-0.5)
         gradient(velocity,mut c,r+6,2,row,slab,x-0.5,y-0.5,z)

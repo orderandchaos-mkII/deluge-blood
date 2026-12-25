@@ -53,3 +53,32 @@ test "a sweep of sphere chords agrees with analytic path length" {
         assert hit.normal.dot(r.at(hit.t).unit()) > 0.99995
     }
 }
+
+test "SIMD leaf masks match scalar classification for all tails" {
+    let seed = 283u64
+    for width in 17..=24u64 {
+        let height = width-1
+        let depth = width+2
+        let plane = width*height
+        let d = Vec.filled<f32>(plane*depth,0.0)
+        for q in mut d {
+            seed = deluge.advance(seed)
+            q = if seed%19 == 0 { 0.5 } else { deluge.uniform(seed) }
+        }
+        let f = deluge.Field { nx:width,ny:height,nz:depth,plane,dx:0.1,
+            x0:-0.5,y0:0.0,z0:0.0,iso:0.5,density:d,support:[] }
+        let grid = Volume.new(f)
+        for z in 0..depth-1 {
+            for y in 0..height-1 {
+                for x in 0..width-1 {
+                    let i = x+y*width+z*plane
+                    let ref = mixed(grid.field.density,i,width,plane,0.5)
+                    let tile = x/4+y/4*grid.lrow+z/4*grid.lslab
+                    let mask = grid.leaf[tile]&bit(x,y,z)
+                    assert ref == (mask != 0)
+                    if ref { assert grid.coarse[x/16+y/16*grid.crow+z/16*grid.cslab] == 1 }
+                }
+            }
+        }
+    }
+}

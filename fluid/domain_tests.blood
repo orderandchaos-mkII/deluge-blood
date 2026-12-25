@@ -22,7 +22,7 @@ test "a hydrostatic tank stays at rest and pressure is linear in depth" {
     let g = Grid.new(1.0,1.0,1.0,0.0625)
     let sim = Solver.new(g,g.capacity(1.0),Options { relative_tolerance: 0.000001, absolute_tolerance: 0.00000001 })
     sim.fill(bounds(0.0,0.5,0.25,1.0,1.0,0.5),0.0,0.0,0.0)
-    assert sim.count == 16384
+    assert sim.particles.len() == 16384
     let dt = 0.004f32
     sim.step(dt)
     assert sim.stats.iterations > 0
@@ -45,7 +45,8 @@ test "diffusion smooths a velocity jump with no net momentum change" {
     mass[f] = 1.0
     mass[f+3] = 1.0
     v[f] = 1.0
-    diffuse(mut v,mass,solid,grid.nx,grid.slab,0.125)
+    let scratch = Vec.filled<f32>(v.len(),0.0)
+    diffuse(mut v,mut scratch,mass,solid,grid.nx,grid.slab,0.125)
     assert v[f] == 0.875
     assert v[f+3] == 0.125
 }
@@ -55,8 +56,8 @@ test "an unsupported parcel falls at constant acceleration" {
     let sim = Solver.new(g,8,Options {})
     sim.add(0.0,0.5,0.8,0.0,0.0,0.0)
     for k in 0..10u64 { sim.step(0.005) }
-    assert std.f32.abs(sim.markers[5] + 9.81*0.05) < 0.00001
-    assert sim.count == 1
+    assert std.f32.abs(sim.particles[0].vz + 9.81*0.05) < 0.00001
+    assert sim.particles.len() == 1
 }
 
 test "particle cache preserves identity and bounds error by half a quantization step" {
@@ -70,7 +71,9 @@ test "particle cache preserves identity and bounds error by half a quantization 
     assert frame.number == 37
     assert frame.xyz.len() == 6
     for j in 0..6u64 {
-        assert std.f32.abs(frame.xyz[j]-tank.markers[7*(j/3)+j%3]) < 0.000012
+        let p = tank.particles[j/3]
+        let axes = [p.x,p.y,p.z]
+        assert std.f32.abs(frame.xyz[j]-axes[j%3]) < 0.000012
     }
     let short = try unpack_frame(packed[..packed.len()-1])
     assert short.is_err()
@@ -78,14 +81,14 @@ test "particle cache preserves identity and bounds error by half a quantization 
 
 test "a tangential current is not damped by a stationary slip wall" {
     let grid = Grid.new(1.0,1.0,1.0,0.0625)
-    let sim = Solver.new(grid,grid.capacity(1.0),Options { gravity: 0.0, flip: 0.0 })
+    let sim = Solver.new(grid,grid.capacity(1.0),Options { gravity: 0.0, transfer: .Pic })
     sim.fill(bounds(0.0,0.5,0.5,1.0,1.0,1.0),0.0,1.0,0.0)
     // Inspect a supported pair away from the two ends of the current.
     let g = Vec.filled<f32>(3*grid.size,0.0)
     let old = Vec.filled<f32>(3*grid.size,0.0)
     let mass = Vec.filled<f32>(3*grid.size,0.0)
     let occ = Vec.filled<u8>(grid.size,0)
-    deposit(sim.markers,mut g,mut mass,mut occ,grid.nx,grid.slab,1.0/grid.h)
+    deposit(sim.particles,mut g,mut mass,mut occ,grid.nx,grid.slab,1.0/grid.h)
     faces(mut g,mut old,mass,sim.solid,sim.inlet,grid.nx,grid.slab,0.001,0.0)
     free_slip(mut g,mut old,mass,sim.solid,grid.nx,grid.slab)
     let i = grid.cell(0.0,0.5,0.02)

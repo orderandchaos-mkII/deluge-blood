@@ -6,9 +6,7 @@ namespace deluge
 @derive(Copy)
 pub struct Options {
     pub gravity: f32 = 9.81
-    pub affine: bool = false
-
-    pub flip: f32 = 0.98
+    pub transfer: Transfer = .Flip { fraction: 0.98 }
     pub residual_advection: f32 = 0.0
     pub compression: f32 = 0.0
     pub viscosity: f32 = 0.0
@@ -21,16 +19,16 @@ pub struct Options {
 pub struct Solver {
     pub grid: Grid
     pub config: Options
-    pub count: u64 = 0
     pub tick: u64 = 0
     pub time: f64 = 0.0
     pub wet: u64 = 0
-    pub markers: Vec<f32>
+    pub particles: Vec<Particle>
     pub inlet: Vec<f32>
     pub solid: Vec<u8>
     pub pressure: Vec<f32>
     pub velocity: Vec<f32>
-    pub gradients: Vec<f32>
+    priv gradients: Vec<f32>
+    priv diffusion: Vec<f32>
 
     pub stats: Residual = Residual {}
     priv original: Vec<f32>
@@ -43,11 +41,12 @@ pub struct Solver {
 
 pub fn Solver.new(grid: Grid, capacity: u64, config: Options) -> Solver {
     let n = grid.size
-    assert config.viscosity >= 0.0 && config.flip >= 0.0 && config.flip <= 1.0
+    assert config.viscosity >= 0.0 && config.transfer.blend() >= 0.0 && config.transfer.blend() <= 1.0
     Solver {
         grid, config,
-        markers: Vec.filled<f32>(capacity * 7,0.0),
-        gradients: Vec.filled<f32>(if config.affine { 9*capacity } else { 0 },0.0),
+        particles: Vec.with_capacity<Particle>(capacity),
+        gradients: Vec.with_capacity<f32>(if config.transfer.is_affine() { 9*capacity } else { 0 }),
+        diffusion: [],
 
         inlet: Vec.filled<f32>(grid.nx * grid.nz,0.0),
         solid: grid.boundary(), pressure: Vec.filled<f32>(n,0.0),
@@ -61,21 +60,12 @@ pub fn Solver.new(grid: Grid, capacity: u64, config: Options) -> Solver {
 /// Metres cubed. Eight equal-volume markers in each initially full cell.
 pub fn Solver.volume(s: Solver) -> f32 {
     let r = s.grid.h * 0.5
-    s.count.to_f32() * r*r*r
+    s.particles.len().to_f32() * r*r*r
 }
 
 pub fn Solver.add(mut s: Solver,x: f32,y: f32,z: f32,vx: f32,vy: f32,vz: f32) {
-    let p = 7*s.count
-    assert p + 6 < s.markers.len()
     assert s.solid[s.grid.cell(x,y,z)] == 0
-    s.markers[p] = x
-    s.markers[p+1] = y
-    s.markers[p+2] = z
-    s.markers[p+3] = vx
-    s.markers[p+4] = vy
-    s.markers[p+5] = vz
-    s.markers[p+6] = s.count.to_f32()
-    s.count += 1
+    s.particles.push(Particle { x,y,z,vx,vy,vz })
 }
 
 pub fn Solver.fill(mut s: Solver, b: Box3, vx: f32,vy: f32,vz: f32) {
@@ -94,12 +84,8 @@ pub fn Solver.fill(mut s: Solver, b: Box3, vx: f32,vy: f32,vz: f32) {
 
 pub fn Solver.speed(s: Solver) -> f32 {
     let peak: f32 = 0.0
-    for i in 0..s.count {
-        let p = 7*i
-        let vx = s.markers[p+3]
-        let vy = s.markers[p+4]
-        let vz = s.markers[p+5]
-        peak = std.num.max(peak,vx*vx+vy*vy+vz*vz)
+    for p in s.particles {
+        peak = std.num.max(peak,p.vx*p.vx+p.vy*p.vy+p.vz*p.vz)
     }
     std.f32.sqrt(peak)
 }
@@ -114,30 +100,31 @@ pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
     std.num.min(adv,visc)
 }
 
-pub fn Solver.step(mut s: Solver, dt: f32) {
+priv fn solve_grid(mut s: Solver, dt: f32) {
     let g = s.grid
     let cfg = s.config
-    let len = 7 * s.count
-    assert dt > 0.0 && len <= s.markers.len()
+    assert dt > 0.0 && std.f32.is_finite(dt)
     s.time += dt.to_f64()
     s.tick += 1
-    if s.count == 0 { return }
+    if s.particles.is_empty() { s.wet = 0
+        s.stats = Residual {}
+        return }
     std.slice.fill(mut s.velocity,0.0)
     std.slice.fill(mut s.original,0.0)
     std.slice.fill(mut s.mass,0.0)
     std.slice.fill(mut s.occupied,0u8)
-    let blend = cfg.flip
-    if cfg.affine {
-        deposit_affine(s.markers[..len],s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
-        blend = 0.0
+    if cfg.transfer.is_affine() {
+        while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
+        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
     } else {
-        deposit(s.markers[..len],mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+        deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
     }
 
     faces(mut s.velocity,mut s.original,s.mass,s.solid,s.inlet,g.nx,g.slab,dt,cfg.gravity)
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
     if cfg.viscosity > 0.0 {
-        diffuse(mut s.velocity,s.mass,s.solid,g.nx,g.slab,cfg.viscosity*dt/(g.h*g.h))
+        if s.diffusion.len() != s.velocity.len() { s.diffusion = Vec.filled<f32>(s.velocity.len(),0.0) }
+        diffuse(mut s.velocity,mut s.diffusion,s.mass,s.solid,g.nx,g.slab,cfg.viscosity*dt/(g.h*g.h))
     }
     s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
                 g.nx,g.slab,cfg.compression*g.h/dt)
@@ -146,8 +133,44 @@ pub fn Solver.step(mut s: Solver, dt: f32) {
                           cfg.relative_tolerance,cfg.absolute_tolerance)
     project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
-    if cfg.affine { affine_gradients(s.markers[..len],s.velocity,mut s.gradients,g) }
+}
 
-    transport(mut s.markers.slice_mut(0,len),s.velocity,s.original,s.solid,g.nx,g.slab,
-              1.0/g.h,dt,blend,cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag)
+priv fn gather(mut particles: [Particle], v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
+    transport(mut particles,v,old,walls,g.nx,g.slab,1.0/g.h,dt,cfg.transfer.blend(),
+              cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag)
+}
+
+/// Serial reference path. Pure apart from mutation of this solver.
+pub fn Solver.step(mut s: Solver, dt: f32) {
+    solve_grid(mut s,dt)
+    if s.particles.is_empty() { return }
+    if s.config.transfer.is_affine() { affine_gradients(s.particles,s.velocity,mut s.gradients,s.grid) }
+    gather(mut s.particles,s.velocity,s.original,s.solid,s.grid,s.config,dt)
+}
+
+/// A task owns only the particles it advances. All tasks read the same
+/// projected field. A separate barrier protects APIC's gradient sampling.
+priv fn gather_parallel(mut particles: [Particle], v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut particles,4096) { _,mut batch =>
+        gather(mut batch,v,old,walls,g,cfg,dt)
+    }
+}
+
+priv fn gradients_parallel(points: [Particle], v: [f32], mut c: [f32], g: Grid) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut c,9*4096) { i,mut part =>
+        let start = i*4096
+        affine_gradients(points[start..start+part.len()/9],v,mut part,g)
+    }
+}
+
+pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
+    if s.particles.len() < 16384 || std.tasks.Tasks.width() < 2 {
+        s.step(dt)
+        return
+    }
+    solve_grid(mut s,dt)
+    if s.config.transfer.is_affine() {
+        gradients_parallel(s.particles,s.velocity,mut s.gradients.slice_mut(0,9*s.particles.len()),s.grid)
+    }
+    gather_parallel(mut s.particles,s.velocity,s.original,s.solid,s.grid,s.config,dt)
 }

@@ -47,6 +47,27 @@ pub fn normalization(radius: f32) -> f32 {
 /// Reconstruct an arbitrary point cloud supplied as [x0,y0,z0,x1,...].
 /// The active bounds are aligned to the same lattice in every frame.
 pub fn reconstruct(xyz: [f32], spacing: f32, options: SurfaceOptions) -> Field fails { SurfaceError } {
+    let (f,cloud) = prepare_cloud(xyz,spacing,options)?
+    density(cloud.ordered,cloud.offsets,cloud.ids,mut f.support,mut f.density,cloud.search)
+    f
+}
+
+/// Transfer in stable spatial order. Disjoint output slabs require no
+/// per-voxel locks or atomic arithmetic, irrespective of the pool width.
+pub fn reconstruct_parallel(xyz: [f32], spacing: f32, options: SurfaceOptions) -> Field needs { std.tasks.Tasks } fails { SurfaceError } {
+    let (f,cloud) = prepare_cloud(xyz,spacing,options)?
+    density_parallel(cloud.ordered,cloud.offsets,cloud.ids,mut f.support,mut f.density,cloud.search)
+    f
+}
+
+priv struct Cloud {
+    ordered: Vec<f32>
+    offsets: Vec<u32>
+    ids: Vec<u32>
+    search: Search
+}
+
+priv fn prepare_cloud(xyz: [f32], spacing: f32, options: SurfaceOptions) -> (Field,Cloud) fails { SurfaceError } {
     let opt = options
     let k = opt.samples_per_cell
     let step = opt.stride
@@ -91,25 +112,24 @@ pub fn reconstruct(xyz: [f32], spacing: f32, options: SurfaceOptions) -> Field f
     if plane*nz > opt.budget || n > 0xffff_fffe { fail .TooLarge }
     let field = Vec.filled<f32>(plane*nz,0.0)
     let weights = Vec.filled<f32>(n,0.0)
-    if n != 0 {
-        let support = 1.21f32
-        let row = std.f32.ceil(nx.to_f32()/(k*support)).to_u64()
-        let slab = row*std.f32.ceil(ny.to_f32()/(k*support)).to_u64()
-        let total = slab*std.f32.ceil(nz.to_f32()/(k*support)).to_u64()
-        let offsets = Vec.filled<u32>(total+1,0)
-        let ordered = Vec.filled<f32>(3*n,0.0)
-        let ids = Vec.filled<u32>(n,0)
-        {
-            let input = Vec.filled<f32>(3*n,0.0)
-            for a in 0..n {
-                for j in 0..3u64 { input[3*a+j] = (xyz[3*a*step+j]-lower[j])*inv }
-            }
-            bins(input,mut offsets,mut ordered,mut ids,row,slab,1.0/support)
+    let support = 1.21f32
+    let row = std.f32.ceil(nx.to_f32()/(k*support)).to_u64()
+    let slab = row*std.f32.ceil(ny.to_f32()/(k*support)).to_u64()
+    let total = slab*std.f32.ceil(nz.to_f32()/(k*support)).to_u64()
+    let offsets = Vec.filled<u32>(total+1,0)
+    let ordered = Vec.filled<f32>(3*n,0.0)
+    let ids = Vec.filled<u32>(n,0)
+    {
+        let input = Vec.filled<f32>(3*n,0.0)
+        for a in 0..n {
+            for j in 0..3u64 { input[3*a+j] = (xyz[3*a*step+j]-lower[j])*inv }
         }
-        let floor_z = if opt.floor { -lower[2]*inv } else { -1.0f32 }
-        density(ordered,offsets,ids,mut weights,mut field,row,slab,1.0/support,
-                nx,plane,k,opt.radius,opt.centering,floor_z,opt.min_neighbors,opt.anisotropy)
+        bins(input,mut offsets,mut ordered,mut ids,row,slab,1.0/support)
     }
-    Field { nx,ny,nz,plane,dx,x0:lower[0],y0:lower[1],z0:lower[2],iso,
-            density:field,support:weights }
+    let floor_z = if opt.floor { -lower[2]*inv } else { -1.0f32 }
+    let search = Search { row,slab,inv:1.0/support,nx,plane,voxels:k,radius:opt.radius,
+                          mean:opt.centering,floor_z,threshold:opt.min_neighbors,warp:opt.anisotropy }
+    let f = Field { nx,ny,nz,plane,dx,x0:lower[0],y0:lower[1],z0:lower[2],iso,
+                    density:field,support:weights }
+    (f,Cloud { ordered,offsets,ids,search })
 }

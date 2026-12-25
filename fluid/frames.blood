@@ -11,7 +11,7 @@ pub struct Frame {
 }
 
 pub fn pack_frame(s: Solver, number: u64) -> Vec<u8> {
-    let out = Vec.with_capacity<u8>(40 + 6*s.count)
+    let out = Vec.with_capacity<u8>(40 + 6*s.particles.len())
     let g = s.grid
     let dx = g.h*(g.nx-4).to_f32()
     let sx = dx/65535.0
@@ -19,17 +19,16 @@ pub fn pack_frame(s: Solver, number: u64) -> Vec<u8> {
     let sz = g.h*(g.nz-4).to_f32()/65535.0
     out.push_str("DLG1")
     out.push_u32_le(number.to_u32())
-    out.push_u32_le(s.count.to_u32())
+    out.push_u32_le(s.particles.len().to_u32())
     out.push_u32_le(std.f32.to_bits(g.h))
     out.push_u32_le(std.f32.to_bits(s.time.to_f32()))
     out.push_u32_le(std.f32.to_bits(sx))
     out.push_u32_le(std.f32.to_bits(sy))
     out.push_u32_le(std.f32.to_bits(sz))
-    for i in 0..s.count {
-        let p = 7*i
-        out.push_u16_le((cap((s.markers[p]+0.5*dx)/sx,0.0,65535.0)+0.5).to_u16())
-        out.push_u16_le((cap(s.markers[p+1]/sy,0.0,65535.0)+0.5).to_u16())
-        out.push_u16_le((cap(s.markers[p+2]/sz,0.0,65535.0)+0.5).to_u16())
+    for p in s.particles {
+        out.push_u16_le((cap((p.x+0.5*dx)/sx,0.0,65535.0)+0.5).to_u16())
+        out.push_u16_le((cap(p.y/sy,0.0,65535.0)+0.5).to_u16())
+        out.push_u16_le((cap(p.z/sz,0.0,65535.0)+0.5).to_u16())
     }
     out
 }

@@ -67,11 +67,11 @@ pub fn look(folder: str,index: u64,path: str,width: u64,samples: u64,voxels: f32
     let frame = read_frame(folder,index)?
     let plate = load_projection("reference/01.png")?
     let env = room(frame.time,plate)
-    let .Ok(f) = try deluge.reconstruct(frame.xyz,frame.h,deluge.SurfaceOptions { floor:true,samples_per_cell:voxels }) else {
+    let .Ok(f) = try deluge.reconstruct_parallel(frame.xyz,frame.h,deluge.SurfaceOptions { floor:true,samples_per_cell:voxels }) else {
         fail std.Malformed { at: 32 }
     }
     std.sys.Stdio.write_out("${frame.xyz.len()/3} points, ${f.nx} × ${f.ny} × ${f.nz} in ${start.elapsed_ms()} ms\n")?
-    let volume = optics.Volume.new(f)
+    let volume = optics.Volume.new_parallel(f)
     let viewer = optics.View { volume,liquid:practical(),scene:env }
     let options = optics.Exposure { width,height:width*9/16,samples }
     std.sys.Stdio.write_out("Tracing with ${std.tasks.Tasks.width()} workers after ${start.elapsed_ms()} ms\n")?

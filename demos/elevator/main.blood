@@ -12,17 +12,17 @@ pub fn read_frame(folder: str, index: u64) -> deluge.Frame needs { std.sys.Fs } 
     f
 }
 
-priv fn bake(dest: str, mm: u64, frames: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     assert mm >= 12 && mm <= 120 && frames > 0 && frames <= 216
     std.sys.Fs.make_dir_all(dest)?
     let g = domain(mm.to_f32()/1000.0)
     let cfg = deluge.Options {
-        flip: 0.994, residual_advection: 0.26, compression: 0.046, floor_drag: 0.078,
+        transfer: .Flip { fraction: 0.994 }, residual_advection: 0.26, compression: 0.046, floor_drag: 0.078,
         relative_tolerance: 0.002, absolute_tolerance: 0.000004, max_iterations: 64
     }
     let sim = deluge.Solver.new(g,g.capacity(8.8),cfg)
     build_set(g,mut sim.solid)
-    let control = [1.316f32,0.076,0.358,6.90,7.36,1.88]
+    let control = Gate {}
     let phase = Vec.filled<f32>(4*g.nx*g.nz,0.0)
     let seed: u64 = 237
     for f in mut phase {
@@ -44,9 +44,9 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.sys.Fs, std.sys.Clock,
             let parts = std.f64.ceil(remaining / sim.step_bound(peak,0.92).to_f64())
             let dt = (remaining/parts).to_f32()
             std.slice.fill(mut sim.inlet,0.0)
-            sim.count = emit(mut sim.markers,mut phase,mut sim.inlet,sim.count,1+sim.tick*7823,
+            emit(mut sim.particles,mut phase,mut sim.inlet,1+sim.tick*7823,
                              g.nx,g.nz,g.h,sim.time.to_f32()+0.5*dt,dt,control)
-            sim.step(dt)
+            sim.step_parallel(dt)
             steps += 1
             residual = std.num.max(residual,sim.stats.final_rms)
             iters = std.num.max(iters,sim.stats.iterations)
@@ -54,7 +54,7 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.sys.Fs, std.sys.Clock,
         let bytes = deluge.pack_frame(sim,frame)
         std.sys.Fs.write_atomic(path_for(dest,frame,"flow"),bytes)?
         let ms = start.elapsed_ms()
-        let line = "$frame,${sim.time},${sim.count},${sim.volume()},${sim.wet},$steps,${sim.speed()},$iters,$residual,$ms\n"
+        let line = "$frame,${sim.time},${sim.particles.len()},${sim.volume()},${sim.wet},$steps,${sim.speed()},$iters,$residual,$ms\n"
         report.push_str(line)
         std.sys.Stdio.write_out(line)?
         std.sys.Fs.write_atomic("$dest/measurements.csv",report)?
@@ -71,7 +71,9 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fa
         return
     }
     if a.len() == 4 && a[0] == "simulate" {
-        bake(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?)?
+        provide { std.tasks.PoolTasks } {
+            bake(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?)?
+        }
     } else {
         std.sys.Stdio.write_out("Deluge  /  elevator\nsimulate DIRECTORY CELL_MM FRAMES\n")?
     }

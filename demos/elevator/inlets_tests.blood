@@ -10,12 +10,13 @@ test "panel travel is monotone and limited by its stop" {
     }
     assert last > 0.4979
 }
-test "inlet reports insufficient capacity without writing beyond it" {
-    let points = Vec.filled<f32>(7, 0.0)
+test "inlet grows the particle store while preserving earlier identities" {
+    let points = Vec.with_capacity<deluge.Particle>(1)
+    points.push(deluge.Particle { x:0.0, y:0.0, z:1.0 })
     let phase = Vec.filled<f32>(80 * 80, 0.0)
     let flow = Vec.filled<f32>(40 * 40, 0.0)
-    let controls = [1.06f32, 0.111, 0.454, 8.96, 8.90, 2.18]
-    let n = emit(mut points, mut phase, mut flow, 0, 78, 40, 40, 0.1, 0.2, 0.02, controls)
-    assert n == 2
-    assert points[1] > 0.0
+    emit(mut points,mut phase,mut flow,78,40,40,0.1,0.2,0.02,Gate {})
+    assert points.len() > 2
+    assert points[0].z == 1.0
+    assert points[1].y > 0.0
 }

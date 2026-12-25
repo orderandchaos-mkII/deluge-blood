@@ -1,0 +1,43 @@
+namespace deluge
+
+priv fn pool_case(transfer: Transfer) -> Solver {
+    let grid = Grid.new(1.0,1.5,1.0,0.0625)
+    let tank = Solver.new(grid,35000,Options { transfer, viscosity:0.00012 })
+    tank.fill(bounds(0.0,0.5,0.5,1.0,1.0,1.0),0.031,0.11,0.07)
+    tank.add(0.1,1.31,0.5,0.13,0.025,-0.13)
+    tank
+}
+
+test "a pooled step is bitwise equivalent for PIC, FLIP and APIC including partial chunks" {
+    let modes = [Transfer.Pic, Transfer.Flip { fraction:0.98 }, Transfer.Apic]
+    for mode in modes {
+        let left = pool_case(mode)
+        let right = pool_case(mode)
+        assert left.particles.len() == 32769
+        for it in 0..3u64 {
+            left.step(0.003)
+            provide { std.tasks.PoolTasks } { right.step_parallel(0.003) }
+            assert left.stats.final_rms == right.stats.final_rms
+            for j in 0..left.particles.len() {
+                let a = left.particles[j]
+                let b = right.particles[j]
+                let l = [a.x,a.y,a.z,a.vx,a.vy,a.vz]
+                let r = [b.x,b.y,b.z,b.vx,b.vy,b.vz]
+                for k in 0..6u64 { assert std.f32.to_bits(l[k]) == std.f32.to_bits(r[k]) }
+            }
+        }
+    }
+}
+
+// Budgets apply only after the pressure workspace has reached a steady size.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_step(mut s: Solver) {
+    s.step(0.0005)
+}
+
+test "a warmed serial step has no allocations or implicit copies, even with diffusion" {
+    let tank = pool_case(.Apic)
+    tank.step(0.0005)
+    warmed_step(mut tank)
+    assert tank.tick == 2
+}

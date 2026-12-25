@@ -1,0 +1,45 @@
+namespace deluge
+
+test "irregular slabs build identical fields on serial and pooled tasks" {
+    let n = 22529u64
+    let xyz = Vec.filled<f32>(3*n,0.0)
+    let state = 329u64
+    for i in 0..xyz.len() {
+        state = advance(state)
+        xyz[i] = 0.53*uniform(state)-0.27
+    }
+    let options = SurfaceOptions { samples_per_cell:2.37, radius:1.21 }
+    let a = reconstruct(xyz,0.037,options)?
+    provide { std.tasks.PoolTasks } {
+        let b = reconstruct_parallel(xyz,0.037,options)?
+        assert a.density.len() == b.density.len()
+        for j in 0..a.density.len() {
+            assert std.f32.to_bits(a.density[j]) == std.f32.to_bits(b.density[j])
+        }
+        for j in 0..n { assert a.support[j] == b.support[j] }
+    }
+}
+
+test "invalid spacing, malformed positions and oversized grids return typed failures" {
+    let point = [0.3f32,0.5,0.4]
+    let partial = try reconstruct(point[..2],0.01,SurfaceOptions {})
+    assert partial is .Err(.InvalidInput)
+    let bad = try reconstruct(point,0.0,SurfaceOptions {})
+    assert bad is .Err(.InvalidInput)
+    let limit = try reconstruct(point,0.1,SurfaceOptions { budget:100 })
+    assert limit is .Err(.TooLarge)
+}
+
+test "volume normalization reproduces the interior density of a uniform column" {
+    let h = 0.1f32
+    let points = Vec.new<f32>()
+    for i in 0..8000u64 {
+        points.push(((i%20).to_f32()-9.5)*0.05)
+        points.push(((i/20%20).to_f32()-9.5)*0.05)
+        points.push(((i/400).to_f32()-9.5)*0.05)
+    }
+    let field = reconstruct(points,h,SurfaceOptions { anisotropy:0.0 })?
+    let center = std.f32.round(-field.x0/field.dx).to_u64()
+    let at = center*(1+field.nx+field.plane)
+    assert std.f32.abs(field.density[at]/normalization(0.98)-1.0) < 0.07
+}

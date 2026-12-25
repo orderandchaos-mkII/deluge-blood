@@ -1,0 +1,27 @@
+namespace deluge
+
+/// Fixed-state input avoids comparing a quiet initial tank to a broken wave.
+/// Restore the same marker coordinates and pressure before every iteration.
+priv fn measure_step(mut b: std.perf.Bencher, mode: Transfer) -> u64 {
+    let grid = Grid.new(1.0,1.5,1.0,0.0625)
+    let s = Solver.new(grid,32768,Options { transfer:mode })
+    s.fill(bounds(0.0,0.5,0.5,1.0,1.0,1.0),0.0,0.0,0.0)
+    let input = s.particles.clone()
+    let sum = 0u64
+    while b.step() {
+        std.slice.copy_from(mut s.particles,input)
+        std.slice.fill(mut s.pressure,0.0)
+        if mode.is_affine() { std.slice.fill(mut s.gradients,0.0) }
+        s.step(0.003)
+        sum = sum.wrapping_add(std.f32.to_bits(s.particles[165].vz).to_u64())
+    }
+    sum
+}
+
+pub fn bench_flip(mut b: std.perf.Bencher) -> u64 {
+    measure_step(mut b,.Flip { fraction:0.98 })
+}
+
+pub fn bench_apic(mut b: std.perf.Bencher) -> u64 {
+    measure_step(mut b,.Apic)
+}

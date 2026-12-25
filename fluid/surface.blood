@@ -9,7 +9,7 @@ priv fn bucket(x: f32, s: f32, z: f32, row: u64, slab: u64, inv: f32) -> u64 {
 
 // Stable counting sort. Packed ranges avoid linked-list random reads while
 // retaining the source index for persistent spray, attributes and velocity.
-pub fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32], row: u64, slab: u64, inv: f32) {
+priv fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32], row: u64, slab: u64, inv: f32) {
     let n = points.len() / 3
     for i in 0..n {
         let p = 3 * i
@@ -38,11 +38,54 @@ pub fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32],
 // The weighted neighbourhood covariance follows the local flow sheet. We
 // regularize before inversion instead of diagonalizing each small matrix.
 // det(metric) = 1 preserves kernel volume under anisotropic stretching.
-pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], row: u64, slab: u64, inv: f32, nx: u64, plane: u64, voxels: f32, radius: f32, mean: f32, floor_z: f32, threshold: f32, warp: f32) {
+@derive(Copy)
+priv struct Kernel {
+    cx: f32 = 0.0
+    cy: f32 = 0.0
+    cz: f32 = 0.0
+    rx: f32 = 0.0
+    ry: f32 = 0.0
+    rz: f32 = 0.0
+    ax: f32 = 0.0
+    ay: f32 = 0.0
+    az: f32 = 0.0
+    axy: f32 = 0.0
+    axz: f32 = 0.0
+    ayz: f32 = 0.0
+    gain: f32 = 0.0
+    weight: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Search {
+    row: u64
+    slab: u64
+    inv: f32
+    nx: u64
+    plane: u64
+    voxels: f32
+    radius: f32
+    mean: f32
+    floor_z: f32
+    threshold: f32
+    warp: f32
+}
+
+priv fn fit(ordered: [f32], start: [u32], cfg: Search, first: u64, mut result: [Kernel]) {
+    let inv = cfg.inv
+    let row = cfg.row
+    let slab = cfg.slab
+    let voxels = cfg.voxels
+    let radius = cfg.radius
+    let mean = cfg.mean
+    let floor_z = cfg.floor_z
+    let threshold = cfg.threshold
+    let warp = cfg.warp
     let inv2 = inv * inv
     let support = radius * voxels
     let r2 = support * support
-    for a in 0..ids.len() {
+    for index in 0..result.len() {
+        let a = first + index
         let p = 3 * a
         let x = ordered[p]
         let y = ordered[p + 1]
@@ -88,7 +131,7 @@ pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut 
                 }
             }
         }
-        weight[ids[a].to_u64()] = w
+        result[index].weight = w
         // Disconnected markers are rendered as separate moving droplets.
         if w < threshold {
             continue
@@ -141,12 +184,39 @@ pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut 
         if z - floor_z < 0.48 {
             gain *= 1.25
         }
-        for k in (cz - rz).to_u64() + 1..(cz + rz).to_u64() + 1 {
+        result[index] = Kernel { cx,cy,cz,rx,ry,rz,ax,ay,az,axy,axz,ayz,gain,weight:w }
+    }
+}
+
+// Each task owns an interval of whole z planes. The stable bin order fixes
+// the addition order at every sample, including those on task boundaries.
+priv fn splat(kernels: [Kernel], cfg: Search, first: u64, mut field: [f32]) {
+    let nx = cfg.nx
+    let plane = cfg.plane
+    let end = first+field.len()/plane
+    for shape in kernels {
+        if shape.gain == 0.0 { continue }
+        let cz = shape.cz
+        let lo = std.num.max(first,(cz-shape.rz).to_u64()+1)
+        let hi = std.num.min(end,(cz+shape.rz).to_u64()+1)
+        if hi <= lo { continue }
+        let cx = shape.cx
+        let cy = shape.cy
+        let rx = shape.rx
+        let ry = shape.ry
+        let ax = shape.ax
+        let ay = shape.ay
+        let az = shape.az
+        let axy = shape.axy
+        let axz = shape.axz
+        let ayz = shape.ayz
+        let gain = shape.gain
+        for k in lo..hi {
             let dz = k.to_f32() - cz
             let base = 1.0 - az * dz * dz
             for j in (cy - ry).to_u64() + 1..(cy + ry).to_u64() + 1 {
                 let dy = j.to_f32() - cy
-                let offset = k * plane + j * nx
+                let offset = (k-first) * plane + j * nx
                 let c = base - (ay * dy + ayz * dz) * dy
                 let line = axy * dy + axz * dz
                 for i in (cx - rx).to_u64() + 1..(cx + rx).to_u64() + 1 {
@@ -161,56 +231,42 @@ pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut 
     }
 }
 
-// Smooth the velocities in a compact neighbourhood of each surface vertex.
-// All velocity components remain in the input basis.
-pub fn velocities(ordered: [f32], start: [u32], ids: [u32], velocity: [f32], verts: [f32], mut result: [f32], row: u64, slab: u64, inv: f32) {
-    let inv2 = inv * inv
-    for a in 0..verts.len() / 3 {
-        let p = 3 * a
-        let x = verts[p]
-        let y = verts[p + 1]
-        let z = verts[p + 2]
-        let b = bucket(x, y, z, row, slab, inv) - 1 - row - slab
-        let w: f32 = 0.0
-        let vx: f32 = 0.0
-        let vy: f32 = 0.0
-        let vz: f32 = 0.0
-        for k in 0..3u64 {
-            for j in 0..3u64 {
-                let bin = b + k * slab + j * row
-                for other in start[bin].to_u64()..start[bin + 3].to_u64() {
-                    let o = 3 * other
-                    let dx = ordered[o] - x
-                    let dy = ordered[o + 1] - y
-                    let dz = ordered[o + 2] - z
-                    let q = 1.0 - (dx * dx + dy * dy + dz * dz) * inv2
-                    if q > 0.0 {
-                        let t = q * q * q
-                        let v = 3 * ids[other].to_u64()
-                        w += t
-                        vx += t * velocity[v]
-                        vy += t * velocity[v + 1]
-                        vz += t * velocity[v + 2]
-                    }
-                }
-            }
-        }
-        if w > 0.000001 {
-            result[p] = vx / w
-            result[p + 1] = vy / w
-            result[p + 2] = vz / w
-        }
-    }
+priv fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], cfg: Search) {
+    let shapes = Vec.filled<Kernel>(ids.len(),Kernel {})
+    fit(ordered,start,cfg,0,mut shapes)
+    for i in 0..ids.len() { weight[ids[i].to_u64()] = shapes[i].weight }
+    splat(shapes,cfg,0,mut field)
 }
 
-// Integrate density through the shallow runout. In water only a few cells
-// deep, the silhouette of individual markers otherwise dominates the glints.
-pub fn columns(field: [f32], mut depth: [f32], plane: u64, bottom: u64, limit: u64, mass: f32, spacing: f32) {
-    for k in bottom..limit {
-        let start = k * plane
-        for j in 0..plane {
-            depth[j] += spacing * cap(field[start + j] / mass, 0.0, 1.20)
+priv fn density_parallel(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], cfg: Search) needs { std.tasks.Tasks } {
+    let n = ids.len()
+    if n < 4096 || std.tasks.Tasks.width() < 2 {
+        density(ordered,start,ids,mut weight,mut field,cfg)
+        return
+    }
+    let shapes = Vec.filled<Kernel>(n,Kernel {})
+    std.tasks.par_for_chunks_mut(mut shapes,1024) { i,mut owned =>
+        fit(ordered,start,cfg,i*1024,mut owned)
+    }
+    for i in 0..n { weight[ids[i].to_u64()] = shapes[i].weight }
+    // Compute the tightest contiguous kernel ranges for the destination
+    // slabs. A kernel that straddles two slabs is clipped by both owners.
+    let depth = 4u64
+    let tiles = 1 + (field.len()/cfg.plane-1)/depth
+    let low = Vec.filled<u64>(tiles,n)
+    let high = Vec.filled<u64>(tiles,0)
+    for i in 0..n {
+        let shape = shapes[i]
+        if shape.gain == 0.0 { continue }
+        let lo = ((shape.cz-shape.rz).to_u64()+1)/depth
+        let hi = (shape.cz+shape.rz).to_u64()/depth
+        for j in lo..=hi {
+            if low[j] == n { low[j] = i }
+            high[j] = i+1
         }
+    }
+    std.tasks.par_for_chunks_mut(mut field,depth*cfg.plane) { i,mut owned =>
+        if low[i] < high[i] { splat(shapes[low[i]..high[i]],cfg,i*depth,mut owned) }
     }
 }
 
@@ -230,37 +286,6 @@ pub fn filter_depth(input: [f32], mut output: [f32], rows: u64, cols: u64, strid
             if i >= radius {
                 output[p + (i - radius) * stride] = sum * scale
             }
-        }
-    }
-}
-
-// Regularize only the grounded pool, retaining free sheets, splashes near
-// the props, and the breakup against the lens housing. The two wider
-// scales carry the wave and its front. A small raw contribution keeps
-// capillary-sized normal changes under the overhead reflection.
-pub fn runout(mut field: [f32], depth: [f32], mid: [f32], low: [f32], nx: u64, plane: u64, limit: u64, x0: f32, s0: f32, spacing: f32, iso: f32, strength: f32) {
-    for i in 0..plane {
-        let x = (i % nx).to_f32() * spacing + x0
-        let s = (i / nx).to_f32() * spacing + s0
-        let bank = ease((x + 1.36) / 0.54) * (1.0 - ease((x - 0.94) / 0.48))
-        let hall = ease((s - 0.33) / 0.76) * (1.0 - ease((s - 5.57) / 0.68))
-        let grounded = ease((mid[i] - 0.003) / 0.022)
-        let shallow = 1.0 - ease((low[i] - 0.296) / 0.14)
-        let amount = strength * bank * hall * grounded * shallow
-        if amount < 0.0001 {
-            continue
-        }
-        let d = 0.78 * low[i] + 0.156 * mid[i] + 0.064 * depth[i]
-        let crest = cap(d, 0.002, 0.503)
-        for k in 0..limit {
-            let z = k.to_f32() * spacing + s0
-            if z < -0.015 {
-                continue
-            }
-            let w = amount * (1.0 - ease((z - 0.469) / 0.17))
-            let c = cap(1.0 + (crest - z) / (1.60 * spacing),0.0,2.0)
-            let j = i + k * plane
-            field[j] += (c * iso - field[j]) * w
         }
     }
 }

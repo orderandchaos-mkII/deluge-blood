@@ -1,0 +1,32 @@
+namespace deluge
+
+/// Positions in metres, velocities in metres per second. The index in the
+/// solver's vector is a stable identity across steps and append operations.
+@derive(Copy)
+pub struct Particle {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    pub vz: f32 = 0.0
+}
+
+@derive(Copy)
+pub enum Transfer {
+    Pic
+    Flip { fraction: f32 }
+    Apic
+}
+
+pub fn Transfer.blend(transfer: Transfer) -> f32 {
+    match transfer {
+        .Pic => 0.0,
+        .Flip { fraction } => fraction,
+        .Apic => 0.0,
+    }
+}
+
+pub fn Transfer.is_affine(transfer: Transfer) -> bool {
+    transfer is .Apic
+}

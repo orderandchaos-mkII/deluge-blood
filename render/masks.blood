@@ -1,0 +1,45 @@
+// Kernel: classify four adjacent trilinear cells with f32x4 corner loads.
+// Reference: render/volume.blood#mixed
+// Test: render/volume_tests.blood#SIMD leaf masks match scalar classification for all tails
+namespace optics
+
+@inline(always)
+priv fn mask4(d: [f32], i: u64, nx: u64, plane: u64, iso: f32) -> u64 {
+    let cut = std.simd.f32x4.splat(iso)
+    let a = std.simd.f32x4.load_slice(d,i) >= cut
+    let b = std.simd.f32x4.load_slice(d,i+1) >= cut
+    let c = std.simd.f32x4.load_slice(d,i+nx) >= cut
+    let e = std.simd.f32x4.load_slice(d,i+nx+1) >= cut
+    let f = std.simd.f32x4.load_slice(d,i+plane) >= cut
+    let g = std.simd.f32x4.load_slice(d,i+plane+1) >= cut
+    let h = std.simd.f32x4.load_slice(d,i+plane+nx) >= cut
+    let j = std.simd.f32x4.load_slice(d,i+plane+nx+1) >= cut
+    let wet = a | b | c | e | f | g | h | j
+    let full = a & b & c & e & f & g & h & j
+    std.simd.boolx4.bitmask(wet ^ full).to_u64()
+}
+
+priv fn classify(field: deluge.Field, row: u64, slab: u64, begin: u64, mut leaf: [u64]) {
+    let nx = field.nx
+    let ny = field.ny
+    let end = std.num.min(begin + 4*(leaf.len()/slab),field.nz-1)
+    for z in begin..end {
+        for y in 0..ny-1 {
+            let base = z*field.plane+y*nx
+            let small = ((z-begin)/4)*slab+(y/4)*row
+            let shift = 4*(y&3)+16*(z&3)
+            let x = 0u64
+            while x+4 < nx {
+                let mask = mask4(field.density,base+x,nx,field.plane,field.iso)
+                leaf[small+x/4] |= mask << shift
+                x += 4
+            }
+            while x < nx-1 {
+                if mixed(field.density,base+x,nx,field.plane,field.iso) {
+                    leaf[small+x/4] |= bit(x,y,z)
+                }
+                x += 1
+            }
+        }
+    }
+}

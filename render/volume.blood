@@ -38,6 +38,20 @@ priv fn mixed(d: [f32], i: u64, nx: u64, slab: u64, iso: f32) -> bool {
 /// A trilinear interpolation is a convex combination of its corner values.
 /// Equal corner signs imply that the entire cell can safely be skipped.
 pub fn Volume.new(move field: deluge.Field) -> Volume {
+    let v = allocate_index(field)
+    classify(v.field,v.lrow,v.lslab,0,mut v.leaf)
+    collect_leaves(mut v)
+    v
+}
+
+pub fn Volume.new_parallel(move field: deluge.Field) -> Volume needs { std.tasks.Tasks } {
+    let v = allocate_index(field)
+    index_layers(v.field,v.lrow,v.lslab,mut v.leaf)
+    collect_leaves(mut v)
+    v
+}
+
+priv fn allocate_index(move field: deluge.Field) -> Volume {
     let nx = field.nx
     let ny = field.ny
     let nz = field.nz
@@ -47,22 +61,27 @@ pub fn Volume.new(move field: deluge.Field) -> Volume {
     let cs = cr*((ny+14)/16)
     let leaf = Vec.filled<u64>(slab*((nz+2)/4),0)
     let coarse = Vec.filled<u8>(cs*((nz+14)/16),0)
-    for z in 0..nz-1 {
-        for y in 0..ny-1 {
-            let base = z*field.plane+y*nx
-            let small = (z/4)*slab+(y/4)*row
-            let big = (z/16)*cs+(y/16)*cr
-            for x in 0..nx-1 {
-                if mixed(field.density,base+x,nx,field.plane,field.iso) {
-                    leaf[small+x/4] |= bit(x,y,z)
-                    coarse[big+x/16] = 1
-                }
-            }
-        }
-    }
     let lo = v3(field.x0,field.y0,field.z0)
     let hi = lo.mad(v3((nx-1).to_f32(),(ny-1).to_f32(),(nz-1).to_f32()),field.dx)
-    Volume { field, leaf, coarse, lrow:row, lslab:slab, crow:cr, cslab:cs, lo, hi }
+    Volume { field,leaf,coarse,lrow:row,lslab:slab,crow:cr,cslab:cs,lo,hi }
+}
+
+priv fn index_layers(field: deluge.Field,row: u64,slab: u64,mut leaf: [u64]) needs { std.tasks.Tasks } {
+    if std.tasks.Tasks.width() > 1 && field.density.len() >= 65536 {
+        std.tasks.par_for_chunks_mut(mut leaf,slab) { index,mut owned =>
+            classify(field,row,slab,4*index,mut owned)
+        }
+    } else { classify(field,row,slab,0,mut leaf) }
+}
+
+priv fn collect_leaves(mut v: Volume) {
+    let slab = v.lslab
+    let row = v.lrow
+    for i in 0..v.leaf.len() {
+        if v.leaf[i] == 0 { continue }
+        let big = ((i/slab)/4)*v.cslab + ((i%slab/row)/4)*v.crow + (i%row)/4
+        v.coarse[big] = 1
+    }
 }
 
 @inline(always)
