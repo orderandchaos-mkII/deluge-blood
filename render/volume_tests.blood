@@ -1,0 +1,55 @@
+namespace optics
+
+test "a grazing ray with both endpoints outside finds the earliest crossing" {
+    // (t - .2)(t - .7)(t + 1) = t³ + .1 t² - .76 t + .14
+    let t = first_root(Cubic { a:1.0,b:0.1,c:-0.76,d:0.14 })
+    assert std.f32.abs(t-0.2) < 0.00004
+    assert first_root(Cubic { a:0.0,b:1.0,c:-0.9,d:0.2 }) > 0.399
+    assert first_root(Cubic { a:0.0,b:0.0,c:1.0,d:1.0 }) < 0.0
+}
+
+priv fn unit_sphere() -> Volume {
+    let n = 49u64
+    let data = Vec.filled<f32>(n*n*n,0.0)
+    for i in 0..n*n*n {
+        let q = v3((i%n).to_f32()-24.0,((i/n)%n).to_f32()-24.0,(i/(n*n)).to_f32()-24.0).scale(0.0625)
+        data[i] = 2.0-q.dot(q)
+    }
+    Volume.new(deluge.Field { nx:n,ny:n,nz:n,plane:n*n,dx:0.0625,x0:-1.5,y0:-1.5,z0:-1.5,iso:1.0,density:data,support:[] })
+}
+
+test "hierarchy resolves a one metre sphere including both crossings and the cavity" {
+    let sphere = unit_sphere()
+    let r = ray(v3(0.0,3.0,0.0),v3(0.0,-1.0,0.0))
+    let .Some(front) = sphere.intersect(r,0.0,10.0) else { assert false
+        return }
+    assert front.entering
+    assert std.f32.abs(front.t-2.0) < 0.00001
+    assert front.normal.y > 0.999
+    let .Some(back) = sphere.intersect(r,front.t+0.0001,10.0) else { assert false
+        return }
+    assert !back.entering
+    assert std.f32.abs(back.t-4.0) < 0.00001
+    assert sphere.intersect(r,0.0,1.99).is_none()
+    let miss = ray(v3(1.01,3.0,0.0),r.direction)
+    assert sphere.intersect(miss,0.0,10.0).is_none()
+}
+
+test "a sweep of sphere chords agrees with analytic path length" {
+    let sphere = unit_sphere()
+    for i in 0..101u64 {
+        let phi = i.to_f32()*0.753
+        let pos = v3(std.f32.cos(phi),std.f32.sin(phi),0.0)
+        let dir = v3(-pos.y,pos.x,0.0)
+        let z = std.f32.sin(1.33*phi)*0.77
+        let off = 0.4*std.f32.cos(2.54*phi)
+        let r = ray(v3(0.0,0.0,z).mad(pos,off).mad(dir,-2.0),dir)
+        let expected = 2.0-std.f32.sqrt(1.0-off*off-z*z)
+        let .Some(hit) = sphere.intersect(r,0.0,8.0) else {
+            assert false
+            return
+        }
+        assert std.f32.abs(hit.t-expected) < 0.003
+        assert hit.normal.dot(r.at(hit.t).unit()) > 0.99995
+    }
+}

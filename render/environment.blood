@@ -1,0 +1,153 @@
+// Matte geometry and calibrated projective textures. Primary and secondary
+// rays hit the same geometry. Projection always uses the lens that captured
+// the texture, even after a ray has refracted through several interfaces.
+namespace optics
+
+pub fn srgb_to_linear(a: f32) -> f32 {
+    if a < 0.04045 { return a/12.92 }
+    std.f32.pow((a+0.055)/1.055,2.4)
+}
+
+pub fn linear_to_srgb(a: f32) -> f32 {
+    if a < 0.0031308 { return 12.92*a }
+    1.055*std.f32.pow(a,0.416666667)-0.055
+}
+
+pub fn rgb8(r: u8,g: u8,b: u8) -> V3 {
+    v3(srgb_to_linear(r.to_f32()/255.0),srgb_to_linear(g.to_f32()/255.0),srgb_to_linear(b.to_f32()/255.0))
+}
+
+pub struct Projection {
+    pub lens: Lens
+    pub frame_width: f32
+    pub frame_height: f32
+    pub exposure: f32 = 1.0
+    pub crop: f32 = 1.0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub data: Vec<V3> = []
+}
+
+pub fn Projection.from_plate(lens: Lens, width: f32, height: f32, img: Image, gain: f32, crop: f32) -> Projection {
+    let values = Vec.filled<f32>(256,0.0)
+    for i in 0..256u64 { values[i] = gain*srgb_to_linear(i.to_f32()/255.0) }
+    let data = Vec.filled<V3>(img.width*img.height,ZERO)
+    for i in 0..data.len() {
+        let q = img.channels*i
+        let r = values[img.pixels[q].to_u64()]
+        if img.channels == 1 {
+            data[i] = v3(r,r,r)
+        } else {
+            data[i] = v3(r,values[img.pixels[q+1].to_u64()],values[img.pixels[q+2].to_u64()])
+        }
+    }
+    Projection { lens, frame_width:width,frame_height:height,crop,exposure:gain,
+        width:img.width,height:img.height,data }
+}
+
+pub fn Projection.at(p: Projection, u: f32,v: f32) -> V3 {
+    let x = deluge.cap((u/p.frame_width)*p.width.to_f32()-0.5,0.0,(p.width-1).to_f32())
+    let y = deluge.cap(((v/p.frame_height-0.5)*p.crop+0.5)*p.height.to_f32()-0.5,0.0,(p.height-1).to_f32())
+    let i = std.num.min(x.to_u64(),p.width-2)
+    let j = std.num.min(y.to_u64(),p.height-2)
+    let dx = x-i.to_f32()
+    let dy = y-j.to_f32()
+    let a = j*p.width+i
+    let b = a+p.width
+    p.data[a].mix(p.data[a+1],dx).mix(p.data[b].mix(p.data[b+1],dx),dy)
+}
+
+@derive(Copy)
+pub struct Object {
+    pub lo: V3
+    pub hi: V3
+    pub color: V3
+    pub project: bool = true
+    pub receiver: bool = false
+    pub panel: u64 = 0
+    pub shift: f32 = 0.0
+    pub reflection: f32 = 0.0
+    pub pattern: u64 = 0
+}
+
+pub fn block(box: deluge.Box3, color: V3) -> Object {
+    let center = v3(box.x,box.y,box.z)
+    let extent = v3(box.width,box.depth,box.height).scale(0.5)
+    Object { lo:center.sub(extent), hi:center.add(extent), color }
+}
+
+/// An area source visible in reflections. 'right' and 'up' span its half
+/// width and half height respectively, in world space.
+@derive(Copy)
+pub struct Card {
+    priv center: V3
+    priv right: V3
+    priv up: V3
+    priv normal: V3
+    priv color: V3
+    priv feather: f32
+}
+
+pub fn card(position: V3,right: V3,up: V3,color: V3,feather: f32) -> Card {
+    Card { center:position,right:right.scale(1.0/right.dot(right)),up:up.scale(1.0/up.dot(up)),
+           normal:right.cross(up).unit(),color,feather }
+}
+
+pub struct Environment {
+    pub sky: V3 = V3 { x:0.075, y:0.069,z:0.06 }
+    pub projection: Projection
+    pub objects: Vec<Object> = []
+    pub cards: Vec<Card> = []
+}
+
+@derive(Copy)
+pub struct Background {
+    pub t: f32 = 100.0
+    pub id: u64 = 0
+    pub color: V3 = ZERO
+    pub reflectivity: f32 = 0.0
+}
+
+pub fn Environment.look(env: Environment,r: Ray,primary: bool) -> Background {
+    let t = 100.0f32
+    let id: u64 = 0
+    for i in 0..env.objects.len() {
+        let obj = env.objects[i]
+        let (a,b) = r.interval(obj.lo,obj.hi)
+        if a > 0.00001 && a < t && a <= b {
+            id = i+1
+            t = a
+        }
+    }
+    let c = env.sky
+    let strength: f32 = 0.0
+    if id != 0 {
+        let obj = env.objects[id-1]
+        let pos = r.at(t)
+        c = obj.color
+        let p = env.projection
+        strength = obj.reflection
+        if obj.project && p.width > 1 && pos.y < p.lens.position {
+            let (u,v) = project(p.lens,pos.x,pos.y,pos.z)
+            if (u >= 0.0 && u <= p.frame_width && v>=0.0 && v <= p.frame_height) || primary {
+                c = p.at(u,v)
+            }
+        }
+    }
+    if !primary {
+        for source in env.cards {
+            let den = r.direction.dot(source.normal)
+            if std.f32.abs(den) < 0.000001 { continue }
+            let dist = source.center.sub(r.origin).dot(source.normal)/den
+            if dist < 0.0 || dist > t { continue }
+            let q = r.at(dist).sub(source.center)
+            let x = q.dot(source.right)
+            let y = q.dot(source.up)
+            let d = x*x+y*y
+            if d < 1.0 {
+                c = c.mix(source.color,deluge.ease((1.0-d)/source.feather))
+            }
+        }
+    }
+    Background { t,id,color:c,reflectivity:strength }
+}

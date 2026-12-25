@@ -14,3 +14,74 @@ pub fn project(cam: Lens, x: f32, s: f32, z: f32) -> (f32,f32) {
     let scale = cam.focal / (cam.position - s)
     (cam.cx + x * scale, cam.cy + (cam.height - z) * scale)
 }
+
+@derive(Copy)
+pub struct Exposure {
+    pub width: u64 = 1152
+    pub height: u64 = 648
+    pub samples: u64 = 4
+    pub seed: u64 = 237
+    pub focus: f32 = 4.85
+    pub aperture_radius: f32 = 0.00445
+    pub gain: f32 = 1.0
+    pub pixel_filter: f32 = 1.0
+}
+
+@inline(always)
+priv fn fract(x: f32) -> f32 { x-std.f32.floor(x) }
+
+priv fn draw_rows(viewer: View, settings: Exposure, first: u64, mut result: [f32]) {
+    let cam = viewer.scene.projection.lens
+    let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
+    let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
+    let weight = settings.gain/settings.samples.to_f32()
+    let pixel_size = settings.pixel_filter
+    let origin = v3(0.0,cam.position,cam.height)
+    for offset in 0..result.len()/3 {
+        let i = offset+first
+        let x = (i%settings.width).to_f32()
+        let y = (i/settings.width).to_f32()
+        let state = deluge.advance(1+settings.seed+1097*i+37*i%189761)
+        state = deluge.advance(deluge.advance(state))
+        let jx = random(mut state)
+        let jy = random(mut state)
+        let sum = ZERO
+        for sample in 0..settings.samples {
+            // Randomly shifted low discrepancy sequence over the pixel.
+            let rx = fract(jx+0.754877666*sample.to_f32())-0.5
+            let ry = fract(jy+0.569840291*sample.to_f32())-0.5
+            let u = ((x+0.5+rx*pixel_size)*scale-cam.cx)/cam.focal
+            let v = (cam.cy-(y+0.5+ry*pixel_size)*dy)/cam.focal
+            let angle = 6.2831853*random(mut state)
+            let radius = settings.aperture_radius*std.f32.sqrt(random(mut state))
+            let aperture = v3(radius*std.f32.cos(angle),0.0,radius*std.f32.sin(angle))
+            let aim = v3(u,-1.0,v).mad(aperture,-1.0/settings.focus).unit()
+            let primary = ray(origin.add(aperture),aim)
+            sum = sum.add(viewer.radiance(primary,mut state))
+        }
+        let n = offset*3
+        result[n] = sum.x*weight
+        result[n+1] = sum.y*weight
+        result[n+2] = sum.z*weight
+    }
+}
+
+pub fn View.expose(viewer: View,settings: Exposure) -> Vec<f32> needs { std.tasks.Tasks } {
+    assert settings.samples > 0 && settings.width > 0 && settings.height > 0
+    let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)
+    let size = settings.width*2
+    std.tasks.par_for_chunks_mut(mut out,3*size) { index,mut tile =>
+        draw_rows(viewer,settings,index*size,mut tile)
+    }
+    out
+}
+
+pub fn develop(linear: [f32],width: u64,height: u64) -> Image {
+    assert linear.len() == width*height*3
+    let pixels = Vec.filled<u8>(linear.len(),0)
+    for i in 0..linear.len() {
+        let a = linear_to_srgb(saturate(linear[i]))
+        pixels[i] = (255.0*saturate(a)+0.5).to_u8()
+    }
+    Image { width,height,channels:3,pixels }
+}

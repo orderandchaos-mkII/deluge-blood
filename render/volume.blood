@@ -1,0 +1,242 @@
+// Direct ray intersection with a trilinear scalar field. No triangle
+// conversion or screen-space thickness estimate in the optical path.
+namespace optics
+
+pub struct Volume {
+    pub field: deluge.Field
+    priv leaf: Vec<u64>
+    priv coarse: Vec<u8>
+    priv lrow: u64
+    priv lslab: u64
+    priv crow: u64
+    priv cslab: u64
+    priv lo: V3
+    priv hi: V3
+}
+
+@derive(Copy)
+pub struct Crossing {
+    pub t: f32
+    pub normal: V3
+    pub entering: bool
+}
+
+@inline(always)
+priv fn bit(x: u64,y: u64,z: u64) -> u64 {
+    1u64 << ((x&3)+4*(y&3)+16*(z&3))
+}
+
+@inline(always)
+priv fn mixed(d: [f32], i: u64, nx: u64, slab: u64, iso: f32) -> bool {
+    let s = d[i] >= iso
+    return (d[i+1]>=iso) != s || (d[i+nx]>=iso) != s || (d[i+nx+1]>=iso) != s ||
+           (d[i+slab]>=iso) != s || (d[i+slab+1]>=iso) != s ||
+           (d[i+slab+nx]>=iso) != s || (d[i+slab+nx+1]>=iso) != s
+}
+
+/// A bit per potentially intersected voxel and one byte per 16³ macrocell.
+/// A trilinear interpolation is a convex combination of its corner values.
+/// Equal corner signs imply that the entire cell can safely be skipped.
+pub fn Volume.new(move field: deluge.Field) -> Volume {
+    let nx = field.nx
+    let ny = field.ny
+    let nz = field.nz
+    let row = (nx+2)/4
+    let slab = row*((ny+2)/4)
+    let cr = (nx+14)/16
+    let cs = cr*((ny+14)/16)
+    let leaf = Vec.filled<u64>(slab*((nz+2)/4),0)
+    let coarse = Vec.filled<u8>(cs*((nz+14)/16),0)
+    for z in 0..nz-1 {
+        for y in 0..ny-1 {
+            let base = z*field.plane+y*nx
+            let small = (z/4)*slab+(y/4)*row
+            let big = (z/16)*cs+(y/16)*cr
+            for x in 0..nx-1 {
+                if mixed(field.density,base+x,nx,field.plane,field.iso) {
+                    leaf[small+x/4] |= bit(x,y,z)
+                    coarse[big+x/16] = 1
+                }
+            }
+        }
+    }
+    let lo = v3(field.x0,field.y0,field.z0)
+    let hi = lo.mad(v3((nx-1).to_f32(),(ny-1).to_f32(),(nz-1).to_f32()),field.dx)
+    Volume { field, leaf, coarse, lrow:row, lslab:slab, crow:cr, cslab:cs, lo, hi }
+}
+
+@inline(always)
+priv fn lerp(a: f32,b: f32,u: f32) -> f32 { a+u*(b-a) }
+
+@inline(always)
+priv fn sample(d: [f32], i: u64, nx: u64, slab: u64, x: f32,y: f32,z: f32) -> f32 {
+    let j = i+slab
+    let low = lerp(lerp(d[i],d[i+1],x),lerp(d[i+nx],d[i+nx+1],x),y)
+    let high = lerp(lerp(d[j],d[j+1],x),lerp(d[j+nx],d[j+nx+1],x),y)
+    lerp(low,high,z)
+}
+
+pub fn Volume.value(v: Volume, point: V3) -> f32 {
+    let f = v.field
+    let local = point.sub(v.lo).scale(1.0/f.dx)
+    if local.min() < 0.0 || local.x >= (f.nx-1).to_f32() ||
+        local.y >= (f.ny-1).to_f32() || local.z >= (f.nz-1).to_f32() { return 0.0 }
+    let x = local.x.to_u64()
+    let y = local.y.to_u64()
+    let z = local.z.to_u64()
+    sample(f.density,x+y*f.nx+z*f.plane,f.nx,f.plane,local.x-x.to_f32(),local.y-y.to_f32(),local.z-z.to_f32())
+}
+
+priv fn outward(f: deluge.Field,i: u64,p: V3) -> V3 {
+    let n = f.nx
+    let m = f.plane
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    let dx = sample(f.density,i-1,n,m,x,y,z)-sample(f.density,i+1,n,m,x,y,z)
+    let dy = sample(f.density,i-n,n,m,x,y,z)-sample(f.density,i+n,n,m,x,y,z)
+    let dz = sample(f.density,i-m,n,m,x,y,z)-sample(f.density,i+m,n,m,x,y,z)
+    v3(dx,dy,dz).unit()
+}
+
+@derive(Copy)
+priv struct Cubic {
+    a: f32
+    b: f32
+    c: f32
+    d: f32
+}
+
+@inline(always)
+priv fn Cubic.eval(p: Cubic, t: f32) -> f32 { ((p.a*t+p.b)*t+p.c)*t+p.d }
+
+@inline(always)
+priv fn straddles(a: f32,b: f32) -> bool { (a >= 0.0) != (b >= 0.0) }
+
+// For a trilinear cell the restriction to an arbitrary ray is a cubic.
+// Check both extrema before bracketing the first root. Merely testing the
+// two segment endpoints misses thin sheets and some grazing intersections.
+priv fn first_root(p: Cubic) -> f32 {
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let f = p.d
+    let g = p.eval(hi)
+    let extremum = [1.0f32,1.0]
+    let a = 3.0*p.a
+    let disc = p.b*p.b-a*p.c
+    if disc > 0.0 {
+        if std.f32.abs(a) > 0.0000001 {
+            let root = std.f32.sqrt(disc)
+            let s = if p.b < 0.0 { root } else { -root }
+            let q = s-p.b
+            let u = q/a
+            let v = p.c/q
+            extremum[0] = std.num.min(u,v)
+            extremum[1] = std.num.max(u,v)
+        } else if std.f32.abs(p.b) > 0.0000001 {
+            extremum[0] = -0.5*p.c/p.b
+        }
+        for t in extremum {
+            if t > lo && t < 1.0 {
+                let h = p.eval(t)
+                if straddles(f,h) {
+                    hi = t
+                    g = h
+                    break
+                }
+                lo = t
+                f = h
+            }
+        }
+    }
+    if !straddles(f,g) { return -1.0 }
+    for pass in 0..7u64 {
+        let t = (lo+hi)*0.5
+        let h = p.eval(t)
+        if straddles(f,h) {
+            hi = t
+            g = h
+        } else {
+            lo = t
+            f = h
+        }
+    }
+    lerp(lo,hi,saturate(f/(f-g)))
+}
+
+@inline(always)
+priv fn restrict_ray(f: deluge.Field,i: u64, p: V3,v: V3) -> Cubic {
+    let j = i+f.plane
+    let n = f.nx
+    let d = f.density[i]
+    let ax = f.density[i+1]-d
+    let ay = f.density[i+n]-d
+    let az = f.density[j]-d
+    let xy = f.density[i+1+n]-ax-ay-d
+    let xz = f.density[j+1]-ax-az-d
+    let yz = f.density[j+n]-ay-az-d
+    let xyz = f.density[j+n+1]-(d+ax+ay+az+xy+xz+yz)
+    let dx = ax+xy*p.y+xz*p.z+xyz*p.y*p.z
+    let dy = ay+xy*p.x+yz*p.z+xyz*p.x*p.z
+    let dz = az+xz*p.x+yz*p.y+xyz*p.x*p.y
+    let t0 = d-f.iso+dx*p.x+ay*p.y+az*p.z+yz*p.y*p.z
+    let t1 = dx*v.x+dy*v.y+dz*v.z
+    let t2 = (xy+xyz*p.z)*v.x*v.y+(xz+xyz*p.y)*v.x*v.z+(yz+xyz*p.x)*v.y*v.z
+    Cubic { a:xyz*v.x*v.y*v.z, b:t2, c:t1, d:t0 }
+}
+
+@inline(always)
+priv fn exit_time(cell: u64, p: f32, inv: f32, size: u64) -> f32 {
+    if std.f32.abs(inv) > 1.0e17 { return 1.0e25 }
+    let base = cell-(cell%size)
+    let edge = if inv < 0.0 { base } else { base+size }
+    (edge.to_f32()-p)*inv
+}
+
+/// Distances are in metres. Ray directions must be normalized. The outside
+/// of the liquid is the lower-density side of each crossing.
+pub fn Volume.intersect(v: Volume, r: Ray, near: f32, far: f32) -> Option<Crossing> {
+    let (enter,exit) = r.interval(v.lo,v.hi)
+    let t0 = std.num.max(enter,near)
+    let t1 = std.num.min(exit,far)
+    if t1 <= t0 { return .None }
+    let f = v.field
+    let dir = r.direction
+    let inv = r.inverse
+    let origin = r.at(t0).sub(v.lo).scale(1.0/f.dx)
+    let limit = (t1-t0)/f.dx
+    let t: f32 = 0.0
+    while t < limit {
+        let pos = origin.mad(dir,t+0.00035)
+        let i = deluge.cap(pos.x,0.0,(f.nx-2).to_f32()).to_u64()
+        let j = deluge.cap(pos.y,0.0,(f.ny-2).to_f32()).to_u64()
+        let k = deluge.cap(pos.z,0.0,(f.nz-2).to_f32()).to_u64()
+        let active = v.coarse[i/16+v.crow*(j/16)+v.cslab*(k/16)] != 0
+        let span: u64 = 16
+        let possible = false
+        if active {
+            let flags = v.leaf[i/4+v.lrow*(j/4)+v.lslab*(k/4)]
+            span = if flags == 0 { 4u64 } else { 1u64 }
+            possible = flags & bit(i,j,k) != 0
+        }
+        let x = exit_time(i,origin.x,inv.x,span)
+        let y = exit_time(j,origin.y,inv.y,span)
+        let z = exit_time(k,origin.z,inv.z,span)
+        let end = std.num.min(limit,std.num.min(x,std.num.min(y,z)))
+        if possible && end > t {
+            let base = i+j*f.nx+k*f.plane
+            let p = origin.mad(dir,t).sub(v3(i.to_f32(),j.to_f32(),k.to_f32()))
+            let off = dir.scale(end-t)
+            let curve = restrict_ray(f,base,p,off)
+            let root = first_root(curve)
+            if root >= 0.0 {
+                let distance = t0+lerp(t,end,root)*f.dx
+                let entering = curve.d < 0.0
+                let normal = outward(f,base,p.mad(off,root))
+                return .Some(Crossing { t: distance, normal, entering })
+            }
+        }
+        t = std.num.max(end,t+0.00035)
+    }
+    .None
+}

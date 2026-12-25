@@ -1,0 +1,118 @@
+namespace optics
+
+/// Beer–Lambert extinction per metre. 'return_color' approximates the
+/// asymptotic in-scattered radiance in a homogeneous, lit volume.
+@derive(Copy)
+pub struct Liquid {
+    pub ior: f32 = 1.333
+    pub extinction: V3 = V3 { x:0.47, y:0.12, z:0.06 }
+    pub return_color: V3 = V3 { x:0.009, y:0.033, z:0.048 }
+    pub haze: V3 = ONE
+    pub roughness: f32 = 0.04
+    pub interfaces: u64 = 10
+}
+
+@inline(always)
+pub fn transmittance(sigma: V3, distance: f32) -> V3 {
+    v3(std.f32.exp(-sigma.x*distance),std.f32.exp(-sigma.y*distance),std.f32.exp(-sigma.z*distance))
+}
+
+/// Unpolarized Fresnel reflectance. eta is the incident IOR divided by the
+/// transmitted IOR. A negative transmitted cosine denotes total reflection.
+pub fn fresnel(cos_i: f32,eta: f32) -> (f32,f32) {
+    let cosine2 = 1.0-eta*eta*(1.0-cos_i*cos_i)
+    if cosine2 <= 0.0 { return (1.0,-1.0) }
+    let ct = std.f32.sqrt(cosine2)
+    let parallel = (cos_i-eta*ct)/(cos_i+eta*ct)
+    let perpendicular = (eta*cos_i-ct)/(eta*cos_i+ct)
+    (0.5*(parallel*parallel+perpendicular*perpendicular),ct)
+}
+
+@inline(always)
+pub fn random(mut state: u64) -> f32 {
+    state = deluge.advance(state)
+    deluge.uniform(state)
+}
+
+// Sample a GGX micro-normal in a tangent frame. Reject normals pointing
+// beyond the visible horizon rather than sending a ray behind the surface.
+priv fn glossy(n: V3,d: V3,roughness: f32,mut state: u64) -> V3 {
+    if roughness <= 0.0 { return n }
+    let u = random(mut state)
+    let v = random(mut state)
+    let angle = 6.2831853*u
+    let width = roughness*roughness*std.f32.sqrt(v/(1.00001-v))
+    let helper = if std.f32.abs(n.z) > 0.91 { v3(1.0,0.0,0.0) } else { v3(0.0,0.0,1.0) }
+    let tangent = n.cross(helper).unit()
+    let across = tangent.cross(n)
+    let perturbed = n.mad(tangent,width*std.f32.cos(angle)).mad(across,width*std.f32.sin(angle)).unit()
+    if perturbed.dot(d) > -0.001 { return n }
+    perturbed
+}
+
+pub struct View {
+    pub volume: Volume
+    pub liquid: Liquid
+    pub scene: Environment
+}
+
+/// Follow the transmitted path. For the reflected branch estimate incident
+/// radiance from the surrounding geometry and lights. Terminate when its
+/// upper bound is below the display precision or the interface budget ends.
+pub fn View.radiance(viewer: View, primary: Ray, mut state: u64) -> V3 {
+    let surf = viewer.volume
+    let fluid = viewer.liquid
+    let scene = viewer.scene
+    let r = primary
+    let light = ZERO
+    let throughput = ONE
+    let epsilon = 0.0017*surf.field.dx
+    let inside = surf.value(primary.origin) >= surf.field.iso
+    for bounce in 0..fluid.interfaces {
+        let bg = scene.look(r,bounce == 0)
+        let hit = surf.intersect(r,epsilon,bg.t)
+        let distance = if hit is .Some(q) { q.t } else { bg.t }
+        if inside {
+            let weight = transmittance(fluid.extinction,distance)
+            let scatter = fluid.return_color.hadamard(ONE.sub(weight))
+            light = light.add(throughput.hadamard(scatter))
+            throughput = throughput.hadamard(weight)
+            if throughput.max() < 0.0004 { return light }
+        }
+        let .Some(h) = hit else {
+            let color = bg.color
+            if bounce == 0 && bg.reflectivity > 0.0 {
+                let point = r.at(bg.t)
+                let refl = ray(point,v3(r.direction.x,r.direction.y,-r.direction.z))
+                let occluded = surf.intersect(refl,epsilon,2.2)
+                if occluded.is_some() { color = color.mix(fluid.return_color,bg.reflectivity) }
+            }
+            return light.add(throughput.hadamard(color))
+        }
+        let p = r.at(h.t)
+        let d = r.direction
+        let norm = h.normal
+        if norm.dot(d) > 0.0 { norm = norm.scale(-1.0) }
+        if norm.dot(norm) < 0.5 { norm = d.scale(-1.0) }
+        let n = glossy(norm,d,fluid.roughness,mut state)
+        let ci = saturate(-n.dot(d))
+        let eta = if inside { fluid.ior } else { 1.0/fluid.ior }
+        let (spec,ct) = fresnel(ci,eta)
+        let mirror = d.mad(n,2.0*ci)
+        if ct < 0.0 {
+            r = ray(p,mirror)
+            continue
+        }
+        if !inside {
+            let reflected = scene.look(ray(p,mirror),false)
+            light = light.mad(throughput.hadamard(reflected.color),spec)
+        }
+        let direction = d.scale(eta).mad(n,eta*ci-ct).unit()
+        throughput = throughput.scale(1.0-spec)
+        if !inside { throughput = throughput.hadamard(fluid.haze) }
+        r = ray(p,direction)
+        inside = !inside
+        if throughput.max() < 0.0004 { return light }
+    }
+    light.add(throughput.hadamard(fluid.return_color))
+}
