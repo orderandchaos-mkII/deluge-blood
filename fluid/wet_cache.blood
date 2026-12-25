@@ -1,0 +1,98 @@
+// Portable companion to a DLG1 frame. Each droplet has seven f32 values
+// and a persistent u64 ID. Wall intensities use an 8-bit zlib stream.
+namespace deluge
+
+pub struct Coating {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub ppm: f32 = 1.0
+    pub base: f32 = 0.0
+    pub pixels: Vec<u8> = []
+}
+
+/// Bilinear interpolation with world coordinates on the unfolded wall.
+pub fn Coating.sample(c: Coating,u: f32,z: f32) -> f32 {
+    let x = u*c.ppm
+    let y = (z+c.base)*c.ppm
+    if x < 0.0 || y < 0.0 || x+1.0 >= c.width.to_f32() || y+1.0 >= c.height.to_f32() { return 0.0 }
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let dx = x-i.to_f32()
+    let dy = y-j.to_f32()
+    let p = i+c.width*j
+    let q = p+c.width
+    let a = (1.0-dx)*c.pixels[p].to_f32()+dx*c.pixels[p+1].to_f32()
+    let b = (1.0-dx)*c.pixels[q].to_f32()+dx*c.pixels[q+1].to_f32()
+    ((1.0-dy)*a+dy*b)/255.0
+}
+
+pub struct WetFrame {
+    pub number: u64
+    pub time: f32
+    pub h: f32
+    pub coating: Coating
+    pub drops: Vec<Droplet>
+}
+
+pub fn Film.pack(f: Film,drops: [Droplet],frame: Frame) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(36*drops.len()+4096)
+    out.push_str("WET1")
+    out.push_u32_le(frame.number.to_u32())
+    out.push_u32_le(std.f32.to_bits(frame.time))
+    out.push_u32_le(std.f32.to_bits(frame.h))
+    out.push_u32_le(f.width.to_u32())
+    out.push_u32_le(f.height.to_u32())
+    out.push_u32_le(std.f32.to_bits(f.ppm))
+    out.push_u32_le(std.f32.to_bits(f.base))
+    out.push_u32_le(drops.len().to_u32())
+    for drop in drops {
+        let p = drop.body
+        for value in [p.x,p.y,p.z,p.vx,p.vy,p.vz,drop.radius] {
+            out.push_u32_le(std.f32.to_bits(value))
+        }
+        out.push_u64_le(drop.id)
+    }
+    out.push_bytes(std.compress.deflate.deflate_zlib_level(f.pixels,1))
+    let checksum = std.hash.crc32(out)
+    out.push_u32_le(checksum)
+    out
+}
+
+priv fn scalar(bytes: [u8], i: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes,i))
+}
+
+pub fn unpack_wet(data: [u8]) -> WetFrame fails { std.Malformed } {
+    if data.len() < 40 || load32(data,0) != 0x31544557 { fail std.Malformed { at:0 } }
+    let end = data.len()-4
+    if std.hash.crc32(data[..end]) != load32(data,end) { fail std.Malformed { at:end } }
+    let number = load32(data,4).to_u64()
+    let time = scalar(data,8)
+    let h = scalar(data,12)
+    let width = load32(data,16).to_u64()
+    let height = load32(data,20).to_u64()
+    let ppm = scalar(data,24)
+    let base = scalar(data,28)
+    let n = load32(data,32).to_u64()
+    if n*36+36 >= end || width*height > 134217728 || width < 2 || height < 2 ||
+       ppm <= 0.0 || h <= 0.0 || !std.f32.is_finite(time+h+base+ppm) { fail std.Malformed { at:8 } }
+    let drops = Vec.with_capacity<Droplet>(n)
+    for i in 0..n {
+        let p = 36+36*i
+        let body = Particle { x:scalar(data,p),y:scalar(data,p+4),z:scalar(data,p+8),
+            vx:scalar(data,p+12),vy:scalar(data,p+16),vz:scalar(data,p+20) }
+        let radius = scalar(data,p+24)
+        if !(radius > 0.0) || !std.f32.is_finite(radius+body.x+body.y+body.z+body.vx+body.vy+body.vz) {
+            fail std.Malformed { at:p }
+        }
+        drops.push(Droplet { body,radius,id:std.bytes.load_u64_le(data,p+28) })
+    }
+    let start = 36+n*36
+    let total = width*height
+    let options = std.compress.deflate.Options { max_out:total,size_hint:total }
+    let .Ok(pixels) = try std.compress.deflate.inflate_zlib(data[start..end],options) else {
+        fail std.Malformed { at:start }
+    }
+    if pixels.len() != total { fail std.Malformed { at:start } }
+    WetFrame { number,time,h,coating:Coating { width,height,ppm,base,pixels },drops }
+}

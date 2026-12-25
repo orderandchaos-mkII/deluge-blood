@@ -54,12 +54,14 @@ pub struct View {
     pub volume: Volume
     pub liquid: Liquid
     pub scene: Environment
+    pub drops: Vec<deluge.Droplet> = []
+    pub light: Irradiance = Irradiance {}
 }
 
 /// Follow the transmitted path. For the reflected branch estimate incident
 /// radiance from the surrounding geometry and lights. Terminate when its
 /// upper bound is below the display precision or the interface budget ends.
-pub fn View.radiance(viewer: View, primary: Ray, mut state: u64) -> V3 {
+priv fn radiance(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64) -> V3 {
     let surf = viewer.volume
     let fluid = viewer.liquid
     let scene = viewer.scene
@@ -72,15 +74,52 @@ pub fn View.radiance(viewer: View, primary: Ray, mut state: u64) -> V3 {
         let bg = scene.look(r,bounce == 0)
         let hit = surf.intersect(r,epsilon,bg.t)
         let distance = if hit is .Some(q) { q.t } else { bg.t }
+        if bounce == 0 && !inside {
+            if bead is .Some(drop) {
+                if drop.t < distance {
+                    // Analytic refraction through a sphere. The internal
+                    // chord length is exactly twice r times cos(theta_t).
+                    let a = r.at(drop.t)
+                    let n = a.sub(drop.center).unit()
+                    let incident = r.direction
+                    let ci = saturate(-n.dot(incident))
+                    let eta = 1.0/fluid.ior
+                    let (spec,ct) = fresnel(ci,eta)
+                    let mirror = ray(a,incident.mad(n,2.0*ci))
+                    let highlight = scene.look(mirror,false).color
+                    if ct < 0.0 { return highlight }
+                    let inner = incident.scale(eta).mad(n,eta*ci-ct).unit()
+                    let chord = 2.0*drop.radius*ct
+                    let b = a.mad(inner,chord)
+                    let m = drop.center.sub(b).unit()
+                    let outer = inner.scale(fluid.ior).mad(m,fluid.ior*ct-ci).unit()
+                    let tint = transmittance(fluid.extinction,chord)
+                    let scatter = ONE.sub(tint).hadamard(fluid.return_color)
+                    light = highlight.scale(spec).mad(scatter,1.0-spec)
+                    throughput = tint.hadamard(fluid.haze).scale((1.0-spec)*(1.0-spec))
+                    r = ray(b,outer)
+                    continue
+                }
+            }
+        }
+        if hit is .Some(crossing) { inside = !crossing.entering }
         if inside {
             let weight = transmittance(fluid.extinction,distance)
-            let scatter = fluid.return_color.hadamard(ONE.sub(weight))
+            let point = r.at(std.num.min(0.43f32*distance,0.036f32))
+            let scatter = fluid.return_color.hadamard(ONE.sub(weight)).scale(illumination(viewer.light,point))
             light = light.add(throughput.hadamard(scatter))
             throughput = throughput.hadamard(weight)
             if throughput.max() < 0.0004 { return light }
         }
         let .Some(h) = hit else {
             let color = bg.color
+            if bounce == 0 && bg.id > 0 && viewer.light.nx > 0 {
+                let point = r.at(bg.t)
+                let t = illumination(viewer.light,point)
+                let s = viewer.light.lights
+                let visibility = t/std.num.max(0.00001f32,s.ambient+s.top+s.rear)
+                color = color.scale(0.47+0.53*visibility)
+            }
             if bounce == 0 && bg.reflectivity > 0.0 {
                 let point = r.at(bg.t)
                 let refl = ray(point,v3(r.direction.x,r.direction.y,-r.direction.z))
@@ -104,8 +143,13 @@ pub fn View.radiance(viewer: View, primary: Ray, mut state: u64) -> V3 {
             continue
         }
         if !inside {
-            let reflected = scene.look(ray(p,mirror),false)
-            light = light.mad(throughput.hadamard(reflected.color),spec)
+            let ray_out = ray(p,mirror)
+            let reflected = scene.look(ray_out,false)
+            let returning = reflected.color
+            if bounce == 0 && surf.intersect(ray_out,epsilon,std.num.min(1.4f32,reflected.t)).is_some() {
+                returning = returning.mix(fluid.return_color,0.94)
+            }
+            light = light.mad(throughput.hadamard(returning),spec)
         }
         let direction = d.scale(eta).mad(n,eta*ci-ct).unit()
         throughput = throughput.scale(1.0-spec)

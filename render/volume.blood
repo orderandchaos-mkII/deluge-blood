@@ -55,6 +55,8 @@ priv fn allocate_index(move field: deluge.Field) -> Volume {
     let nx = field.nx
     let ny = field.ny
     let nz = field.nz
+    assert nx >= 2 && ny >= 2 && nz >= 2 && field.plane == nx*ny
+    assert field.density.len() == field.plane*nz && field.dx > 0.0 && field.iso > 0.0
     let row = (nx+2)/4
     let slab = row*((ny+2)/4)
     let cr = (nx+14)/16
@@ -112,9 +114,25 @@ priv fn outward(f: deluge.Field,i: u64,p: V3) -> V3 {
     let x = p.x
     let y = p.y
     let z = p.z
-    let dx = sample(f.density,i-1,n,m,x,y,z)-sample(f.density,i+1,n,m,x,y,z)
-    let dy = sample(f.density,i-n,n,m,x,y,z)-sample(f.density,i+n,n,m,x,y,z)
-    let dz = sample(f.density,i-m,n,m,x,y,z)-sample(f.density,i+m,n,m,x,y,z)
+    // One-sided differences at an unpadded user field boundary.
+    let ix = i%n
+    let iy = i%m/n
+    let iz = i/m
+    let lx = if ix > 0 { 1u64 } else { 0u64 }
+    let ly = if iy > 0 { n } else { 0u64 }
+    let lz = if iz > 0 { m } else { 0u64 }
+    let hx = if ix+2 < n { 1u64 } else { 0u64 }
+    let hy = if iy+2 < f.ny { n } else { 0u64 }
+    let hz = if iz+2 < f.nz { m } else { 0u64 }
+    let dx = sample(f.density,i-lx,n,m,x,y,z)-sample(f.density,i+hx,n,m,x,y,z)
+    let dy = sample(f.density,i-ly,n,m,x,y,z)-sample(f.density,i+hy,n,m,x,y,z)
+    let dz = sample(f.density,i-lz,n,m,x,y,z)-sample(f.density,i+hz,n,m,x,y,z)
+    if lx+hx == 0 { dx = sample(f.density,i,n,m,0.0,y,z)-sample(f.density,i,n,m,1.0,y,z) }
+    if ly+hy == 0 { dy = sample(f.density,i,n,m,x,0.0,z)-sample(f.density,i,n,m,x,1.0,z) }
+    if lz+hz == 0 { dz = sample(f.density,i,n,m,x,y,0.0)-sample(f.density,i,n,m,x,y,1.0) }
+    if lx*hx == 0 { dx *= 2.0 }
+    if ly*hy == 0 { dy *= 2.0 }
+    if lz*hz == 0 { dz *= 2.0 }
     v3(dx,dy,dz).unit()
 }
 

@@ -1,0 +1,61 @@
+// Photographic runout treatment. The shot has a shallow reflective tongue
+// between the chairs. Preserve overhanging folds by detecting the air gap
+// above the floor-connected layer before estimating a smooth height.
+namespace elevator
+
+priv fn low_pass(input: [f32],nx: u64,ny: u64,radius: u64) -> Vec<f32> {
+    let temp = Vec.filled<f32>(nx*ny,0.0)
+    let out = Vec.filled<f32>(nx*ny,0.0)
+    for pass in 0..3u64 {
+        if pass == 0 { deluge.filter_depth(input,mut temp,ny,nx,1,nx,radius) }
+        else { deluge.filter_depth(out,mut temp,ny,nx,1,nx,radius) }
+        deluge.filter_depth(temp,mut out,nx,ny,nx,1,radius)
+    }
+    out
+}
+
+pub fn settle(mut f: deluge.Field, mass: f32,h: f32) {
+    let dx = f.dx
+    if f.z0 > 0.0 || f.z0+dx*(f.nz-2).to_f32() < 0.0 { return }
+    let bottom = std.f32.round(-f.z0/dx).to_u64()
+    if bottom < 2 { return }
+    let limit = std.num.min(f.nz-2,bottom+std.f32.ceil(0.52/dx).to_u64())
+    let depth = Vec.filled<f32>(f.plane,0.0)
+    let stop = Vec.filled<u32>(f.plane,bottom.to_u32())
+    let reach = std.f32.ceil(1.35*h/dx).to_u64()
+    for i in 0..f.plane {
+        let air = 0u64
+        let sum = 0.0f32
+        let last = bottom
+        for k in bottom..limit {
+            let d = f.density[i+k*f.plane]/mass
+            if d > 0.12 { air = 0
+                last = k }
+            else { air += 1 }
+            if air > reach { break }
+            sum += dx*std.num.min(d,1.1f32)
+        }
+        depth[i] = sum
+        stop[i] = std.num.min(limit,last+reach+1).to_u32()
+    }
+    let mid = low_pass(depth,f.nx,f.ny,std.num.max(1u64,std.f32.round(0.038/dx).to_u64()))
+    let low = low_pass(mid,f.nx,f.ny,std.num.max(1u64,std.f32.round(0.118/dx).to_u64()))
+    for i in 0..f.plane {
+        let x = (i%f.nx).to_f32()*dx+f.x0
+        let y = (i/f.nx).to_f32()*dx+f.y0
+        let across = deluge.ease((x + 1.50)/0.48)*(1.0-deluge.ease((x-1.03)/0.42))
+        let down = deluge.ease((y - 0.03)/0.68)*(1.0-deluge.ease((y-5.70)/0.62))
+        let smooth = deluge.ease((mid[i]-0.002)/0.018)*(1.0-deluge.ease((low[i]-0.27)/0.13))
+        let amount = across*down*smooth
+        if amount <= 0.0001 { continue }
+        let crest = deluge.cap(0.81*low[i]+0.176*mid[i]+0.014*depth[i],0.002,0.46)
+        let end = std.num.min(limit,std.num.max(stop[i].to_u64(),bottom+std.f32.ceil(crest/dx).to_u64()+3))
+        for k in bottom-1..end {
+            let j = i+k*f.plane
+            let z = k.to_f32()*dx+f.z0
+            let w = amount*(1.0-deluge.ease((z-0.337)/0.132))
+            let c = deluge.cap(1.0+(crest-z)/(1.54*dx),0.0,2.0)
+            f.density[j] += w*(c*f.iso-f.density[j])
+        }
+    }
+}

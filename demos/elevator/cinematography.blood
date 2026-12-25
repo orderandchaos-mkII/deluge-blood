@@ -1,9 +1,9 @@
 namespace elevator
 
 pub fn practical() -> optics.Liquid {
-    optics.Liquid { ior:1.346, extinction:optics.v3(13.1,121.0,139.0),
-        haze:optics.v3(0.942,0.54,0.447),
-        return_color:optics.v3(0.0172,0.00068,0.00072),roughness:0.119,interfaces:9 }
+    optics.Liquid { ior:1.346, extinction:optics.v3(20.4,127.0,148.0),
+        haze:optics.v3(0.865,0.62,0.56),
+        return_color:optics.v3(0.0215,0.00098,0.00125),roughness:0.139,interfaces:9 }
 }
 
 priv fn source(env: optics.Environment, u: f32, v: f32, end_u: f32, end_v: f32, s: f32, color: optics.V3) -> optics.Object {
@@ -12,7 +12,9 @@ priv fn source(env: optics.Environment, u: f32, v: f32, end_u: f32, end_v: f32, 
     let x = ((u+end_u)*0.5-cam.cx)*scale
     let z = cam.height+(cam.cy-(v+end_v)*0.5)*scale
     let b = deluge.bounds(x,s-0.013,z,(end_u-u)*scale,0.026,(end_v-v)*scale)
-    optics.block(b,color)
+    let obj = optics.block(b,color)
+    obj.receiver = true
+    obj
 }
 
 pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
@@ -24,11 +26,15 @@ pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
     floor.reflection = 0.27
     scene.objects.push(floor)
     scene.objects.push(optics.block(deluge.bounds(0.0,3.58,3.95,6.6,8.8,0.2),optics.rgb8(142,136,126)))
-    scene.objects.push(optics.block(deluge.bounds(0.0,-0.194,1.93,6.0,0.28,4.1),wall))
+    let back = optics.block(deluge.bounds(0.0,-0.194,1.93,6.0,0.28,4.1),wall)
+    back.receiver = true
+    scene.objects.push(back)
     for b in furniture() {
         if b.y > DISTANCE { continue }
         let color = if b.height > 3.0 { wall } else { optics.rgb8(72,53,37) }
-        scene.objects.push(optics.block(b,color))
+        let obj = optics.block(b,color)
+        obj.receiver = b.height > 3.0
+        scene.objects.push(obj)
     }
     scene.objects.push(optics.block(deluge.bounds(0.015,0.205,0.3,0.375,0.377,0.6),optics.rgb8(136,96,66)))
     scene.objects.push(source(scene,390.0,110.0,894.0,176.0,0.083,dark))
@@ -40,10 +46,11 @@ pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
         let width = 148.0*gate_width(t)
         let open = source(scene,403.0,178.0,403.0+width,489.0,0.020,optics.rgb8(17,9,10))
         open.project = false
+        open.receiver = false
         scene.objects.push(open)
     }
-    scene.cards.push(optics.card(optics.v3(0.0,0.42,0.997),optics.v3(1.76,0.0,0.0),
-        optics.v3(0.0,0.0,0.69),optics.v3(0.6,0.70,0.78),0.96))
+    scene.cards.push(optics.card(optics.v3(0.0,0.42,1.06),optics.v3(1.89,0.0,0.0),
+        optics.v3(0.0,0.0,0.79),optics.v3(1.30,1.46,1.60),0.96))
     scene.cards.push(optics.card(optics.v3(0.0,1.12,3.67),optics.v3(1.18,0.0,0.0),
         optics.v3(0.0,0.85,0.0),optics.v3(2.9,2.7,2.35),0.47))
     scene.cards.push(optics.card(optics.v3(-0.35,5.63,2.74),optics.v3(1.42,0.0,0.0),
@@ -67,13 +74,23 @@ pub fn look(folder: str,index: u64,path: str,width: u64,samples: u64,voxels: f32
     let frame = read_frame(folder,index)?
     let plate = load_projection("reference/01.png")?
     let env = room(frame.time,plate)
-    let .Ok(f) = try deluge.reconstruct_parallel(frame.xyz,frame.h,deluge.SurfaceOptions { floor:true,samples_per_cell:voxels }) else {
+    let drops = Vec.new<deluge.Droplet>()
+    let wet_path = path_for(folder,index,"wet")
+    if std.sys.Fs.exists(wet_path)? {
+        let wet = deluge.unpack_wet(std.sys.Fs.read(wet_path)?)?
+        if wet.h != frame.h || wet.time != frame.time || wet.number != frame.number { fail std.Malformed { at:8 } }
+        drops = wet.drops
+        env.paint = optics.Paint { walls:receivers(),mask:wet.coating }
+    }
+    let .Ok(f) = try deluge.reconstruct_parallel(frame.xyz,frame.h,deluge.SurfaceOptions { floor:true,samples_per_cell:voxels,radius:1.17,centering:0.55,level:0.419 }) else {
         fail std.Malformed { at: 32 }
     }
     std.sys.Stdio.write_out("${frame.xyz.len()/3} points, ${f.nx} × ${f.ny} × ${f.nz} in ${start.elapsed_ms()} ms\n")?
+    settle(mut f,deluge.normalization(1.17),frame.h)
     let volume = optics.Volume.new_parallel(f)
-    let viewer = optics.View { volume,liquid:practical(),scene:env }
-    let options = optics.Exposure { width,height:width*9/16,samples }
+    let light = optics.Irradiance.new(volume.field,optics.ScatterLights { ambient:0.48,top:1.9,rear:2.4,extinction:10.3 })
+    let viewer = optics.View { volume,liquid:practical(),scene:env,drops,light }
+    let options = optics.Exposure { width,height:width*9/16,samples,seed:237+index*823,pixel_filter:1.85,aperture_radius:0.0069,shutter:0.65/RATE.to_f32() }
     std.sys.Stdio.write_out("Tracing with ${std.tasks.Tasks.width()} workers after ${start.elapsed_ms()} ms\n")?
     let linear = viewer.expose(options)
     let img = optics.develop(linear,width,options.height)

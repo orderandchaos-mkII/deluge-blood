@@ -2,7 +2,7 @@
 namespace elevator
 // A single telescoping panel uncovers the left jamb. Right lift stays shut.
 priv fn gate(t: f32) -> f32 {
-    return 0.498 * deluge.ease(t / 0.337)
+    return 0.846 * deluge.ease(t / 0.385)
 }
 
 pub fn gate_width(t: f32) -> f32 {
@@ -11,12 +11,13 @@ pub fn gate_width(t: f32) -> f32 {
 
 @derive(Copy)
 pub struct Gate {
-    pub sill_speed: f32 = 1.316
-    pub sill_height: f32 = 0.076
-    pub bypass_depth: f32 = 0.358
-    pub bypass_speed: f32 = 6.90
-    pub head_speed: f32 = 7.36
-    pub sideways: f32 = 1.88
+    pub sill_speed: f32 = 1.425
+    pub sill_height: f32 = 0.113
+    pub bypass_depth: f32 = 0.493
+    pub bypass_speed: f32 = 7.24
+    pub head_speed: f32 = 8.22
+    pub sideways: f32 = 1.37
+    pub pulse_depth: f32 = 0.347
 }
 
 // Pressure outlets at the reservoir / set interface. The tank pressure
@@ -31,8 +32,8 @@ pub fn emit(mut pts: Vec<deluge.Particle>, mut phase: [f32], mut flow: [f32], se
     let opening = gate_width(t)
     let a = deluge.advance(71 + seed)
     let len = sx * 2
-    let fade = 1.0 - 0.45 * deluge.ease((t - 0.33) / 0.93)
-    let wide = 1.0 - deluge.ease((t - 0.47) / 0.21)
+    let fade = 1.0 - 0.34 * deluge.ease((t - 0.33) / 0.93)
+    let wide = 1.0 - deluge.ease((t - 0.59) / 0.24)
     for k in 0..sz * 2 {
         let z = (k.to_f32() + 0.5) * dx
         if z > 2.105 {
@@ -61,16 +62,29 @@ pub fn emit(mut pts: Vec<deluge.Particle>, mut phase: [f32], mut flow: [f32], se
                     side -= x * 0.19
                 }
             }
+            // After the sill wets, the return pressure builds into a
+            // broader bore. Both shoulders roll inward behind the lead.
+            let offset = if x > 0.0 { 0.045f32 } else { 0.0f32 }
+            let surge = deluge.ease((t-0.134-offset)/0.155)*(1.0-deluge.ease((t-0.49)/0.295))
+            let band = deluge.ease((ax-0.22)/0.46)*(1.0-deluge.ease((ax-1.59)/0.22))
+            let roll = surge*band
+            if z < strip+control.pulse_depth*roll*(1.0+0.16*swirl) && roll > 0.01 {
+                let top = deluge.ease((z-strip*0.72)/0.28)
+                let inward = if x < 0.0 { 1.0f32 } else { -1.0f32 }
+                head = (10.55-1.16*top+0.42*swirl)*(1.0-0.31*deluge.ease((t-0.45)/0.29))
+                up = 0.09 + top*(1.08+1.03*deluge.pulse(1.38*x-1.85*t)+0.72*swirl)
+                side = 0.41*swirl+inward*(0.26+top*(1.84-0.56*swirl))*roll
+            }
             // Flanking corridors hidden behind the two returns.
             if ax > 1.625 {
                 let delay: f32 = 0.045
                 if x > 0.0 {
                     delay = 0.093
                 }
-                let life = deluge.ease((t - delay) / 0.087) * (1.0 - deluge.ease((t - 0.26) / 0.293))
+                let life = deluge.ease((t - delay) / 0.087) * (1.0 - deluge.ease((t - 0.36) / 0.345))
                 let lip = control.bypass_depth * (1.0 + 0.19 * swirl) * life
                 if x > 0.0 {
-                    lip *= 0.96
+                    lip *= 1.08
                 }
                 if z < lip {
                     head = control.bypass_speed * (1.0 + 0.07 * swirl - 0.12 * z) * (0.82 + 0.18 * life)
@@ -79,14 +93,14 @@ pub fn emit(mut pts: Vec<deluge.Particle>, mut phase: [f32], mut flow: [f32], se
                     }
                     // The inside of each return turns part of the surge up,
                     // clearing the step and striking the radiator farther on.
-                    let kick = deluge.ease((z - 0.089) / 0.19) * (1.0 - deluge.ease((t - 0.275) / 0.144))
+                    let kick = deluge.ease((z - 0.089) / 0.19) * (1.0 - deluge.ease((t - 0.335) / 0.172))
                     let wall = deluge.ease((ax - 1.62) / 0.33)
                     let deflect = 0.63 + 0.29 * wall + 0.16 * swirl
                     up = 0.17 + 0.59 * swirl + 0.58 * z + 6.8 * kick * deflect
                     side = 0.83 * swirl - 0.67 * kick * x - 0.60 * x * wall
                     if x > 0.0 {
-                        side += (0.22 - 0.77 * wall) * kick
-                        up += 0.36 * kick
+                        side += (0.16 - 0.94 * wall + 0.67*swirl) * kick
+                        up += 0.14 * kick
                     } else {
                         up += 1.05 * kick
                     }
@@ -94,8 +108,8 @@ pub fn emit(mut pts: Vec<deluge.Particle>, mut phase: [f32], mut flow: [f32], se
             }
             // Inside the lift the hydrostatic velocity profile is approximated
             // by the first terms of sqrt(2 g (H-z)), then the head decays.
-            let rip = deluge.ease((t - 0.174 + 0.062 * swirl) / 0.29)
-            let height = (2.094 - 1.48 * rip) * (0.41 + 0.59 * deluge.ease((t - 0.015 + 0.035 * swirl) / 0.101))
+            let rip = deluge.ease((t - 0.241 + 0.072 * swirl) / 0.38)
+            let height = (2.094 - 0.86 * rip) * (0.41 + 0.59 * deluge.ease((t - 0.015 + 0.035 * swirl) / 0.101))
             if x > -1.619 && x < -1.619 + opening && z < height {
                 let core = deluge.ease(t / 0.16)
                 head = control.head_speed * (1.0 - 0.164 * z - 0.023 * z * z) * fade
@@ -110,18 +124,20 @@ pub fn emit(mut pts: Vec<deluge.Particle>, mut phase: [f32], mut flow: [f32], se
                 let sweep = 1.0 - deluge.ease((t - 0.062) / 0.102)
                 side += 9.37 * sweep * (1.0 - deluge.ease(z / 1.77))
                 let shoulder = deluge.ease((z - 0.38) / 0.78) * deluge.ease((t - 0.143) / 0.10)
-                head *= 1.0 - 0.25 * shoulder
-                head *= 1.0 - 0.22 * deluge.ease((t - 0.28) / 0.15)
+                head *= 1.0 - 0.18 * shoulder
+                head *= 1.0 - 0.14 * deluge.ease((t - 0.39) / 0.16)
+                let bank = deluge.ease((x+1.50)/0.53)*deluge.ease((t-0.148)/0.16)
+                side += 3.33*bank
                 side += 1.92 * curl
                 head += 1.46 * curl
-                up = (0.15 + 0.21 * z) * core + 0.79 * swirl + 0.67 * turning
+                up = (0.15 + 0.21 * z) * core + 1.30*bank + 0.79 * swirl + 0.67 * turning
                 if z > 1.9 {
                     up *= 0.12
                 }
                 // The high lip breaks intermittently into a thin fast sheet.
-                let fan = deluge.ease((z - 1.72) / 0.22) * deluge.ease((t - 0.108) / 0.056) * (1.0 - deluge.ease((t - 0.208) / 0.068))
-                side += (2.66 + 1.12 * swirl) * fan
-                up += 1.78 * curl + 1.68 * fan
+                let fan = deluge.ease((z - 1.62) / 0.23) * deluge.ease((t - 0.108) / 0.056) * (1.0 - deluge.ease((t - 0.208) / 0.068))
+                side += (1.96 + 1.58 * swirl) * fan
+                up += 1.86 * curl + 2.05 * fan
                 // Thin streams separate around the leading edge.
                 let spur = deluge.ease((t - 0.048) / 0.037) * (1.0 - deluge.ease((t - 0.149) / 0.095))
                 side += 1.22 * deluge.pulse(2.4 * z - 7.61 * t) * spur

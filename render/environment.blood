@@ -64,8 +64,6 @@ pub struct Object {
     pub color: V3
     pub project: bool = true
     pub receiver: bool = false
-    pub panel: u64 = 0
-    pub shift: f32 = 0.0
     pub reflection: f32 = 0.0
     pub pattern: u64 = 0
 }
@@ -98,6 +96,7 @@ pub struct Environment {
     pub projection: Projection
     pub objects: Vec<Object> = []
     pub cards: Vec<Card> = []
+    pub paint: Paint = Paint {}
 }
 
 @derive(Copy)
@@ -133,6 +132,7 @@ pub fn Environment.look(env: Environment,r: Ray,primary: bool) -> Background {
                 c = p.at(u,v)
             }
         }
+        if obj.receiver { c = env.paint.tint(pos,c) }
     }
     if !primary {
         for source in env.cards {

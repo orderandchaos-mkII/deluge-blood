@@ -53,18 +53,18 @@ test "horizontal filtering conserves an interior depth pulse" {
 }
 
 test "a hit marks the wall once and records the incident speed" {
-    let prev = [0.35f32, 0.045, 0.75]
-    let now = [0.35f32, 0.005, 0.78]
-    let panel = [0.0f32,0.0, 1.0,0.0, 0.0,1.0, 2.0,0.50]
-    let touched = Vec.filled<u8>(1,0)
-    let events = Vec.filled<f32>(7,0.0)
-    let n = contacts(now,prev,panel,mut touched,mut events,0.02,100.0,4.0,3.0)
-    assert n == 1
-    assert events[0] > 0.849
-    assert events[0] < 0.851
-    assert events[2] > 3.99
-    assert events[2] < 4.01
-    assert contacts(now,prev,panel,mut touched,mut events,0.02,100.0,4.0,3.0) == 0
+    let prev = Frame { number:0,h:0.02,time:0.0,xyz:[0.35,0.045,0.75] }
+    let now = Frame { number:1,h:0.02,time:0.01,xyz:[0.35,0.005,0.78] }
+    let walls = Walls {}
+    walls.add(0.0,0.0,2.0,0.0,.Left,0.5)
+    let layer = Film.new(Grid.new(1.0,1.0,1.0,0.02),walls,1.0,100.0)
+    layer.observe(now,prev)
+    assert layer.hits().len() == 1
+    assert layer.hits()[0].u > 0.849 && layer.hits()[0].u < 0.851
+    assert layer.hits()[0].normal > 3.99 && layer.hits()[0].normal < 4.01
+    layer.advance(0.01)
+    layer.observe(now,prev)
+    assert layer.hits().len() == 0
 }
 
 test "the film drains downward and leaves a mark" {
@@ -83,25 +83,27 @@ test "the film drains downward and leaves a mark" {
 }
 
 test "a fast droplet is absorbed at its first crossing, at the correct wall position" {
-    let drop = [0.4f32,0.032,0.80,1.0,-7.0,0.5,0.002,103.0]
-    let events = Vec.filled<f32>(7,0.0)
-    let counts = Vec.filled<u32>(1,0)
-    let panels = [0.0f32,0.0,1.0,0.0,0.0,1.0,1.0,0.45]
-    let solid = Vec.filled<u8>(20,0)
-    let cells = Vec.filled<u8>(20,0)
-    let n = flight(mut drop,panels,solid,cells,mut events,mut counts,10,100,0.02,0.01,3.5,6.49)
-    assert n == 0
-    assert counts[0] == 1
-    assert events[0] > 0.854
-    assert events[0] < 0.855
-    assert events[2] > 6.9
-    assert events[5] == 103.0
+    let g = Grid.new(1.0,1.0,1.0,0.02)
+    let walls = Walls {}
+    walls.add(0.0,0.0,1.0,0.0,.Left,0.45)
+    walls.add(0.0,0.01,1.0,0.01,.Left,0.80)
+    let film = Film.new(g,walls,1.0,80.0)
+    let spray = Spray.new(g,SprayOptions {})
+    let p = Particle { x:0.4,y:0.032,z:0.80,vx:1.0,vy:-7.0,vz:0.5 }
+    spray.drops.push(Droplet { body:p,radius:0.002,id:103 })
+    spray.fly(mut film,g.boundary(),0.01)
+    assert spray.drops.is_empty()
+    assert film.hits().len() == 1
+    let hit = film.hits()[0]
+    assert hit.panel == 1
+    assert hit.u > 2.652 && hit.u < 2.653
+    assert hit.normal > 6.9 && hit.id == 103
 }
 
 test "a fast graze spreads pigment along the wall and leaves smaller beads" {
-    let events = [0.37f32,0.37,5.3,6.1,0.0,1.0,0.0]
+    let events = [Impact { u:0.37,z:0.37,normal:5.3,along:6.1,up:0.0,id:1,panel:0,scale:0.03 }]
     let film = Vec.filled<f32>(8100,0.0)
-    spread(events,mut film,90,90,100.0,0.0,0.03,0)
+    spread(events,mut film,90,90,100.0,0.0,0)
     let count: u64 = 0
     for i in 0..film.len() {
         if film[i] > 0.0 {
@@ -109,7 +111,7 @@ test "a fast graze spreads pigment along the wall and leaves smaller beads" {
         }
     }
     for j in 1..4u64 {
-        spread(events,mut film,90,90,100.0,0.0,0.03,j)
+        spread(events,mut film,90,90,100.0,0.0,j)
     }
     let final: u64 = 0
     for i in 0..film.len() {

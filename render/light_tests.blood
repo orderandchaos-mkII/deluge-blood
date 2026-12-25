@@ -1,0 +1,66 @@
+namespace optics
+
+test "spectral attenuation composes along a path and has unit transmission at zero length" {
+    let s = v3(1.7,13.0,29.0)
+    let a = transmittance(s,0.023).hadamard(transmittance(s,0.056))
+    let b = transmittance(s,0.079)
+    assert a.sub(b).dot(a.sub(b)) < 0.00000000001
+    assert transmittance(s,0.0).min() == 1.0
+    assert a.x > a.y && a.y > a.z
+}
+
+test "Fresnel gives four percent at normal incidence in glass and total reflection beyond critical" {
+    let (spec,ct) = fresnel(1.0,1.0/1.5)
+    assert std.f32.abs(spec-0.04) < 0.00001 && ct == 1.0
+    let (reflection,cosine) = fresnel(0.5,1.5)
+    assert reflection == 1.0 && cosine < 0.0
+}
+
+test "one unpadded voxel can be ray traced including its normal" {
+    let f = deluge.Field { nx:2,ny:2,nz:2,plane:4,x0:0.0,y0:0.0,z0:0.0,dx:1.0,iso:0.75,
+        density:[0.0,1.0,0.0,1.0,0.0,1.0,0.0,1.0],support:[] }
+    let v = Volume.new(f)
+    let r = ray(v3(-1.0,0.25,0.31),v3(1.0,0.0,0.0))
+    let .Some(c) = v.intersect(r,0.0,12.0) else { assert false
+        return }
+    assert std.f32.abs(c.t-1.75) < 0.0001
+    assert c.entering && c.normal.x < -0.9999
+}
+
+test "incident optical depth equals an analytic slab along either light direction" {
+    let f = deluge.Field { nx:12,ny:12,nz:12,plane:144,x0:0.0,y0:0.0,z0:0.0,dx:0.05,iso:0.45,
+        density:Vec.filled<f32>(1728,1.0),support:[] }
+    let lights = ScatterLights { ambient:0.2, top:1.0, rear:2.0, extinction:3.0 }
+    let q = Irradiance.new(f,lights)
+    let actual = illumination(q,v3(0.125,0.325,0.125))
+    let expected = 0.2+std.f32.exp(-3.0*0.45)+2.0*std.f32.exp(-3.0*0.35)
+    assert std.f32.abs(actual-expected) < 0.00001
+}
+
+test "a 2 mm droplet crossing a tile edge stays visible with a finite shutter" {
+    let lens = Lens { position:2.0,height:1.0,focal:100.0,cx:24.0,cy:24.0 }
+    let pr = Projection { lens,frame_width:48.0,frame_height:48.0 }
+    let ex = Exposure { width:48,height:48,aperture_radius:0.0,shutter:0.04 }
+    let p = deluge.Particle { x:-0.20,y:1.0,z:1.0,vx:10.0 }
+    let drops = [deluge.Droplet { body:p,radius:0.001,id:1 }]
+    let index = spray_index(drops,pr,ex)
+    let r = ray(v3(0.0,2.0,1.0),v3(0.0,-1.0,0.0))
+    assert nearest_bead(index,drops,24,24,r,0.0).is_none()
+    let .Some(bead) = nearest_bead(index,drops,24,24,r,0.02) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(bead.t-0.999) < 0.00001
+}
+
+test "coating affects only the marked part of its wall" {
+    let panels = deluge.Walls {}
+    panels.add(1.0,0.0,1.0,1.0,.Left,0.0)
+    let pixels = Vec.filled<u8>(100,0)
+    pixels[55] = 255
+    let p = Paint { mask:deluge.Coating { width:10,height:10,ppm:10.0,pixels },walls:panels }
+    let mark = p.tint(v3(1.0,0.5,0.5),ONE)
+    assert mark.x < 0.1 && mark.x > 10.0*mark.y
+    assert p.tint(v3(1.0,0.5,0.7),ONE).min() == 1.0
+    assert p.tint(v3(0.0,0.5,0.5),ONE).min() == 1.0
+}

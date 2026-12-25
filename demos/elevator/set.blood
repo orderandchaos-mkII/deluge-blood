@@ -5,7 +5,7 @@ namespace elevator
 pub const DISTANCE: f32 = 6.55
 pub const HEIGHT: f32 = 3.7
 pub const REACH: f32 = 7.25
-pub const RATE: u64 = 144
+pub const RATE: u64 = 192
 pub const LEAD: u64 = 35
 pub const FRAMES: u64 = 157
 pub const CAMERA: optics.Lens = optics.Lens {
@@ -45,7 +45,7 @@ pub fn furniture() -> Vec<deluge.Box3> {
     let objects = Vec.new<deluge.Box3>()
     furnish(mut objects,-1.0)
     furnish(mut objects,1.0)
-    objects.push(deluge.bounds(0.0,DISTANCE+0.21,0.53,2.36,0.54,1.19))
+    objects.push(deluge.bounds(0.0,DISTANCE+0.21,0.53,1.27,0.54,1.19))
     objects
 }
 

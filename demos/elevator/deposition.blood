@@ -1,0 +1,61 @@
+namespace elevator
+
+/// The end face and the two stepped returns share the same world coordinates
+/// as the solver obstacles. Only connected faces share texture space.
+pub fn receivers() -> deluge.Walls {
+    let walls = deluge.Walls {}
+    walls.add(-2.23,0.0,2.23,0.0,.Left,0.47)
+    for side in [-1.0f32,1.0] {
+        let face: deluge.Side = if side < 0.0 { .Right } else { .Left }
+        for j in 0..5u64 {
+            let y = RECESSES[j]
+            let end = std.num.min(RECESSES[j+1],4.18f32)
+            let x = side*OFFSET[j]
+            let gap = if j == 0 { 0.96f32 } else { 0.0f32 }
+            walls.add(x,y,x,end,face,gap)
+            if j < 4 { walls.add(x,end,side*OFFSET[j+1],end,face,0.0) }
+        }
+    }
+    walls
+}
+
+pub fn coat(folder: str, frames: u64, ppm: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    assert ppm >= 32 && ppm <= 1080
+    let clock = std.time.Timer.start()
+    let prev = read_frame(folder,1)?
+    let g = domain(prev.h)
+    let solid = g.boundary()
+    build_set(g,mut solid)
+    let film = deluge.Film.new(g,receivers(),3.65,ppm.to_f32())
+    let density = 0.018/g.h
+    let stride = std.num.max(1u64,std.f32.round(560.0*density*density*density).to_u64())
+    let spray = deluge.Spray.new(g,deluge.SprayOptions {
+        stride, jitter:0.48, source:.Some(deluge.bounds(0.0,3.0,1.85,4.48,5.87,3.43)) })
+    let stats = Vec.new<u8>()
+    stats.push_str("frame,primary_impacts,spray_impacts,left_side,right_side,doors,drops_alive,bytes,elapsed_ms\n")
+    std.sys.Fs.write_atomic(path_for(folder,1,"wet"),film.pack(spray.drops,prev))?
+    for frame in 2..=frames {
+        let now = read_frame(folder,frame)?
+        if now.time <= prev.time || now.h != prev.h || now.xyz.len() < prev.xyz.len() { fail std.Malformed { at:16 } }
+        film.observe(now,prev)
+        let total = film.hits().len()
+        spray.step(mut film,solid,now,prev)
+        let count = film.hits().len()-total
+        let left = 0u64
+        let right = 0u64
+        let back = 0u64
+        for hit in film.hits() {
+            if hit.panel == 0 { back += 1 }
+            else if hit.panel <= 9 { left += 1 }
+            else { right += 1 }
+        }
+        film.advance(now.time-prev.time)
+        let data = film.pack(spray.drops,now)
+        std.sys.Fs.write_atomic(path_for(folder,frame,"wet"),data)?
+        let line = "$frame,$total,$count,$left,$right,$back,${spray.drops.len()},${data.len()},${clock.elapsed_ms()}\n"
+        stats.push_str(line)
+        std.sys.Stdio.write_out(line)?
+        prev = now
+    }
+    std.sys.Fs.write_atomic("$folder/deposition.csv",stats)?
+}

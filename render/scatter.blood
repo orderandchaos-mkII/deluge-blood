@@ -1,0 +1,71 @@
+// A reduced grid of two directional transmittances. The unity default
+// makes the constant-illumination Beer integral an independent control.
+namespace optics
+
+@derive(Copy)
+pub struct ScatterLights {
+    pub ambient: f32 = 0.5
+    pub top: f32 = 1.3
+    pub rear: f32 = 1.8
+    pub extinction: f32 = 9.0
+}
+
+pub struct Irradiance {
+    priv data: Vec<f32> = []
+    priv lo: V3 = ZERO
+    priv inv: f32 = 1.0
+    priv nx: u64 = 0
+    priv ny: u64 = 0
+    priv nz: u64 = 0
+    priv lights: ScatterLights = ScatterLights {}
+}
+
+/// Integrate optical depth along -z and +y. The incident field is sampled
+/// at cell centres. Dense voxels contribute half a cell to their own depth.
+pub fn Irradiance.new(f: deluge.Field, lights: ScatterLights) -> Irradiance {
+    assert lights.extinction >= 0.0 && lights.ambient >= 0.0 && lights.top >= 0.0 && lights.rear >= 0.0
+    if f.nx < 6 || f.ny < 6 || f.nz < 6 { return Irradiance {} }
+    let nx = f.nx/2
+    let ny = f.ny/2
+    let nz = f.nz/2
+    let plane = nx*ny
+    let cells = Vec.filled<f32>(plane*nz,0.0)
+    let overhead = Vec.filled<f32>(plane,0.0)
+    let rear = Vec.filled<f32>(nx,0.0)
+    let scale = lights.extinction*f.dx*2.0
+    let norm = 1.0/(8.0*f.iso)
+    for level in 0..nz {
+        let z = nz-1-level
+        std.slice.fill(mut rear,0.0)
+        for y in 0..ny {
+            let base = 2*(z*f.plane+y*f.nx)
+            for x in 0..nx {
+                let i = base+2*x
+                let j = i+f.plane
+                let d = f.density[i]+f.density[i+1]+f.density[i+f.nx]+f.density[i+f.nx+1]+
+                        f.density[j]+f.density[j+1]+f.density[j+f.nx]+f.density[j+f.nx+1]
+                let tau = scale*deluge.ease((d*norm-0.42)/1.16)
+                let at = x+y*nx
+                let sky = std.f32.exp(-overhead[at]-0.5*tau)
+                let wall = std.f32.exp(-rear[x]-0.5*tau)
+                cells[z*plane+at] = lights.ambient+lights.top*sky+lights.rear*wall
+                rear[x] += tau
+                overhead[at] += tau
+            }
+        }
+    }
+    let lo = v3(f.x0,f.y0,f.z0).mad(ONE,0.5*f.dx)
+    Irradiance { data:cells,lo,inv:0.5/f.dx,nx,ny,nz,lights }
+}
+
+priv fn illumination(q: Irradiance,p: V3) -> f32 {
+    if q.nx == 0 { return 1.0 }
+    let d = p.sub(q.lo).scale(q.inv)
+    let x = deluge.cap(d.x,0.0,(q.nx-1).to_f32())
+    let y = deluge.cap(d.y,0.0,(q.ny-1).to_f32())
+    let z = deluge.cap(d.z,0.0,(q.nz-1).to_f32())
+    let i = std.num.min(q.nx-2,x.to_u64())
+    let j = std.num.min(q.ny-2,y.to_u64())
+    let k = std.num.min(q.nz-2,z.to_u64())
+    sample(q.data,i+q.nx*(j+q.ny*k),q.nx,q.nx*q.ny,x-i.to_f32(),y-j.to_f32(),z-k.to_f32())
+}

@@ -1,0 +1,33 @@
+namespace optics
+
+/// World-space wall coating. Optical density and diffuse pigment radiance
+/// are independent of the geometry and incident drop distribution.
+pub struct Paint {
+    pub mask: deluge.Coating = deluge.Coating {}
+    pub walls: deluge.Walls = deluge.Walls {}
+    pub pigment: V3 = V3 { x:0.019,y:0.00083,z:0.00065 }
+    pub attenuation: V3 = V3 { x:3.44,y:9.6,z:10.1 }
+}
+
+pub fn Paint.opacity(p: Paint,pos: V3) -> f32 {
+    if p.mask.width < 2 { return 0.0 }
+    let nearest = 0.095f32
+    let u = -1.0f32
+    for face in p.walls.panels {
+        let d = std.f32.abs(face.distance(pos.x,pos.y))
+        if d > nearest { continue }
+        let along = face.along(pos.x,pos.y)
+        if along < -0.004 || along > face.length+0.004 { continue }
+        nearest = d
+        u = face.u+along
+    }
+    if u < 0.0 { return 0.0 }
+    p.mask.sample(u,pos.z)
+}
+
+pub fn Paint.tint(p: Paint,pos: V3,base: V3) -> V3 {
+    let opacity = p.opacity(pos)
+    if opacity < 0.001 { return base }
+    let t = transmittance(p.attenuation,opacity)
+    t.hadamard(base).add(ONE.sub(t).hadamard(p.pigment))
+}

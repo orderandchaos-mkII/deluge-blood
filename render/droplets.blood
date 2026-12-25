@@ -1,0 +1,108 @@
+// Conservative camera tiles reject distant droplets. Surviving candidates
+// are intersected in world space, including aperture and shutter offsets.
+namespace optics
+
+priv const TILE: u64 = 12
+
+@derive(Copy)
+priv struct Rectangle {
+    left: u64
+    top: u64
+    right: u64
+    bottom: u64
+}
+
+priv struct SprayIndex {
+    row: u64
+    offsets: Vec<u32>
+    indices: Vec<u32>
+}
+
+@derive(Copy)
+priv struct Bead {
+    center: V3
+    radius: f32
+    t: f32
+}
+
+priv fn extent(d: deluge.Droplet,pr: Projection,ex: Exposure) -> Rectangle {
+    let lens = pr.lens
+    let p = d.body
+    let t = lens.position-p.y
+    let v = std.f32.sqrt(p.vx*p.vx+p.vy*p.vy+p.vz*p.vz)
+    let reach = d.radius+v*ex.shutter*0.5
+    let zero = Rectangle { left:0,top:0,right:0,bottom:0 }
+    if t <= 0.00001 { return zero }
+    let (u,w) = project(lens,p.x,p.y,p.z)
+    let distance = std.num.max(t-reach,0.00001f32)
+    let defocus = ex.aperture_radius*std.f32.abs(1.0/distance-1.0/ex.focus)
+    let sx = ex.width.to_f32()/pr.frame_width
+    let sy = ex.height.to_f32()/pr.frame_height
+    let rx = lens.focal*(reach*(1.0+std.f32.abs(p.x)/t)/distance+defocus)
+    let ry = lens.focal*(reach*(1.0+std.f32.abs(p.z-lens.height)/t)/distance+defocus)
+    let pad = 1.0+ex.pixel_filter
+    let x0 = (u-rx)*sx-pad
+    let x1 = (u+rx)*sx+pad
+    let y0 = (w-ry)*sy-pad
+    let y1 = (w+ry)*sy+pad
+    let width = ex.width.to_f32()
+    let height = ex.height.to_f32()
+    if x1 < 0.0 || y1 < 0.0 || x0 >= width || y0 >= height { return zero }
+    Rectangle { left:std.num.max(x0,0.0f32).to_u64()/TILE,
+        top:std.num.max(y0,0.0f32).to_u64()/TILE,
+        right:1+std.num.min(x1,width-1.0).to_u64()/TILE,
+        bottom:1+std.num.min(y1,height-1.0).to_u64()/TILE }
+}
+
+priv fn spray_index(drops: [deluge.Droplet],pr: Projection,ex: Exposure) -> SprayIndex {
+    let row = 1+(ex.width-1)/TILE
+    let h = 1+(ex.height-1)/TILE
+    let offsets = Vec.filled<u32>(row*h+1,0)
+    let rects = Vec.with_capacity<Rectangle>(drops.len())
+    for drop in drops {
+        let r = extent(drop,pr,ex)
+        rects.push(r)
+        for y in r.top..r.bottom {
+            for x in r.left..r.right { offsets[x+y*row] += 1 }
+        }
+    }
+    let total = 0u32
+    for count in mut offsets { total += count
+        count = total }
+    let indices = Vec.filled<u32>(total.to_u64(),0)
+    for i in 0..rects.len() {
+        let r = rects[i]
+        for y in r.top..r.bottom {
+            for x in r.left..r.right {
+                let q = x+y*row
+                offsets[q] -= 1
+                indices[offsets[q].to_u64()] = i.to_u32()
+            }
+        }
+    }
+    SprayIndex { row,offsets,indices }
+}
+
+priv fn nearest_bead(index: SprayIndex,drops: [deluge.Droplet],x: u64,y: u64,r: Ray,time: f32) -> Option<Bead> {
+    let tile = x/TILE + index.row*(y/TILE)
+    let closest = 1.0e10f32
+    let hit: Option<Bead> = .None
+    for j in index.offsets[tile].to_u64()..index.offsets[tile+1].to_u64() {
+        let drop = drops[index.indices[j].to_u64()]
+        let p = drop.body
+        let c = v3(p.x+time*p.vx,p.y+time*p.vy,p.z+time*p.vz)
+        let delta = c.sub(r.origin)
+        let proj = delta.dot(r.direction)
+        if proj <= 0.0 || proj-drop.radius > closest { continue }
+        // Compute the perpendicular directly for sub-millimetre beads.
+        let v = delta.mad(r.direction,-proj)
+        let d = drop.radius*drop.radius-v.dot(v)
+        if d <= 0.0 { continue }
+        let t = proj-std.f32.sqrt(d)
+        if t > 0.000001 && t < closest {
+            closest = t
+            hit = .Some(Bead { center:c,radius:drop.radius,t })
+        }
+    }
+    hit
+}

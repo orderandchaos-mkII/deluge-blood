@@ -17,7 +17,7 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
     std.sys.Fs.make_dir_all(dest)?
     let g = domain(mm.to_f32()/1000.0)
     let cfg = deluge.Options {
-        transfer: .Flip { fraction: 0.994 }, residual_advection: 0.26, compression: 0.046, floor_drag: 0.078,
+        transfer: .Flip { fraction: 0.994 }, residual_advection: 0.21, compression: 0.046, floor_drag: 0.078,
         relative_tolerance: 0.002, absolute_tolerance: 0.000004, max_iterations: 64
     }
     let sim = deluge.Solver.new(g,g.capacity(8.8),cfg)
@@ -36,11 +36,11 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
         let start = std.time.Timer.start()
         let steps: u64 = 0
         let end = frame.to_f64()/RATE.to_f64()
-        let peak = std.num.max(14.2f32,sim.speed())
         let residual: f32 = 0.0
         let iters: u64 = 0
         while sim.time+0.000000001 < end {
             let remaining = end-sim.time
+            let peak = std.num.max(14.2f32,sim.speed())
             let parts = std.f64.ceil(remaining / sim.step_bound(peak,0.92).to_f64())
             let dt = (remaining/parts).to_f32()
             std.slice.fill(mut sim.inlet,0.0)
@@ -70,11 +70,13 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fa
         }
         return
     }
-    if a.len() == 4 && a[0] == "simulate" {
+    if a.len() == 4 && a[0] == "coat" {
+        coat(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?)?
+    } else if a.len() == 4 && a[0] == "simulate" {
         provide { std.tasks.PoolTasks } {
             bake(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?)?
         }
     } else {
-        std.sys.Stdio.write_out("Deluge  /  elevator\nsimulate DIRECTORY CELL_MM FRAMES\n")?
+        std.sys.Stdio.write_out("Deluge  /  elevator\nsimulate DIRECTORY CELL_MM FRAMES\ncoat DIRECTORY FRAMES PIXELS_PER_METRE\nlook DIRECTORY FRAME OUT.png WIDTH SAMPLES VOXELS\n")?
     }
 }

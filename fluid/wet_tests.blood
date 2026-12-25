@@ -1,0 +1,57 @@
+namespace deluge
+
+test "wall wetting survives a cache round trip, rejects data damage and leaves dry texels unchanged" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let walls = Walls {}
+    walls.add(-0.5,0.0,0.5,0.0,.Left,0.4)
+    let film = Film.new(g,walls,1.0,120.0)
+    assert film.hits().is_empty()
+    film.deposit(Impact { u:0.85,z:0.60,normal:6.0,along:3.1,up:1.0,id:45,panel:0,scale:0.017 })
+    let drop = Droplet { body:Particle { x:0.04,y:0.62,z:0.3,vy:2.0 },radius:0.002,id:239 }
+    let f = Frame { number:3,h:0.05,time:0.045,xyz:[] }
+    for i in 0..24u64 { film.advance(0.005) }
+    let data = film.pack([drop],f)
+    let wet = unpack_wet(data)?
+    assert wet.coating.sample(0.85,0.60) > 0.2
+    assert wet.coating.sample(0.85,0.86) == 0.0
+    assert wet.coating.sample(-1.0,0.60) == 0.0
+    assert wet.number == f.number && wet.h == f.h && wet.time == f.time
+    assert wet.drops.len() == 1 && wet.drops[0].id == drop.id
+    assert wet.drops[0].body.vy == 2.0 && wet.drops[0].radius == drop.radius
+    for i in 0..film.pixels.len() { assert wet.coating.pixels[i] == film.pixels[i] }
+    data[42] ^= 1
+    let bad = try unpack_wet(data)
+    assert bad.is_err()
+}
+
+test "a separated marker can paint the same panel twice" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let walls = Walls {}
+    walls.add(0.0,0.6,0.0,0.0,.Left,0.2)
+    let film = Film.new(g,walls,1.0,80.0)
+    let a = Frame { h:g.h,number:1,time:0.01,xyz:[0.16,0.3,0.55] }
+    let b = Frame { h:g.h,number:2,time:0.04,xyz:[0.02,0.34,0.52] }
+    let c = Frame { h:g.h,number:3,time:0.07,xyz:[0.19,0.34,0.51] }
+    let d = Frame { h:g.h,number:4,time:0.10,xyz:[0.03,0.34,0.41] }
+    film.observe(b,a)
+    assert film.hits().len() == 1 && film.hits()[0].along < 0.0
+    film.advance(0.03)
+    film.observe(c,b)
+    assert film.hits().len() == 0
+    film.advance(0.03)
+    film.observe(d,c)
+    assert film.hits().len() == 1
+}
+
+test "drainage conserves mobile fluid in an interior band" {
+    let film = Vec.filled<f32>(4096,0.0)
+    let scratch = Vec.filled<f32>(4096,0.0)
+    let peaks = Vec.filled<f32>(4096,0.0)
+    let pixels = Vec.filled<u8>(4096,0)
+    film[32+32*64] = 2.0
+    drain(mut film,mut scratch,mut peaks,mut pixels,64,64,1.35)
+    let mass = 0.0f32
+    for d in film { mass += d }
+    assert std.f32.abs(mass-2.0) < 0.00001
+    assert film[32+31*64] > 0.0
+}

@@ -1,63 +1,185 @@
-// Wall contact, oblique splash footprints and persistent run-off.
-// A strip is [x0,s0, tangent_x,tangent_s, normal_x,normal_s, length,u0].
-// The normal points into the room. World and unfolded coordinates use metres.
+// First contact on a finite upright panel. The tangent points along the
+// segment. The normal points from the receiving side into the liquid.
 namespace deluge
 
-pub fn contacts(points: [f32], previous: [f32], panels: [f32], mut touched: [u8], mut events: [f32], h: f32, rate: f32, last: f32, ceiling: f32) -> u64 {
-    let n: u64 = 0
-    let reach = 0.94 * h
-    for a in 0..previous.len() / 3 {
-        let i = 3 * a
-        let x = points[i]
-        let s = points[i + 1]
-        let z = points[i + 2]
-        if s > last + h || z < 0.003 || z > ceiling || (x > -1.71 && x < 1.71 && s > reach) {
-            continue
-        }
-        for wall in 0..panels.len() / 8 {
-            let p = 8 * wall
-            let label = (wall + 1).to_u8()
-            if touched[a] == label {
-                continue
-            }
-            let dx = x - panels[p]
-            let ds = s - panels[p + 1]
-            let nx = panels[p + 4]
-            let ns = panels[p + 5]
-            let d = dx * nx + ds * ns
-            if d < -0.58 * h || d > reach {
-                continue
-            }
-            let tx = panels[p + 2]
-            let ts = panels[p + 3]
-            let along = dx * tx + ds * ts
-            if along < -0.25 * h || along > panels[p + 6] + 0.25 * h {
-                continue
-            }
-            let u = (x - previous[i]) * rate
-            let v = (s - previous[i + 1]) * rate
-            let normal_speed = -u * nx - v * ns
-            // New markers leave the sill. Only returning fluid can mark it.
-            if normal_speed < 0.018 {
-                continue
-            }
-            let e = 7 * n
-            if e + 6 >= events.len() {
-                return n + 1
-            }
-            touched[a] = label
-            events[e] = panels[p + 7] + along
-            events[e + 1] = z
-            events[e + 2] = normal_speed
-            events[e + 3] = u * tx + v * ts
-            events[e + 4] = (z - previous[i + 2]) * rate
-            events[e + 5] = a.to_f32()
-            events[e + 6] = wall.to_f32()
-            n += 1
-            break
+@derive(Copy)
+pub struct Panel {
+    pub x: f32
+    pub y: f32
+    pub tx: f32
+    pub ty: f32
+    pub nx: f32
+    pub ny: f32
+    pub length: f32
+    pub u: f32
+}
+
+pub fn Panel.distance(w: Panel,x: f32,y: f32) -> f32 {
+    (x-w.x)*w.nx+(y-w.y)*w.ny
+}
+
+pub fn Panel.along(w: Panel,x: f32,y: f32) -> f32 {
+    (x-w.x)*w.tx+(y-w.y)*w.ty
+}
+
+/// Unfold the boundary into a strip. A gap separates unrelated surfaces.
+/// Connected faces may share an edge, so a splash can wrap around a corner.
+pub struct Walls {
+    pub panels: Vec<Panel> = []
+    pub width: f32 = 0.0
+}
+
+@derive(Copy)
+pub enum Side { Left, Right }
+
+pub fn Walls.add(mut w: Walls,x: f32,y: f32,end_x: f32,end_y: f32,side: Side,gap: f32) -> u64 {
+    let dx = end_x-x
+    let dy = end_y-y
+    let length = std.f32.sqrt(dx*dx+dy*dy)
+    assert length > 0.0 && gap >= 0.0
+    let tx = dx/length
+    let ty = dy/length
+    let sign = if side is .Left { 1.0f32 } else { -1.0f32 }
+    let u = w.width+gap
+    w.panels.push(Panel { x,y,tx,ty,nx:-ty*sign,ny:tx*sign,length,u })
+    w.width = u+length
+    w.panels.len()-1
+}
+
+@derive(Copy)
+pub struct Impact {
+    pub u: f32
+    pub z: f32
+    pub normal: f32
+    pub along: f32
+    pub up: f32
+    pub id: u64
+    pub panel: u64
+    pub scale: f32
+}
+
+// A horizontal broad phase amortized over all frames and vertical layers.
+priv fn proximity(g: Grid, panels: [Panel]) -> Vec<u8> {
+    let mask = Vec.filled<u8>(g.slab,0)
+    let pad = 2.0*g.h
+    for i in 0..g.slab {
+        let (x,y,_) = g.center(i)
+        for w in panels {
+            if std.f32.abs(w.distance(x,y)) > pad { continue }
+            let along = w.along(x,y)
+            if along >= -pad && along <= w.length+pad { mask[i] = 1
+                break }
         }
     }
-    return n
+    mask
+}
+
+priv struct Batch {
+    events: Vec<Impact> = []
+}
+
+/// A mobile film and a persistent peak-wetting layer on unfolded walls.
+/// Atlas coordinates are in metres. Row zero lies below the floor.
+pub struct Film {
+    pub grid: Grid
+    pub walls: Walls
+    pub width: u64
+    pub height: u64
+    pub ceiling: f32
+    pub ppm: f32
+    pub base: f32
+    pub pixels: Vec<u8>
+    priv mobile: Vec<f32>
+    priv scratch: Vec<f32>
+    priv stain: Vec<f32>
+    priv recent: Vec<Batch>
+    priv cursor: u64 = 0
+    priv touched: Vec<u32> = []
+    priv near: Vec<u8>
+}
+
+pub fn Film.new(g: Grid,move walls: Walls,ceiling: f32,ppm: f32) -> Film {
+    assert ppm > 0.0 && ceiling > 0.0 && !walls.panels.is_empty()
+    let base = 0.05f32
+    let width = 2 + std.f32.ceil((walls.width+0.46)*ppm).to_u64()
+    let height = 2 + std.f32.ceil((ceiling+base+0.24)*ppm).to_u64()
+    let n = width*height
+    let near = proximity(g,walls.panels)
+    let recent = Vec.new<Batch>()
+    for k in 0..4u64 { recent.push(Batch {}) }
+    Film { grid:g,walls,width,height,ceiling,ppm,base,near,recent,
+           pixels:Vec.filled<u8>(n,0),mobile:Vec.filled<f32>(n,0.0),
+           scratch:Vec.filled<f32>(n,0.0),stain:Vec.filled<f32>(n,0.0) }
+}
+
+pub fn Film.deposit(mut f: Film,hit: Impact) {
+    assert hit.scale > 0.0 && hit.panel < f.walls.panels.len()
+    f.recent[f.cursor].events.push(hit)
+}
+
+pub fn Film.hits(f: Film) -> [Impact] {
+    f.recent[f.cursor].events[..]
+}
+
+/// Marker indices must agree between frames. Newly emitted markers have
+/// no preceding position and cannot immediately paint the emitter.
+pub fn Film.observe(mut f: Film, now: Frame, previous: Frame) {
+    assert now.h == f.grid.h && previous.h == now.h && now.time > previous.time
+    let g = f.grid
+    let h = g.h
+    let rate = 1.0/(now.time-previous.time)
+    let size = std.num.min(previous.xyz.len(),now.xyz.len())/3
+    if size > f.touched.len() {
+        f.touched.reserve(size-f.touched.len())
+        while f.touched.len() < size { f.touched.push(0) }
+    }
+    for a in 0..size {
+        let i = 3*a
+        let x = now.xyz[i]
+        let y = now.xyz[i+1]
+        let z = now.xyz[i+2]
+        if z < 0.0 || z > f.ceiling || f.near[g.cell(x,y,z)%g.slab] == 0 {
+            f.touched[a] = 0
+            continue
+        }
+        let vx = (x-previous.xyz[i])*rate
+        let vy = (y-previous.xyz[i+1])*rate
+        let contact = 0u32
+        for id in 0..f.walls.panels.len() {
+            let w = f.walls.panels[id]
+            let d = w.distance(x,y)
+            if d < -0.59*h || d > h { continue }
+            let along = w.along(x,y)
+            if along < -0.25*h || along > w.length+0.25*h { continue }
+            let label = (id+1).to_u32()
+            if f.touched[a] == label { contact = label
+                continue }
+            let normal = -vx*w.nx-vy*w.ny
+            if normal < 0.018 { continue }
+            let hit = Impact { u:w.u+along,z,normal,along:vx*w.tx+vy*w.ty,
+                up:(z-previous.xyz[i+2])*rate,id:a,panel:id,scale:h }
+            f.deposit(hit)
+            contact = label
+            break
+        }
+        f.touched[a] = contact
+    }
+}
+
+/// Spread each new footprint over four exposures. Subcycle downhill flow
+/// so that the largest mobile flux moves by less than one pixel per step.
+pub fn Film.advance(mut f: Film,dt: f32) {
+    assert dt > 0.0
+    for age in 0..4u64 {
+        let index = (f.cursor+4-age)%4
+        spread(f.recent[index].events,mut f.mobile,f.width,f.height,f.ppm,f.base,age)
+    }
+    f.cursor = (f.cursor+1)%4
+    f.recent[f.cursor].events.clear()
+    let parts = std.num.max(1u64,std.f32.ceil(dt*f.ppm*0.55).to_u64())
+    for j in 0..parts {
+        drain(mut f.mobile,mut f.scratch,mut f.stain,mut f.pixels,f.width,f.height,dt*f.ppm/parts.to_f32())
+    }
 }
 
 // Integrate an oriented, feathered footprint into the wall film. All
@@ -86,24 +208,24 @@ priv fn dab(mut film: [f32], nx: u64, ny: u64, x: f32, y: f32, radius: f32, ux: 
 
 // The patch grows for several exposures. A marker's identity seeds all
 // daughter drops so the leading edge expands coherently from the impact.
-pub fn spread(events: [f32], mut film: [f32], nx: u64, ny: u64, ppm: f32, base: f32, h: f32, age: u64) {
-    for i in 0..events.len() / 7 {
-        let p = 7 * i
-        let speed = cap(events[p + 2], 0.0, 12.0)
-        let vx = events[p + 3]
-        let vy = events[p + 4]
+priv fn spread(events: [Impact], mut film: [f32], nx: u64, ny: u64, ppm: f32, base: f32, age: u64) {
+    for hit in events {
+        let h = hit.scale
+        let speed = cap(hit.normal, 0.0, 12.0)
+        let vx = hit.along
+        let vy = hit.up
         let tangent = std.f32.sqrt(vx * vx + vy * vy + 0.001)
         let ux = vx / tangent
         let uy = vy / tangent
-        let a = advance(271 + events[p + 5].to_u64() * 1613 + events[p + 6].to_u64() * 8671)
+        let a = advance(271 + (hit.id%2147483647) * 1613 + hit.panel * 8671)
         let size = 0.52 + 0.74 * uniform(a)
         let root = std.f32.sqrt(speed)
         let progress = 1.0 - 0.78 * (1.0 - ease((age.to_f32() + 1.0) / 4.0))
         let reach = (0.55 + 0.315 * root) * h * size
         let r = (0.46 + 0.54 * progress) * reach * ppm
         let stretch = 1.0 + cap(tangent * 0.153, 0.0, 1.61)
-        let x = events[p] * ppm
-        let y = (base + events[p + 1]) * ppm
+        let x = hit.u * ppm
+        let y = (base + hit.z) * ppm
         let amt = (0.10 + 0.094 * root) * (h / 0.02)
         dab(mut film,nx,ny,x + ux * r * (stretch - 1.0),y + uy * r * (stretch - 1.0),r,ux,uy,stretch,amt)
         // High-energy hits throw fingers and beads beyond the parent stain.
@@ -133,10 +255,10 @@ pub fn spread(events: [f32], mut film: [f32], nx: u64, ny: u64, ppm: f32, base: 
     }
 }
 
-// Finite-volume film on vertical panels. A mobile layer runs downslope;
+// Finite-volume film on vertical panels. A mobile layer runs downslope and
 // adhesion leaves a stained layer behind. Lateral flow favours channels
 // already carrying liquid. Each source distributes exactly its excess flux.
-pub fn drain(mut film: [f32], mut temp: [f32], mut stain: [f32], mut pixels: [u8], nx: u64, ny: u64, step: f32) {
+priv fn drain(mut film: [f32], mut temp: [f32], mut stain: [f32], mut pixels: [u8], nx: u64, ny: u64, step: f32) {
     for y in 1..ny {
         let b = y * nx
         for x in 1..nx - 1 {
@@ -158,9 +280,7 @@ pub fn drain(mut film: [f32], mut temp: [f32], mut stain: [f32], mut pixels: [u8
     }
     for i in 0..film.len() {
         let d = temp[i]
-        if d > stain[i] {
-            stain[i] = d
-        }
+        stain[i] = std.num.max(stain[i],std.num.max(film[i],d))
         if stain[i] > 0.001 {
             let settled = 0.56 * stain[i] / (stain[i] + 0.28)
             let wet = 0.60 * d / (d + 0.49)

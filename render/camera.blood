@@ -1,6 +1,6 @@
 namespace optics
 
-/// A shifted pinhole camera looking along the positive longitudinal axis.
+/// A shifted pinhole camera looking along the negative y axis.
 @derive(Copy)
 pub struct Lens {
     pub position: f32
@@ -21,6 +21,7 @@ pub struct Exposure {
     pub height: u64 = 648
     pub samples: u64 = 4
     pub seed: u64 = 237
+    pub shutter: f32 = 0.0
     pub focus: f32 = 4.85
     pub aperture_radius: f32 = 0.00445
     pub gain: f32 = 1.0
@@ -30,7 +31,7 @@ pub struct Exposure {
 @inline(always)
 priv fn fract(x: f32) -> f32 { x-std.f32.floor(x) }
 
-priv fn draw_rows(viewer: View, settings: Exposure, first: u64, mut result: [f32]) {
+priv fn draw_rows(viewer: View, index: SprayIndex, settings: Exposure, first: u64, mut result: [f32]) {
     let cam = viewer.scene.projection.lens
     let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
     let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
@@ -57,7 +58,9 @@ priv fn draw_rows(viewer: View, settings: Exposure, first: u64, mut result: [f32
             let aperture = v3(radius*std.f32.cos(angle),0.0,radius*std.f32.sin(angle))
             let aim = v3(u,-1.0,v).mad(aperture,-1.0/settings.focus).unit()
             let primary = ray(origin.add(aperture),aim)
-            sum = sum.add(viewer.radiance(primary,mut state))
+            let time = (fract(jx+jy+0.438579f32*sample.to_f32())-0.5)*settings.shutter
+            let bead = nearest_bead(index,viewer.drops,i%settings.width,i/settings.width,primary,time)
+            sum = sum.add(radiance(viewer,primary,bead,mut state))
         }
         let n = offset*3
         result[n] = sum.x*weight
@@ -68,10 +71,12 @@ priv fn draw_rows(viewer: View, settings: Exposure, first: u64, mut result: [f32
 
 pub fn View.expose(viewer: View,settings: Exposure) -> Vec<f32> needs { std.tasks.Tasks } {
     assert settings.samples > 0 && settings.width > 0 && settings.height > 0
+    assert settings.shutter >= 0.0 && settings.focus > 0.0 && settings.aperture_radius >= 0.0
+    let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
     let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)
     let size = settings.width*2
     std.tasks.par_for_chunks_mut(mut out,3*size) { index,mut tile =>
-        draw_rows(viewer,settings,index*size,mut tile)
+        draw_rows(viewer,drops,settings,index*size,mut tile)
     }
     out
 }
