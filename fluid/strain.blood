@@ -1,0 +1,186 @@
+// A staggered symmetric-gradient discretization inspired by Batty and
+// Bridson (SCA 2008, section 5). We estimate fractions from marker weights
+// on voxel boundaries. We do not construct a ghost-fluid level set.
+namespace deluge
+
+// A normal strain uses the first difference alone. A shear strain
+// couples two perpendicular differences. Index zero is a fixed DOF.
+@derive(Copy)
+priv struct StrainTerm {
+    a: u32
+    b: u32
+    c: u32
+    d: u32
+    weight: f32
+}
+
+priv struct StrainSystem {
+    map: Vec<u32> = []
+    faces: Vec<u64> = []
+    terms: Vec<StrainTerm> = []
+    mass: Vec<f32> = []
+    diagonal: Vec<f32> = []
+    r: Vec<f32> = []
+    p: Vec<f32> = []
+    ap: Vec<f32> = []
+}
+
+priv fn begin_strain(mut sys: StrainSystem,weights: [f32],solid: [u8],wet: [u8],g: Grid) {
+    if sys.map.len() != 3*g.size { sys.map = Vec.filled<u32>(3*g.size,0) }
+    for f in sys.faces { sys.map[f] = 0 }
+    sys.faces.clear()
+    sys.terms.clear()
+    sys.mass.clear()
+    sys.diagonal.clear()
+    sys.r.clear()
+    sys.p.clear()
+    sys.ap.clear()
+    sys.faces.push(0)
+    sys.mass.push(0.0)
+    sys.diagonal.push(0.0)
+    sys.r.push(0.0)
+    sys.p.push(0.0)
+    sys.ap.push(0.0)
+    let strides = [1u64,g.nx,g.slab]
+    for i in g.slab..g.size-g.slab {
+        if solid[i] != 0 { continue }
+        for axis in 0..3u64 {
+            let j = i-strides[axis]
+            if solid[j] != 0 || (wet[i] == 0 && wet[j] == 0) { continue }
+            let f = 3*i+axis
+            let m = cap(weights[f]*0.125,0.01,1.0)
+            sys.map[f] = sys.faces.len().to_u32()
+            sys.faces.push(f)
+            sys.mass.push(m)
+            sys.diagonal.push(m)
+            sys.r.push(0.0)
+            sys.p.push(0.0)
+            sys.ap.push(0.0)
+        }
+    }
+}
+
+// Accumulate -Bᵀ W B v in the initial residual and the exact Jacobi
+// diagonal. Fixed velocities enter the RHS but never the update vector.
+priv fn add_strain(mut s: StrainSystem,a: u32,b: u32,c: u32,d: u32,weight: f32,value: f32) {
+    if weight == 0.0 || (a|b|c|d) == 0 { return }
+    s.terms.push(StrainTerm { a,b,c,d,weight })
+    let t = weight*value
+    s.r[a.to_u64()] -= t
+    s.r[b.to_u64()] += t
+    s.r[c.to_u64()] -= t
+    s.r[d.to_u64()] += t
+    s.diagonal[a.to_u64()] += weight
+    s.diagonal[b.to_u64()] += weight
+    s.diagonal[c.to_u64()] += weight
+    s.diagonal[d.to_u64()] += weight
+}
+
+priv fn assemble_strain(mut s: StrainSystem,v: [f32],weights: [f32],wet: [u8],solid: [u8],g: Grid,alpha: f32,friction: f32) {
+    let strides = [1u64,g.nx,g.slab]
+    for i in g.slab..g.size-g.slab {
+        if solid[i] != 0 { continue }
+        let f = 3*i
+        if wet[i] != 0 {
+            let sum = weights[f]+weights[f+3]+weights[f+1]+weights[f+3*g.nx+1]+weights[f+2]+weights[f+3*g.slab+2]
+            let weight = 2.0*alpha*cap(sum/48.0,0.01,1.0)
+            for axis in 0..3u64 {
+                let a = f+axis
+                let b = a+3*strides[axis]
+                add_strain(mut s,s.map[a],s.map[b],0,0,weight,v[a]-v[b])
+            }
+        }
+        for axis in 0..3u64 {
+            let a = f+axis
+            if s.map[a] == 0 { continue }
+            let normal = strides[axis]
+            // Each interior shear is owned once, on the edge between
+            // the four staggered samples, with all four signs retained.
+            for other in axis+1..3u64 {
+                let b = a-3*strides[other]
+                let c = f+other
+                let d = c-3*normal
+                if s.map[b] == 0 || s.map[c] == 0 || s.map[d] == 0 { continue }
+                let average = (weights[a]+weights[b]+weights[c]+weights[d])/32.0
+                let weight = alpha*cap(average,0.01,1.0)
+                let value = (v[a]-v[b])+(v[c]-v[d])
+                add_strain(mut s,s.map[a],s.map[b],s.map[c],s.map[d],weight,value)
+            }
+            if friction > 0.0 {
+                for step in strides {
+                    if step == normal { continue }
+                    for j in [i-step,i+step] {
+                        if solid[j] != 0 && solid[j-normal] != 0 {
+                            let weight = 2.0*alpha*friction*s.mass[s.map[a].to_u64()]
+                            add_strain(mut s,s.map[a],0,0,0,weight,v[a])
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn apply_strain(terms: [StrainTerm],mass: [f32],p: [f32],mut ap: [f32]) -> f64 {
+    for i in 1..p.len() { ap[i] = mass[i]*p[i] }
+    for term in terms {
+        let a = term.a.to_u64()
+        let b = term.b.to_u64()
+        let c = term.c.to_u64()
+        let d = term.d.to_u64()
+        let value = term.weight*((p[a]-p[b])+(p[c]-p[d]))
+        ap[a] += value
+        ap[b] -= value
+        ap[c] += value
+        ap[d] -= value
+    }
+    ap[0] = 0.0
+    let dot = 0.0f64
+    for i in 1..p.len() { dot += (ap[i]*p[i]).to_f64() }
+    dot
+}
+
+// Solve (M + Bᵀ W B) Δv = -Bᵀ W B v with diagonal-preconditioned CG.
+// M is positive and each weighted outer product is positive semidefinite.
+priv fn solve_strain(mut s: StrainSystem,mut v: [f32],weights: [f32],wet: [u8],solid: [u8],g: Grid,cfg: Options,alpha: f32) -> Residual {
+    begin_strain(mut s,weights,solid,wet,g)
+    let n = s.faces.len()-1
+    if n == 0 { return Residual {} }
+    assemble_strain(mut s,v,weights,wet,solid,g,alpha,cfg.wall_friction)
+    let initial = 0.0f64
+    let rho = 0.0f64
+    for i in 1..=n {
+        s.p[i] = s.r[i]/s.diagonal[i]
+        initial += (s.r[i]*s.r[i]).to_f64()
+        rho += (s.r[i]*s.p[i]).to_f64()
+    }
+    let rel = cfg.relative_tolerance
+    let abs = cfg.absolute_tolerance
+    let target = std.num.max(initial*(rel*rel).to_f64(),n.to_f64()*(abs*abs).to_f64())
+    let rr = initial
+    let iterations = 0u64
+    for k in 0..cfg.max_iterations {
+        if rr <= target || rho <= 0.0 { break }
+        let dot = apply_strain(s.terms,s.mass,s.p,mut s.ap)
+        if dot <= 0.0 { break }
+        let step = (rho/dot).to_f32()
+        rr = 0.0
+        let next = 0.0f64
+        for i in 1..=n {
+            v[s.faces[i]] += step*s.p[i]
+            let value = s.r[i]-step*s.ap[i]
+            s.r[i] = value
+            rr += (value*value).to_f64()
+            next += (value*(value/s.diagonal[i])).to_f64()
+        }
+        iterations = k+1
+        if rr <= target { break }
+        let beta = (next/rho).to_f32()
+        for i in 1..=n { s.p[i] = s.r[i]/s.diagonal[i]+beta*s.p[i] }
+        rho = next
+    }
+    let peak = 0.0f32
+    for i in 1..=n { peak = std.num.max(peak,std.f32.abs(s.r[i])) }
+    Residual { iterations,initial:std.f32.sqrt((initial/n.to_f64()).to_f32()),
+        final_rms:std.f32.sqrt((rr/n.to_f64()).to_f32()),maximum:peak }
+}

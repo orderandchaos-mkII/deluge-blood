@@ -60,13 +60,15 @@ priv fn eliminated(row: Row) -> f32 {
     return row.inv * (1.0 + 0.97 * edges)
 }
 
-priv fn prepare(mut p: Projector, x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64) -> f64 {
+priv fn prepare(mut p: Projector, x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, direct: bool) -> f64 {
     let n = active.len()
     for j in 0..n { p.map[active[j].to_u64()] = (j+1).to_u32() }
     let rr: f64 = 0.0
     for j in 0..n {
         let k = active[j].to_u64()
-        let diag = std.f32.round(1.0 / stencil[2*j+1])
+        // Pressure stores the inverse integer diagonal for the relaxation
+        // solver. A shifted Laplacian needs its full, noninteger diagonal.
+        let diag = if direct { stencil[2*j+1] } else { std.f32.round(1.0 / stencil[2*j+1]) }
         let row = Row {
             xm: p.map[k-1], xp: p.map[k+1], ym: p.map[k-nx], yp: p.map[k+nx],
             zm: p.map[k-slab], zp: p.map[k+slab], diag
@@ -115,10 +117,14 @@ priv fn multiply(rows: [Row], d: [f32], mut ad: [f32], n: u64) -> f64 {
 /// The pressure unknown has velocity units, p = dt * physical_p / (rho*h).
 /// 'active' must be sorted by cell index. The RHS builder enforces this.
 pub fn Projector.solve(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual {
+    solve_system(mut p,mut x,stencil,active,nx,slab,passes,rel,abs,false)
+}
+
+priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32, direct: bool) -> Residual {
     let n = active.len()
     if n == 0 { return Residual {} }
     p.reserve(x.len(),n)
-    let initial = prepare(mut p,x,stencil,active,nx,slab)
+    let initial = prepare(mut p,x,stencil,active,nx,slab,direct)
     let rr = initial
     let target = std.num.max(initial*(rel*rel).to_f64(), n.to_f64()*(abs*abs).to_f64())
     let iterations: u64 = 0

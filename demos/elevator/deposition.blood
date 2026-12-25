@@ -103,6 +103,8 @@ pub fn coat(folder: str, frames: u64, ppm: u64) needs { std.sys.Fs, std.sys.Cloc
     let film = deluge.Film.new(g,receivers(),3.65,ppm.to_f32())
     film.footprint = 0.39
     film.smear = 0.012
+    film.rise_ratio = .Some(0.38)
+    for panel in mut film.walls.panels { panel.smear_enabled = std.f32.abs(panel.ty) > 0.5 }
     let seat = chair()
     let density = 0.018/g.h
     let stride = std.num.max(1u64,std.f32.round(560.0*density*density*density).to_u64())

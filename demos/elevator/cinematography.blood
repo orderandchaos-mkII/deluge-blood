@@ -3,14 +3,14 @@ namespace elevator
 pub fn practical() -> optics.Liquid {
     optics.Liquid { ior:1.346, extinction:optics.v3(22.7,93.0,117.0),
         haze:optics.v3(0.741,0.642,0.591),
-        return_color:optics.v3(0.0136,0.00163,0.00129),roughness:0.165,interfaces:9 }
+        return_color:optics.v3(0.0136,0.00163,0.00129),roughness:0.165 }
 }
 
 priv fn source(env: optics.Environment, u: f32, v: f32, end_u: f32, end_v: f32, s: f32, color: optics.V3) -> optics.Object {
     let cam = env.projection.lens
-    let scale = (cam.position-s)/cam.focal
+    let scale = (cam.eye.y-s)/cam.focal
     let x = ((u+end_u)*0.5-cam.cx)*scale
-    let z = cam.height+(cam.cy-(v+end_v)*0.5)*scale
+    let z = cam.eye.z+(cam.cy-(v+end_v)*0.5)*scale
     let b = deluge.bounds(x,s-0.013,z,(end_u-u)*scale,0.026,(end_v-v)*scale)
     let obj = optics.block(b,color)
     obj.receiver = true
@@ -18,7 +18,7 @@ priv fn source(env: optics.Environment, u: f32, v: f32, end_u: f32, end_v: f32, 
 }
 
 pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
-    let scene = optics.Environment { projection }
+    let scene = optics.Environment { projection,sky:optics.v3(0.075,0.069,0.06) }
     let dark = optics.rgb8(18,21,21)
     let wall = optics.rgb8(203,196,178)
     let vermilion = optics.rgb8(150,32,26)
@@ -96,12 +96,12 @@ priv fn expose(folder: str,position: f32,path: str,width: u64,samples: u64,voxel
         drops = deluge.sample_spray(drops,layer.drops,next.time-frame.time,fraction)?
         map.blend(layer.coating,fraction)?
         angle = std.f32.lerp(angle,read_angle(folder,index+1)?,fraction)
-        frame = deluge.sample_inlet(frame,next,fraction)?
+        frame = deluge.sample_frame(frame,next,fraction,.Y(0.0))?
     }
     let env = room(frame.time,plate)
     stage_seat(mut env,angle)
     env.paint = optics.Paint { walls:receivers(),mask:map,
-        pigment:optics.v3(0.048,0.0058,0.0032),attenuation:optics.v3(1.43,3.65,4.05) }
+        max_distance:0.095,edge_margin:0.004,pigment:optics.v3(0.048,0.0058,0.0032),attenuation:optics.v3(1.43,3.65,4.05) }
     if isolated { frame.xyz.clear()
         drops.clear() }
     let .Ok(f) = try deluge.reconstruct_parallel(frame.xyz,frame.h,surface(voxels)) else {
@@ -111,10 +111,10 @@ priv fn expose(folder: str,position: f32,path: str,width: u64,samples: u64,voxel
     settle(mut f,deluge.normalization(1.17),frame.h)
     let volume = optics.Volume.new_parallel(f)
     let light = optics.Irradiance.new(volume.field,optics.ScatterLights { ambient:0.48,top:1.9,rear:2.4,extinction:10.3 })
-    let viewer = optics.View { volume,liquid:practical(),scene:env,drops,light }
-    let options = optics.Exposure { width,height:width*9/16,samples,seed:237+seed*823,pixel_filter:1.85,aperture_radius:0.0069,shutter:shutter/RATE.to_f32() }
+    let viewer = optics.View { volume,liquid:practical(),scene:env,drops,light,transport:optics.Transport { interfaces:9 } }
+    let options = optics.Exposure { width,height:width*9/16,samples,seed:237+seed*823,pixel_filter:1.85,focus:4.85,aperture_radius:0.0069,shutter:shutter/RATE.to_f32() }
     std.sys.Stdio.write_out("Tracing with ${std.tasks.Tasks.width()} workers after ${start.elapsed_ms()} ms\n")?
-    let linear = viewer.expose(options)
+    let linear = viewer.expose_with(options,Upholstery {})
     let img = optics.develop(linear,width,options.height)
     std.sys.Fs.write_atomic(path,img.png())?
     std.sys.Stdio.write_out("$path in ${start.elapsed_ms()} ms\n")?
@@ -122,7 +122,7 @@ priv fn expose(folder: str,position: f32,path: str,width: u64,samples: u64,voxel
 }
 
 pub fn look(folder: str,position: f32,path: str,width: u64,samples: u64,voxels: f32,isolated: bool) needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks } fails { std.sys.IoError,std.Malformed } {
-    let plate = load_projection("reference/01.png")?
+    let plate = load_projection("demos/elevator/reference/01.png")?
     let _ = expose(folder,position,path,width,samples,voxels,isolated,position.to_u64(),0.65,plate)?
 }
 
@@ -133,7 +133,7 @@ pub fn sequence(folder: str,output: str,begin: u64,end: u64,width: u64,samples: 
     let cue = read_cue(folder)?
     let shutter = 0.65*(cue-1.0)/(CONTACT-LEAD).to_f32()
     std.sys.Fs.make_dir_all(output)?
-    let plate = load_projection("reference/01.png")?
+    let plate = load_projection("demos/elevator/reference/01.png")?
     for n in begin..end {
         let p = sample_position(n,cue)
         let path = path_for(output,n+1,"png")

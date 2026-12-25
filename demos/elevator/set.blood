@@ -13,7 +13,8 @@ pub const CONTACT: u64 = 21*FPS
 pub const LENGTH: u64 = 24*FPS
 pub const LEAD: u64 = 36
 pub const CAMERA: optics.Lens = optics.Lens {
-    position: DISTANCE, height: 0.58783784, focal: 969.4, cx: 642.0, cy: 402.0
+    eye:optics.V3 { x:0.0,y:DISTANCE,z:0.58783784 },
+    forward:optics.V3 { x:0.0,y:-1.0,z:0.0 }, focal: 969.4, cx: 642.0, cy: 402.0
 }
 
 pub const RECESSES: [f32; 6] = [0.0,1.16,1.71,2.33,2.73,7.46]

@@ -1,10 +1,38 @@
 namespace elevator
 
+priv fn yarn(t: f32) -> f32 {
+    let dist = std.f32.abs(t-std.f32.floor(t)-0.5)
+    let check = 0.37*deluge.ease((dist-0.09)*22.0)*(1.0-deluge.ease((dist-0.32)*28.0))
+    let pin = 0.51*(1.0-deluge.ease(std.f32.abs(dist-0.42)*32.0))
+    check+pin
+}
+
+@derive(Copy)
+pub struct Upholstery {}
+
+impl optics.Texture for Upholstery {
+    fn albedo(shader: Upholstery,pattern: u64,q: optics.V3,n: optics.V3,tint: optics.V3) -> optics.V3 {
+        fabric(q,n,tint)
+    }
+}
+
+priv fn fabric(q: optics.V3,n: optics.V3,tint: optics.V3) -> optics.V3 {
+    let x = q.x/0.072
+    let y = q.y/0.072
+    let z = q.z/0.072
+    let a = yarn(x+0.35)
+    let b = yarn(y)
+    let c = yarn(z+0.16)
+    let facing = (b+c)*n.x*n.x+(c+a)*n.y*n.y+(a+b)*n.z*n.z
+    let base = optics.rgb8(70,52,39).hadamard(tint)
+    let thread = optics.rgb8(154,128,91).hadamard(tint)
+    base.mix(thread,optics.saturate(facing))
+}
+
 priv fn textile(b: deluge.Box3,r: f32,tilt: f32,shade: f32) -> optics.Piece {
     optics.Piece { center:optics.v3(b.x,b.y,b.z),half:optics.v3(b.width,b.depth,b.height).scale(0.5),
         radius:r,sin:std.f32.sin(tilt),cos:std.f32.cos(tilt),
-        colour:optics.rgb8(70,52,39).scale(shade),thread:optics.rgb8(154,128,91).scale(shade),
-        pitch:0.072 }
+        colour:optics.ONE.scale(shade),pattern:1 }
 }
 
 pub fn armchair(angle: f32) -> optics.Instance {

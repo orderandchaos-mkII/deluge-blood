@@ -19,6 +19,7 @@ pub fn rgb8(r: u8,g: u8,b: u8) -> V3 {
 
 pub struct Projection {
     pub lens: Lens
+    pub capture: Option<Lens> = .None
     pub frame_width: f32
     pub frame_height: f32
     pub exposure: f32 = 1.0
@@ -41,7 +42,7 @@ pub fn Projection.from_plate(lens: Lens, width: f32, height: f32, img: Image, ga
             data[i] = v3(r,values[img.pixels[q+1].to_u64()],values[img.pixels[q+2].to_u64()])
         }
     }
-    Projection { lens, frame_width:width,frame_height:height,crop,exposure:gain,
+    Projection { lens,capture:.Some(lens),frame_width:width,frame_height:height,crop,exposure:gain,
         width:img.width,height:img.height,data }
 }
 
@@ -92,7 +93,7 @@ pub fn card(position: V3,right: V3,up: V3,color: V3,feather: f32) -> Card {
 }
 
 pub struct Environment {
-    pub sky: V3 = V3 { x:0.075, y:0.069,z:0.06 }
+    pub sky: V3 = V3 { x:0.18,y:0.18,z:0.18 }
     pub projection: Projection
     pub objects: Vec<Object> = []
     pub cards: Vec<Card> = []
@@ -106,9 +107,26 @@ pub struct Background {
     pub id: u64 = 0
     pub color: V3 = ZERO
     pub reflectivity: f32 = 0.0
+    pub normal: V3 = ZERO
 }
 
 pub fn Environment.look(env: Environment,r: Ray,primary: bool) -> Background {
+    env.look_with(r,primary,SolidColour {})
+}
+
+priv fn box_normal(p: V3,lo: V3,hi: V3) -> V3 {
+    let a = p.sub(lo)
+    let b = hi.sub(p)
+    let x = std.num.min(a.x,b.x)
+    let y = std.num.min(a.y,b.y)
+    let z = std.num.min(a.z,b.z)
+    if x <= y && x <= z { return v3(if a.x <= b.x { -1.0f32 } else { 1.0f32 },0.0,0.0) }
+    if y <= z { return v3(0.0,if a.y <= b.y { -1.0f32 } else { 1.0f32 },0.0) }
+    v3(0.0,0.0,if a.z <= b.z { -1.0f32 } else { 1.0f32 })
+}
+
+pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,shader: T) -> Background {
+    let normal = ZERO
     let t = 100.0f32
     let id: u64 = 0
     for i in 0..env.objects.len() {
@@ -124,11 +142,13 @@ pub fn Environment.look(env: Environment,r: Ray,primary: bool) -> Background {
     if id != 0 {
         let obj = env.objects[id-1]
         let pos = r.at(t)
-        c = obj.color
+        normal = box_normal(pos,obj.lo,obj.hi)
+        c = if obj.pattern == 0 { obj.color } else { shader.albedo(obj.pattern,pos,normal,obj.color) }
         let p = env.projection
         strength = obj.reflection
-        if obj.project && p.width > 1 && pos.y < p.lens.position {
-            let (u,v) = project(p.lens,pos.x,pos.y,pos.z)
+        let camera = if p.capture is .Some(original) { original } else { p.lens }
+        if obj.project && p.width > 1 && p.height > 1 && camera.depth(pos) > 0.0 {
+            let (u,v) = project(camera,pos.x,pos.y,pos.z)
             if (u >= 0.0 && u <= p.frame_width && v>=0.0 && v <= p.frame_height) || primary {
                 c = p.at(u,v)
             }
@@ -136,11 +156,12 @@ pub fn Environment.look(env: Environment,r: Ray,primary: bool) -> Background {
         if obj.receiver { c = env.paint.tint(pos,c) }
     }
     for i in 0..env.instances.len() {
-        let hit = env.instances[i].closest(r,t)
+        let hit = env.instances[i].closest_with(r,t,shader)
         if hit.id != 0 {
             t = hit.t
             id = env.objects.len()+i+1
             c = hit.color
+            normal = hit.normal
             strength = 0.0
         }
     }
@@ -159,5 +180,5 @@ pub fn Environment.look(env: Environment,r: Ray,primary: bool) -> Background {
             }
         }
     }
-    Background { t,id,color:c,reflectivity:strength }
+    Background { t,id,color:c,reflectivity:strength,normal }
 }

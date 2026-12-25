@@ -38,7 +38,7 @@ test "incident optical depth equals an analytic slab along either light directio
 }
 
 test "a 2 mm droplet crossing a tile edge stays visible with a finite shutter" {
-    let lens = Lens { position:2.0,height:1.0,focal:100.0,cx:24.0,cy:24.0 }
+    let lens = Lens.look_at(v3(0.0,2.0,1.0),v3(0.0,0.0,1.0),v3(0.0,0.0,1.0),100.0,24.0,24.0)
     let pr = Projection { lens,frame_width:48.0,frame_height:48.0 }
     let ex = Exposure { width:48,height:48,aperture_radius:0.0,shutter:0.04 }
     let p = deluge.Particle { x:-0.20,y:1.0,z:1.0,vx:10.0 }
@@ -58,7 +58,7 @@ test "coating affects only the marked part of its wall" {
     panels.add(1.0,0.0,1.0,1.0,.Left,0.0)
     let pixels = Vec.filled<u8>(100,0)
     pixels[55] = 255
-    let p = Paint { mask:deluge.Coating { width:10,height:10,ppm:10.0,pixels },walls:panels }
+    let p = Paint { pigment:v3(0.019,0.00083,0.00065),attenuation:v3(3.44,9.6,10.1),mask:deluge.Coating { width:10,height:10,ppm:10.0,pixels },walls:panels }
     let mark = p.tint(v3(1.0,0.5,0.5),ONE)
     assert mark.x < 0.1 && mark.x > 10.0*mark.y
     assert p.tint(v3(1.0,0.5,0.7),ONE).min() == 1.0

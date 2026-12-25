@@ -89,10 +89,25 @@ test "a tangential current is not damped by a stationary slip wall" {
     let mass = Vec.filled<f32>(3*grid.size,0.0)
     let occ = Vec.filled<u8>(grid.size,0)
     deposit(sim.particles,mut g,mut mass,mut occ,grid.nx,grid.slab,1.0/grid.h)
-    faces(mut g,mut old,mass,sim.solid,sim.inlet,grid.nx,grid.slab,0.001,0.0)
+    faces(mut g,mut old,mass,sim.solid,grid.nx,grid.slab,0.001,sim.config)
     free_slip(mut g,mut old,mass,sim.solid,grid.nx,grid.slab)
     let i = grid.cell(0.0,0.5,0.02)
     assert g[3*i+1] == 1.0
     assert g[3*(i-grid.slab)+1] == 1.0
     assert g[3*i+2] == 0.0
+}
+
+test "custom shapes seed a rotating velocity field outside curved obstacles" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let sim = Solver.new(g,0,Options {})
+    let radius = 0.125f32
+    g.voxelize(mut sim.solid) { x,y,_ => x*x+(y-0.5)*(y-0.5) < radius*radius }
+    sim.seed { x,y,z =>
+        if x*x+(y-0.5)*(y-0.5)+(z-0.5)*(z-0.5) < 0.16 { .Some([0.5-y,x,0.0]) }
+        else { .None }
+    }
+    assert sim.solid[g.cell(0.0,0.5,0.5)] == 1 && sim.particles.len() > 100
+    for p in sim.particles {
+        assert sim.solid[g.cell(p.x,p.y,p.z)] == 0 && p.vx == 0.5-p.y && p.vy == p.x
+    }
 }

@@ -76,3 +76,23 @@ test "a dry body stays at rest and friction cannot reverse its velocity" {
     p.advance(water,0.01)
     assert p.angle == 0.0 && p.omega == 0.0
 }
+
+test "pivots can exchange cells and each receives only its own pressure" {
+    let g = Grid.new(2.0,2.0,1.0,0.1)
+    let sim = Solver.new(g,0,Options {})
+    let bodies = Vec.new<Pivot>()
+    for x in [-0.45f32,0.45] {
+        let hinge = Pivot.new(0.0,1.05,2.0)
+        hinge.pieces.push(bounds(x,1.05,0.55,0.098,0.098,0.098))
+        bodies.push(hinge)
+    }
+    place_pivots(mut bodies,mut sim)
+    for body in mut bodies { body.angle = 3.1415926 }
+    place_pivots(mut bodies,mut sim)
+    assert sim.moving.len() == 8
+    sim.pressure[g.cell(0.45,1.05,0.55)-g.nx] = 2.0
+    sim.wet = 1
+    for body in mut bodies { body.advance(sim,0.01) }
+    assert std.f32.abs(bodies[0].last_impulse-0.90) < 0.00001
+    assert bodies[1].last_impulse == 0.0
+}

@@ -49,14 +49,15 @@ priv fn deposit(pts: [Particle], mut g: [f32], mut mass: [f32], mut occupied: [u
 
 // Keep the unprojected field for FLIP differences. For faces at a solid,
 // substitute the normal speed of that solid (or prescribed boundary flux).
-priv fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f32], nx: u64, slab: u64, dt: f32, gravity: f32) {
+priv fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u64, slab: u64, dt: f32, cfg: Options) {
+    let a = cfg.acceleration
     for i in slab..solid.len() {
         let b = 3 * i
         let edge = solid[i] == 1
         let w = mass[b]
         if w > 0.000001 {
             old[b] = g[b] / w
-            g[b] = old[b]
+            g[b] = old[b] + dt * a[0]
             if edge || solid[i - 1] == 1 {
                 g[b] = 0.0
             }
@@ -64,7 +65,7 @@ priv fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f3
         w = mass[b + 1]
         if w > 0.000001 {
             old[b + 1] = g[b + 1] / w
-            g[b + 1] = old[b + 1]
+            g[b + 1] = old[b + 1] + dt * a[1]
             if edge || solid[i - nx] == 1 {
                 g[b + 1] = 0.0
             }
@@ -72,16 +73,10 @@ priv fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f3
         w = mass[b + 2]
         if w > 0.000001 {
             old[b + 2] = g[b + 2] / w
-            g[b + 2] = old[b + 2] - dt * gravity
+            g[b + 2] = old[b + 2] - dt * (cfg.gravity-a[2])
             if edge || solid[i - slab] == 1 {
                 g[b + 2] = 0.0
             }
-        }
-    }
-    for k in 2..solid.len() / slab - 2 {
-        for x in 2..nx - 2 {
-            let i = k * slab + 2 * nx + x
-            g[3 * i + 1] = inlet[(k - 2) * nx + x]
         }
     }
 }
@@ -116,7 +111,7 @@ priv fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f
 }
 
 // Sparse symmetric successive over-relaxation. The alternating order avoids
-// biasing the solution toward a particular end of the hall.
+// biasing the solution toward a particular grid direction.
 priv fn relax(mut pressure: [f32], stencil: [f32], cells: [u32], nx: u64, slab: u64, passes: u64, omega: f32) {
     for pass in 0..passes {
         let reverse = pass % 2 == 1
@@ -179,7 +174,7 @@ priv fn sample_field(g: [f32], b: u64, row: u64, slab: u64, x: f32, y: f32, z: f
     return (1.0 - dz) * low + dz * high
 }
 
-priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32) {
+priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32, restitution: [f32; 3]) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
     let slab3 = slab * 3
@@ -199,7 +194,7 @@ priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u6
         let dw = pts[p].vz - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
         // Sub-voxel drift at solid boundaries destabilizes thin floor
         // layers. Use a more PIC-like transfer in that small boundary band.
-        let free = cap((pts[p].z * inv - 2.5) * 0.16, 0.0, 1.0)
+        let free = if floor_drag > 0.0 { cap((pts[p].z * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
         let mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
         pts[p].vx = cap(u + mix * du, -limit, limit)
         pts[p].vy = cap(v + mix * dv, -limit, limit)
@@ -224,17 +219,17 @@ priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u6
         let cz = zp.to_u64()
         if cx != ix && solid[cx + nx * iy + slab * iz] == 1 {
             tx = (ix.to_f32() - half + cap(xp - ix.to_f32(), 0.025, 0.975)) / inv
-            pts[p].vx *= -0.16
+            pts[p].vx *= -restitution[0]
             cx = ix
         }
         if cy != iy && solid[cx + nx * cy + slab * iz] == 1 {
             ty = (iy.to_f32() - 2.0 + cap(yp - iy.to_f32(), 0.025, 0.975)) / inv
-            pts[p].vy *= -0.14
+            pts[p].vy *= -restitution[1]
             cy = iy
         }
         if cz != iz && solid[cx + nx * cy + slab * cz] == 1 {
             tz = (iz.to_f32() - 2.0 + cap(zp - iz.to_f32(), 0.025, 0.975)) / inv
-            pts[p].vz *= -0.12
+            pts[p].vz *= -restitution[2]
         }
         if tz < radius {
             tz = radius

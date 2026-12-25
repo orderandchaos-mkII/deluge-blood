@@ -87,3 +87,14 @@ pub fn Grid.obstacle(g: Grid, mut solid: [u8], b: Box3) {
 pub fn Grid.capacity(g: Grid, cubic_metres: f32) -> u64 {
     std.f32.ceil(cubic_metres * 8.0 / (g.h*g.h*g.h)).to_u64()
 }
+
+/// Add arbitrary stationary solids, sampling the predicate at cell centres.
+/// Existing obstacles and the two guard layers are preserved.
+pub fn Grid.voxelize(g: Grid,mut solid: [u8],inside: (f32,f32,f32) -> bool) {
+    assert solid.len() == g.size
+    for i in 0..g.size {
+        if solid[i] != 0 { continue }
+        let (x,y,z) = g.center(i)
+        if inside(x,y,z) { solid[i] = 1 }
+    }
+}

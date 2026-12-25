@@ -1,0 +1,62 @@
+namespace deluge
+
+test "each boundary supplies an inward flux with the correct stagger and sign" {
+    let g = Grid.new(1.0,1.25,1.50,0.125)
+    let faces: [Face; 6] = [.MinX,.MaxX,.MinY,.MaxY,.MinZ,.MaxZ]
+    for index in 0..6u64 {
+        let face = faces[index]
+        let sim = Solver.new(g,16,Options { gravity:0.0 })
+        let (w,h) = g.face_size(face)
+        let axis = index/2
+        let strides = [1u64,g.nx,g.slab]
+        let sign = if index%2 == 0 { 1.0f32 } else { -1.0f32 }
+        let size = [g.nx-4,g.ny-4,g.nz-4]
+        assert w*h*size[axis] == 8*10*12
+        let source = Inflow { face,u:w-2,v:h-2,width:2,height:2 }
+        source.emit(mut sim,1.0,0.03125)
+        assert sim.particles.len() == 0
+        sim.clear_boundary()
+        source.emit(mut sim,1.0,0.03125)
+        assert sim.particles.len() == 16 && sim.imposed.len() == 4
+        for p in sim.particles {
+            let v = [p.vx,p.vy,p.vz]
+            assert v[axis] == sign
+            let cell = g.cell(p.x,p.y,p.z)
+            assert sim.solid[cell] == 0
+            let above = index%2 == 1
+            let wall = if above { cell+strides[axis] } else { cell-strides[axis] }
+            assert sim.solid[wall] != 0
+        }
+        sim.step(0.001)
+        for flux in sim.imposed {
+            assert flux.dof%3 == axis && sim.velocity[flux.dof] == sign
+        }
+        sim.clear_boundary()
+        sim.step(0.001)
+        assert sim.imposed.is_empty()
+        let (dof,_,_) = boundary_face(g,face,w-2,h-2)
+        assert sim.velocity[dof] == 0.0
+    }
+}
+
+test "external acceleration and lossless snapshots do not require a renderer or cache" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let sim = Solver.new(g,2,Options { gravity:0.0,acceleration:[3.0,-4.0,0.0] })
+    sim.add(0.03,0.53,0.53,0.0,0.0,0.0)
+    assert std.f32.abs(sim.step_bound(0.0,0.25)-0.05) < 0.000001
+    sim.step(0.01)
+    let p = sim.particles[0]
+    assert std.f32.abs(p.vx-0.03) < 0.000001 && std.f32.abs(p.vy+0.04) < 0.000001
+    let first = sim.snapshot()
+    let coords = Vec.new<f32>()
+    sim.positions(mut coords)
+    sim.positions(mut coords)
+    assert coords.len() == 3 && coords[0] == p.x && coords[1] == p.y && coords[2] == p.z
+    sim.add(0.02,0.33,0.47,0.0,0.0,0.0)
+    sim.step(0.01)
+    let second = sim.snapshot()
+    let born = sample_frame(first,second,0.5,.Z(0.9))?
+    let recorded = sample_frame(first,second,0.5,.Recorded)?
+    assert born.xyz[5] == 0.9 && recorded.xyz[5] == second.xyz[5]
+    assert first.xyz.len() == 3 && first.number == 1 && second.number == 2
+}

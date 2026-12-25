@@ -1,0 +1,107 @@
+namespace deluge
+
+/// The two local coordinates follow world-axis order, skipping the normal:
+/// (y,z) on X, (x,z) on Y and (x,y) on Z. Index zero is the first cell.
+@derive(Copy)
+pub enum Face { MinX, MaxX, MinY, MaxY, MinZ, MaxZ }
+
+@derive(Copy)
+priv struct Flux {
+    dof: u64
+    speed: f32
+}
+
+pub fn Grid.face_size(g: Grid,face: Face) -> (u64,u64) {
+    if face is .MinX || face is .MaxX { return (g.ny-4,g.nz-4) }
+    if face is .MinY || face is .MaxY { return (g.nx-4,g.nz-4) }
+    (g.nx-4,g.ny-4)
+}
+
+// Return the velocity degree of freedom, adjacent interior cell and
+// direction of the inward normal. Only this function handles guard cells.
+priv fn boundary_face(g: Grid,face: Face,u: u64,v: u64) -> (u64,u64,f32) {
+    let (width,height) = g.face_size(face)
+    assert u < width && v < height
+    let a = u+2
+    let b = v+2
+    let axis = 0u64
+    let cell = 2+a*g.nx+b*g.slab
+    let stride = 1u64
+    let span = g.nx
+    if face is .MinY || face is .MaxY {
+        axis = 1
+        cell = a+2*g.nx+b*g.slab
+        stride = g.nx
+        span = g.ny
+    } else if face is .MinZ || face is .MaxZ {
+        axis = 2
+        cell = a+b*g.nx+2*g.slab
+        stride = g.slab
+        span = g.nz
+    }
+    if face is .MaxX || face is .MaxY || face is .MaxZ {
+        cell += (span-4)*stride
+        return (3*cell+axis,cell-stride,-1.0)
+    }
+    (3*cell+axis,cell,1.0)
+}
+
+/// Prescribe normal speed in m/s. Positive points into the domain.
+/// This sets pressure flux only. Supply markers separately or use Inflow.
+/// The most recent value wins and persists until clear_boundary().
+pub fn Solver.prescribe(mut s: Solver,face: Face,u: u64,v: u64,inward: f32) {
+    assert std.f32.is_finite(inward)
+    let (dof,_,sign) = boundary_face(s.grid,face,u,v)
+    s.imposed.push(Flux { dof,speed:sign*inward })
+}
+
+pub fn Solver.clear_boundary(mut s: Solver) {
+    s.imposed.clear()
+}
+
+/// A rectangular source, in boundary cells. Each active cell emits four
+/// half-cell-spaced marker streams. Phase carries fractional flux forward.
+@derive(Copy)
+pub struct Inflow {
+    pub face: Face
+    pub u: u64
+    pub v: u64
+    pub width: u64
+    pub height: u64
+    priv phase: f32 = 0.0
+}
+
+pub fn Inflow.emit(mut source: Inflow,mut s: Solver,speed: f32,dt: f32) {
+    let g = s.grid
+    let (width,height) = g.face_size(source.face)
+    assert source.width > 0 && source.u+source.width <= width
+    assert source.height > 0 && source.v+source.height <= height
+    assert speed >= 0.0 && dt > 0.0 && speed*dt <= g.h
+    let half = 0.5*g.h
+    let incoming = source.phase + speed*dt/half
+    let count = incoming.to_u64()
+    source.phase = incoming-count.to_f32()
+    for v in source.v..source.v+source.height {
+        for u in source.u..source.u+source.width {
+            let (dof,cell,sign) = boundary_face(g,source.face,u,v)
+            if s.solid[cell] != 0 { continue }
+            s.imposed.push(Flux { dof,speed:sign*speed })
+            let (x,y,z) = g.center(cell)
+            let axis = dof%3
+            let velocity = [0.0f32,0.0,0.0]
+            velocity[axis] = sign*speed
+            for k in 0..count {
+                let depth = cap(source.phase+k.to_f32(),0.05,1.95)*half
+                for a in [-0.5f32,0.5] {
+                    for b in [-0.5f32,0.5] {
+                        let p = [x,y,z]
+                        p[axis] += sign*(depth-half)
+                        p[(axis+1)%3] += a*half
+                        p[(axis+2)%3] += b*half
+                        s.add(p[0],p[1],p[2],velocity[0],velocity[1],velocity[2])
+                    }
+                }
+            }
+        }
+    }
+}

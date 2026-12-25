@@ -3,13 +3,20 @@
 // velocities and may inject markers immediately before each step.
 namespace deluge
 
-@derive(Copy)
 pub struct Options {
     pub gravity: f32 = 9.81
+    /// Uniform body acceleration (x, y, z) in addition to downward gravity.
+    pub acceleration: [f32; 3] = [0.0,0.0,0.0]
+    /// Normal velocity retained after a marker collides along each axis.
+    pub restitution: [f32; 3] = [0.0,0.0,0.0]
     pub transfer: Transfer = .Flip { fraction: 0.98 }
     pub residual_advection: f32 = 0.0
     pub compression: f32 = 0.0
+    /// Kinematic viscosity in m²/s. Zero disables diffusion.
     pub viscosity: f32 = 0.0
+    pub viscosity_model: ViscosityModel = .Component
+    /// Fractional tangential drag at stationary solid walls (0 slip, 1 fixed).
+    pub wall_friction: f32 = 0.0
     pub max_iterations: u64 = 60
     pub relative_tolerance: f32 = 0.001
     pub absolute_tolerance: f32 = 0.000001
@@ -23,15 +30,18 @@ pub struct Solver {
     pub time: f64 = 0.0
     pub wet: u64 = 0
     pub particles: Vec<Particle>
-    pub inlet: Vec<f32>
+    priv imposed: Vec<Flux> = []
     pub solid: Vec<u8>
     pub moving: Vec<MovingFace> = []
     pub pressure: Vec<f32>
     pub velocity: Vec<f32>
     priv gradients: Vec<f32>
     priv diffusion: Vec<f32>
+    priv strain: StrainSystem = StrainSystem {}
 
     pub stats: Residual = Residual {}
+    /// Componentwise maxima across implicit velocity solves, in m/s.
+    pub viscous_stats: Residual = Residual {}
     priv original: Vec<f32>
     priv mass: Vec<f32>
     priv occupied: Vec<u8>
@@ -40,16 +50,18 @@ pub struct Solver {
     priv pcg: Projector
 }
 
-pub fn Solver.new(grid: Grid, capacity: u64, config: Options) -> Solver {
+pub fn Solver.new(grid: Grid, capacity: u64, move config: Options) -> Solver {
     let n = grid.size
-    assert config.viscosity >= 0.0 && config.transfer.blend() >= 0.0 && config.transfer.blend() <= 1.0
+    assert config.viscosity >= 0.0 && std.f32.is_finite(config.viscosity)
+    assert config.wall_friction >= 0.0 && config.wall_friction <= 1.0
+    for b in config.restitution { assert b >= 0.0 && b <= 1.0 }
+    assert config.transfer.blend() >= 0.0 && config.transfer.blend() <= 1.0
     Solver {
         grid, config,
         particles: Vec.with_capacity<Particle>(capacity),
         gradients: Vec.with_capacity<f32>(if config.transfer.is_affine() { 9*capacity } else { 0 }),
         diffusion: [],
 
-        inlet: Vec.filled<f32>(grid.nx * grid.nz,0.0),
         solid: grid.boundary(), pressure: Vec.filled<f32>(n,0.0),
         velocity: Vec.filled<f32>(3*n,0.0), original: Vec.filled<f32>(3*n,0.0),
         mass: Vec.filled<f32>(3*n,0.0), occupied: Vec.filled<u8>(n,0),
@@ -70,6 +82,12 @@ pub fn Solver.add(mut s: Solver,x: f32,y: f32,z: f32,vx: f32,vy: f32,vz: f32) {
 }
 
 pub fn Solver.fill(mut s: Solver, b: Box3, vx: f32,vy: f32,vz: f32) {
+    s.seed { x,y,z => if b.contains(x,y,z) { .Some([vx,vy,vz]) } else { .None } }
+}
+
+/// Sample a user-defined region on the same eight-marker lattice as fill.
+/// Return a velocity in m/s to seed a position, or None to skip it.
+pub fn Solver.seed(mut s: Solver,sample: (f32,f32,f32) -> Option<[f32; 3]>) {
     let g = s.grid
     for i in 0..g.size {
         if s.solid[i] != 0 { continue }
@@ -78,7 +96,7 @@ pub fn Solver.fill(mut s: Solver, b: Box3, vx: f32,vy: f32,vz: f32) {
             let x = cx + ((k%2).to_f32()-0.5)*g.h*0.5
             let y = cy + (((k/2)%2).to_f32()-0.5)*g.h*0.5
             let z = cz + ((k/4).to_f32()-0.5)*g.h*0.5
-            if b.contains(x,y,z) { s.add(x,y,z,vx,vy,vz) }
+            if sample(x,y,z) is .Some(v) { s.add(x,y,z,v[0],v[1],v[2]) }
         }
     }
 }
@@ -92,19 +110,21 @@ pub fn Solver.speed(s: Solver) -> f32 {
 }
 
 pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
-    let opt = s.config
     let h = s.grid.h
-    let acceleration = std.f32.abs(opt.gravity)
+    let a = s.config.acceleration
+    let z = a[2]-s.config.gravity
+    let acceleration = std.f32.sqrt(a[0]*a[0]+a[1]*a[1]+z*z)
     let del = cap(cfl,0.01,0.93) * h
-    let adv = 2.0*del / std.num.max(0.00001f32,speed + std.f32.sqrt(speed*speed+4.0*del*acceleration))
-    let visc = 0.162 * h*h / std.num.max(opt.viscosity,0.0000000001f32)
-    std.num.min(adv,visc)
+    // Stiff diffusion switches to backward Euler. Only advection limits dt.
+    2.0*del / std.num.max(0.00001f32,speed + std.f32.sqrt(speed*speed+4.0*del*acceleration))
 }
 
 priv fn solve_grid(mut s: Solver, dt: f32) {
     let g = s.grid
-    let cfg = s.config
     assert dt > 0.0 && std.f32.is_finite(dt)
+    assert s.config.viscosity >= 0.0 && std.f32.is_finite(s.config.viscosity)
+    assert s.config.wall_friction >= 0.0 && s.config.wall_friction <= 1.0
+    s.viscous_stats = Residual {}
     s.time += dt.to_f64()
     s.tick += 1
     if s.particles.is_empty() { s.wet = 0
@@ -114,34 +134,32 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     std.slice.fill(mut s.original,0.0)
     std.slice.fill(mut s.mass,0.0)
     std.slice.fill(mut s.occupied,0u8)
-    if cfg.transfer.is_affine() {
+    if s.config.transfer.is_affine() {
         while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
         deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
     } else {
         deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
     }
 
-    faces(mut s.velocity,mut s.original,s.mass,s.solid,s.inlet,g.nx,g.slab,dt,cfg.gravity)
+    faces(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,dt,s.config)
+    for flux in s.imposed { s.velocity[flux.dof] = flux.speed }
     // The pressure stencil sees the current boundary flux in exactly
     // the same units as the velocities deposited by the markers.
     for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
-    if cfg.viscosity > 0.0 {
-        if s.diffusion.len() != s.velocity.len() { s.diffusion = Vec.filled<f32>(s.velocity.len(),0.0) }
-        diffuse(mut s.velocity,mut s.diffusion,s.mass,s.solid,g.nx,g.slab,cfg.viscosity*dt/(g.h*g.h))
-    }
+    if s.config.viscosity > 0.0 { apply_viscosity(mut s,s.config.viscosity*dt/(g.h*g.h)) }
     s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
-                g.nx,g.slab,cfg.compression*g.h/dt)
+                g.nx,g.slab,s.config.compression*g.h/dt)
     let cells = s.active[..s.wet]
-    s.stats = s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,cfg.max_iterations,
-                          cfg.relative_tolerance,cfg.absolute_tolerance)
+    s.stats = s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
+                          s.config.relative_tolerance,s.config.absolute_tolerance)
     project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
 }
 
 priv fn gather(mut particles: [Particle], v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
     transport(mut particles,v,old,walls,g.nx,g.slab,1.0/g.h,dt,cfg.transfer.blend(),
-              cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag)
+              cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag,cfg.restitution)
 }
 
 /// Serial reference path. Pure apart from mutation of this solver.

@@ -3,16 +3,16 @@ namespace deluge
 test "fractional inlet frames retain identities and place new arrivals at the opening" {
     let a = Frame { h:0.05,number:10,time:0.1,xyz:[0.1,0.25,0.6] }
     let b = Frame { h:0.05,number:11,time:0.2,xyz:[0.3,0.45,0.3,0.2,0.06,0.7,0.6,0.1,0.1] }
-    let p = sample_inlet(a,b,0.5)?
+    let p = sample_frame(a,b,0.5,.Y(0.0))?
     assert p.xyz.len() == 6 && p.number == a.number
     assert std.f32.abs(p.xyz[0]-0.2) < 0.00001
     assert std.f32.abs(p.xyz[4]-0.02) < 0.00001
     assert std.f32.abs(p.time-0.15) < 0.00001
-    let start = sample_inlet(a,b,0.0)?
-    let end = sample_inlet(a,b,1.0)?
+    let start = sample_frame(a,b,0.0,.Y(0.0))?
+    let end = sample_frame(a,b,1.0,.Y(0.0))?
     assert start.xyz.len() == 3 && end.xyz.len() == 9 && end.number == b.number
     for i in 0..b.xyz.len() { assert std.f32.abs(end.xyz[i]-b.xyz[i]) < 0.00001 }
-    let malformed = try sample_inlet(b,a,0.5)
+    let malformed = try sample_frame(b,a,0.5,.Y(0.0))
     assert malformed.is_err()
 }
 

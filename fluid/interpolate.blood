@@ -3,10 +3,14 @@
 // differ in the two states, so that phase uses a sorted merge instead.
 namespace deluge
 
-/// Interpolate a stable prefix in world space. New markers enter through
-/// the y=0 pressure inlet in append order. This method is for that specific
-/// boundary condition, and assumes no deletion or reordering of the prefix.
-pub fn sample_inlet(a: Frame,b: Frame,t: f32) -> Frame fails { std.Malformed } {
+/// Position of a newly appended marker at its estimated time of birth.
+/// Coordinates refer to world space. Recorded leaves its position unchanged.
+@derive(Copy)
+pub enum Birth { Recorded, X(f32), Y(f32), Z(f32) }
+
+/// Interpolate the stable prefix, assuming no deletion or reordering.
+/// New markers appear in append order throughout the interval.
+pub fn sample_frame(a: Frame,b: Frame,t: f32,birthplace: Birth) -> Frame fails { std.Malformed } {
     if !(t >= 0.0 && t <= 1.0) || a.h != b.h || b.time <= a.time ||
        b.xyz.len() < a.xyz.len() || a.xyz.len()%3 != 0 || b.xyz.len()%3 != 0 {
         fail std.Malformed { at:8 }
@@ -21,8 +25,16 @@ pub fn sample_inlet(a: Frame,b: Frame,t: f32) -> Frame fails { std.Malformed } {
         let birth = (j.to_f32()+0.5)/created.to_f32()
         let fraction = if t == 1.0 { 1.0f32 } else { cap((t-birth)/(1.0-birth),0.0,1.0) }
         xyz[i] = b.xyz[i]
-        xyz[i+1] = b.xyz[i+1]*fraction
+        xyz[i+1] = b.xyz[i+1]
         xyz[i+2] = b.xyz[i+2]
+        if t < 1.0 {
+            match birthplace {
+                .Recorded => {},
+                .X(x) => { xyz[i] = x+(b.xyz[i]-x)*fraction },
+                .Y(y) => { xyz[i+1] = y+(b.xyz[i+1]-y)*fraction },
+                .Z(z) => { xyz[i+2] = z+(b.xyz[i+2]-z)*fraction },
+            }
+        }
     }
     let number = if t == 1.0 { b.number } else { a.number }
     Frame { xyz,h:a.h,number,time:std.f32.lerp(a.time,b.time,t) }

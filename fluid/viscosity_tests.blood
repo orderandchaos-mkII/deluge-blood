@@ -1,0 +1,66 @@
+namespace deluge
+
+test "backward Euler exchanges momentum on all three staggered grids" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    for a in [0.17f32,1.5,40.0] {
+        let sim = Solver.new(g,0,Options { relative_tolerance:0.0000001, absolute_tolerance:0.00000001 })
+        let i = g.cell(0.0,0.5,0.5)
+        let step = [1u64,g.nx,g.slab]
+        for axis in 0..3u64 {
+            let f = 3*i+axis
+            sim.mass[f] = 1.0
+            sim.mass[f+3*step[axis]] = 1.0
+            sim.velocity[f] = 1.0
+        }
+        apply_viscosity(mut sim,a)
+        assert sim.viscous_stats.iterations > 0
+        for axis in 0..3u64 {
+            let f = 3*i+axis
+            let u = sim.velocity[f]
+            let v = sim.velocity[f+3*step[axis]]
+            assert std.f32.abs(v-a/(1.0+2.0*a)) < 0.00001
+            assert std.f32.abs(u+v-1.0) < 0.00001
+            assert u >= v && v > 0.0
+        }
+    }
+}
+
+test "wall friction damps a tangential sample but never couples through a solid" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let i = g.cell(0.0,0.5,0.02)
+    for friction in [0.0f32,0.25,1.0] {
+        let sim = Solver.new(g,0,Options { wall_friction:friction })
+        let f = 3*i
+        sim.mass[f] = 1.0
+        sim.mass[f-3*g.slab] = 1.0
+        sim.velocity[f] = 1.0
+        sim.velocity[f-3*g.slab] = 42.0
+        apply_viscosity(mut sim,2.0)
+        assert std.f32.abs(sim.velocity[f]-1.0/(1.0+4.0*friction)) < 0.000001
+        assert sim.velocity[f-3*g.slab] == 42.0
+    }
+}
+
+test "stiff viscosity keeps the advection bound and dissipates shear" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let speed = 0.0f32
+    for nu in [0.000001f32,0.5] {
+        let sim = Solver.new(g,g.capacity(0.2),Options { gravity:0.0, viscosity:nu, transfer:.Pic })
+        sim.fill(bounds(0.0,0.5,0.35,0.5,0.6,0.3),1.0,0.0,0.0)
+        sim.fill(bounds(0.0,0.5,0.65,0.5,0.6,0.3),-1.0,0.0,0.0)
+        assert sim.step_bound(1.0,0.8) > 0.039
+        let volume = sim.volume()
+        for _ in 0..4u64 { sim.step(0.01) }
+        assert sim.volume() == volume
+        let energy = 0.0f32
+        for p in sim.particles { energy += p.vx*p.vx+p.vy*p.vy+p.vz*p.vz }
+        assert energy > 0.0 && std.f32.is_finite(energy)
+        if nu < 0.1 {
+            assert sim.viscous_stats.iterations == 0
+            speed = energy
+        } else {
+            assert sim.viscous_stats.iterations > 0
+            assert energy < 0.75*speed
+        }
+    }
+}

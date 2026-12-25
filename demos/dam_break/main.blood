@@ -75,7 +75,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sy
     let width = 8.0*h
     let grid = deluge.Grid.new(width,5.5*a,3.0*a,h)
     let transfer: deluge.Transfer = if affine { .Apic } else if ratio == 0.0 { .Pic } else { .Flip { fraction: ratio } }
-    let config = deluge.Options { relative_tolerance: 0.0001, max_iterations: 140,
+    let config = deluge.Options { relative_tolerance: 0.0001, max_iterations: 140, restitution:[0.16,0.14,0.12],
                                   absolute_tolerance: 0.0000001, transfer }
     let sim = deluge.Solver.new(grid,grid.capacity(width*2.15*a*a),config)
     sim.fill(deluge.bounds(0.0,0.5*a,a,width,a,2.0*a),0.0,0.0,0.0)

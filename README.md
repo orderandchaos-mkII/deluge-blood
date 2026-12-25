@@ -68,17 +68,23 @@ Run `blood run tank.main --release` in the new workspace. The example releases f
 | --- | --- | --- |
 | `transfer` | `.Flip { fraction: 0.98 }` | Blend 98% FLIP with 2% PIC. Select `.Pic` or `.Apic` for the other transfer modes. |
 | `gravity` | `9.81` | Downward acceleration in m/s² |
-| `viscosity` | `0.0` | Kinematic viscosity in m²/s |
+| `acceleration` | `[0, 0, 0]` | Additional body acceleration along x, y and z in m/s² |
+| `restitution` | `[0, 0, 0]` | Fraction of normal marker speed retained on rebound along each axis |
+| `viscosity` | `0.0` | Uniform kinematic viscosity in m²/s |
+| `viscosity_model` | `.Component` | Independent velocity diffusion or `.Strain` for a coupled implicit solve |
+| `wall_friction` | `0.0` | Tangential stationary-wall penalty from free slip (0) to a fixed wall (1) during diffusion |
 | `compression` | `0.0` | Strength of the density correction in the pressure solve |
 | `residual_advection` | `0.0` | Fraction of the subgrid velocity residual used for advection |
 | `floor_drag` | `0.0` | Additional damping near the floor |
-| `max_iterations` | `60` | Maximum pressure iterations per step |
+| `max_iterations` | `60` | Iteration cap per linear solve |
 | `relative_tolerance` | `0.001` | Residual tolerance relative to the initial RMS |
 | `absolute_tolerance` | `0.000001` | Absolute RMS residual tolerance |
 
 Use `step_bound` to limit the next time step. Include the fastest planned inlet velocity when estimating peak speed. Inspect `water.stats.iterations` and `water.stats.final_rms` after each step to monitor pressure convergence.
 
 The serial call mutates only the solver. For parallel execution call `water.step_parallel(dt)` inside `provide { std.tasks.PoolTasks } { ... }`. The solver uses the serial path below 16,384 markers or with a single worker. Keep marker order stable across steps because APIC gradients are indexed by particle position in the array.
+
+Use `solver.seed` for custom marker regions with spatially varying velocities and `grid.voxelize` for static obstacle predicates. A rectangular [inflow](fluid/boundary.blood) accepts any of the six domain faces. Clear the previous fluxes with `solver.clear_boundary()` before calling each source’s `emit(mut solver, speed, dt)` once per substep. For manual injection, pair `solver.prescribe(face, u, v, inward)` with marker insertion. Coordinates are zero-based interior cell indices along the two remaining axes in x, y, z order. Positive velocity points inward.
 
 ### Render a particle cloud
 
@@ -88,7 +94,9 @@ Add `render/` to the workspace and `Dep { name: "optics" }` to the client’s de
 2. Move that field into [`optics.Volume.new(field)`](render/volume.blood). Use `volume.intersect(ray, near, far)` to query the first surface crossing. The result includes the ray parameter, surface normal and whether the ray enters the liquid.
 3. Combine the volume, a liquid material and an environment in [`optics.View`](render/light.blood). Call [`view.expose(settings)`](render/camera.blood) with a task provider to obtain linear RGB values. Convert them with `optics.develop(linear, width, height)` and call [`image.png()`](render/png.blood) for encoded bytes.
 
-For repeated rendering, [`pack_frame`](fluid/frames.blood) records particle positions at 16 bits per axis. A [separate cache](fluid/wet_cache.blood) stores wall coverage and airborne droplets. [Interpolation](fluid/interpolate.blood) operates before surface reconstruction. `sample_inlet` assumes append-only bulk markers entering at y = 0. `sample_spray` matches drops by increasing ID.
+Use `solver.snapshot()` for full-precision positions. [Render settings](render/settings.blood) offer editable `.Preview`, `.Standard` and `.Final` presets. A [camera](render/camera.blood) can look in any direction. A [liquid](render/light.blood) can be specified by linear RGB transmission at a reference thickness with `optics.Liquid.from_transmission(rgb, depth_metres)`. Changing the material leaves the simulation untouched.
+
+For repeated rendering, [`pack_frame`](fluid/frames.blood) records particle positions at 16 bits per axis. A [separate cache](fluid/wet_cache.blood) stores wall coverage and airborne droplets. [Interpolation](fluid/interpolate.blood) operates before surface reconstruction. `sample_frame` interpolates append-only markers with birth positions on any axis-aligned plane or at the first recorded location. `sample_spray` matches drops by increasing ID.
 
 ## 2. Numerical methods
 
@@ -108,7 +116,15 @@ The [pressure solve](fluid/pressure.blood) uses the scaled unknown $q=\Delta t\,
 
 Following [Bridson’s fluid simulation notes and PCG reference](https://www.cs.ubc.ca/~rbridson/fluidsimulation/), a warm-started conjugate-gradient iteration uses modified incomplete Cholesky with modification factor 0.97. It stops at the greater of absolute RMS tolerance and relative tolerance times initial RMS, on breakdown, or at the iteration limit. The reported final RMS measures the recursively updated linear residual. A fully enclosed liquid component may require a pressure gauge.
 
-The [optional diffusion operator](fluid/viscosity.blood) is an explicit face-centred Laplacian. The step bound combines a velocity and gravity displacement limit with $\nu\Delta t/h^2 \le 0.162$. Here $\nu$ is kinematic viscosity in m²/s. Even at zero explicit viscosity, grid transfer, contact drag, finite resolution and surface filtering affect apparent thickness. For highly viscous liquids, see the implicit variational approach of [Batty and Bridson, 2008](https://www.cs.ubc.ca/~rbridson/docs/batty-sca08-viscosity.pdf).
+The [component solver](fluid/viscosity.blood) uses a face-centred Laplacian. With $a=\nu\Delta t/h^2$, it uses forward Euler for $a\le 0.162$ at free slip. Larger steps and wall friction select backward Euler. Both schemes skip unsupported air samples. The displacement bound in `step_bound` controls advection. Refining the step also improves temporal accuracy.
+
+The [coupled strain solver](fluid/strain.blood) follows the energy formulation of [Batty and Bridson, 2008](https://www.cs.ubc.ca/~rbridson/docs/batty-sca08-viscosity.pdf). Normal differences are evaluated at cell centres. Each edge shear combines two perpendicular velocity differences. With face masses $M$, difference operator $B$ and nonnegative stress weights $W$, the solve for the correction is
+
+$
+(M+B^T W B)\Delta u=-B^T W B u.
+$
+
+This implementation estimates volume fractions from deposited marker weights, uses voxel walls and omits unsupported shear stencils. It approximates the free surface condition. The [tests](fluid/strain_tests.blood) distinguish rigid rotation from pure shear and check momentum and energy. `solver.viscous_stats` reports the implicit residuals separately from pressure. Even at zero viscosity, transfer, contact drag and finite resolution affect apparent thickness.
 
 ### 2.2 Reconstructing and tracing liquid
 
@@ -138,7 +154,7 @@ $$
 
 where $x_0$ is the pivot, $x_f$ is the face centre and $n_f$ points from liquid to solid. The integrator applies dry friction, angular damping and travel limits. The next placement updates the occupied cells and moves trapped markers outside the solid.
 
-This interface supports one pivot and one rotational degree of freedom. [Tests](fluid/body_tests.blood) cover signed torque, opposing tractions, prescribed face speed, static cells and friction. For a variational treatment of joint fluid and rigid-body dynamics, see [Batty, Bertails and Bridson, 2007](https://uwspace.uwaterloo.ca/items/f5cb877f-1b56-4ff5-81d9-f7473a5e7f1a).
+For several independent pivots, call `deluge.place_pivots(mut bodies, mut water)` before the pressure solve and advance each body afterward. Use a persistent group of nonintersecting bodies. Each has one rotational degree of freedom. [Tests](fluid/body_tests.blood) cover signed torque, opposing tractions, prescribed face speed, static cells and friction. For a variational treatment of joint fluid and rigid-body dynamics, see [Batty, Bertails and Bridson, 2007](https://uwspace.uwaterloo.ca/items/f5cb877f-1b56-4ff5-81d9-f7473a5e7f1a).
 
 ## 3. Validation against a collapsing column
 

@@ -1,0 +1,77 @@
+namespace deluge
+
+// Populate a compact exactly representable velocity field on a free cube.
+// A rigid spin has antisymmetric derivatives. Changing one sign produces
+// a pure shear with the same initial energy and no net linear momentum.
+priv fn spin_field(sign: f32) -> Solver {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let sim = Solver.new(g,0,Options { viscosity_model:.Strain,relative_tolerance:0.0000001,
+        absolute_tolerance:0.00000001,max_iterations:160 })
+    for i in g.slab..g.size-g.slab {
+        let (x,y,z) = g.center(i)
+        if std.f32.abs(x) >= 0.25 || std.f32.abs(y-0.5) >= 0.25 || std.f32.abs(z-0.5) >= 0.25 { continue }
+        sim.occupied[i] = 1
+        let strides = [1u64,g.nx,g.slab]
+        let velocity = [sign*(y-0.5),x,0.0f32]
+        for axis in 0..3u64 {
+            for j in [i,i+strides[axis]] {
+                sim.mass[3*j+axis] = 8.0
+                sim.velocity[3*j+axis] = velocity[axis]
+            }
+        }
+    }
+    sim
+}
+
+test "implicit coupled strain preserves a rigidly rotating free cube" {
+    let sim = spin_field(-1.0)
+    let initial = sim.velocity.clone()
+    apply_viscosity(mut sim,50.0)
+    assert sim.viscous_stats.iterations == 0 && sim.viscous_stats.initial == 0.0
+    for i in 0..initial.len() { assert sim.velocity[i] == initial[i] }
+}
+
+test "coupled shear dissipates energy while preserving total momentum and angular impulse" {
+    let sim = spin_field(1.0)
+    let g = sim.grid
+    sim.velocity[3*g.cell(0.125,0.32,0.47)] += 1.0
+    let initial = sim.velocity.clone()
+    apply_viscosity(mut sim,2.0)
+    assert sim.viscous_stats.iterations > 0 && sim.viscous_stats.final_rms < 0.000001
+    let total = [0.0f64,0.0,0.0]
+    let angular = 0.0f64
+    let before = 0.0f64
+    let after = 0.0f64
+    for i in 0..g.size {
+        let (x,y,_) = g.center(i)
+        for axis in 0..3u64 {
+            let f = 3*i+axis
+            let a = initial[f].to_f64()
+            let b = sim.velocity[f].to_f64()
+            total[axis] += b-a
+            if axis == 0 { angular -= (b-a)*y.to_f64() }
+            if axis == 1 { angular += (b-a)*x.to_f64() }
+            before += a*a
+            after += b*b
+        }
+    }
+    for value in total { assert std.f64.abs(value) < 0.00001 }
+    assert std.f64.abs(angular) < 0.00001
+    assert after > 0.0 && after < 0.8*before
+}
+
+test "strain solve uses a prescribed boundary and keeps it fixed" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let sim = Solver.new(g,0,Options { viscosity_model:.Strain })
+    let i = g.cell(0.0,0.5,0.0625)
+    sim.occupied[i] = 1
+    let stride = [1u64,g.nx,g.slab]
+    for axis in 0..3u64 {
+        sim.mass[3*i+axis] = 8.0
+        sim.mass[3*(i+stride[axis])+axis] = 8.0
+    }
+    sim.velocity[3*i+2] = 1.0
+    apply_viscosity(mut sim,1.5)
+    assert sim.velocity[3*i+2] == 1.0
+    assert std.f32.abs(sim.velocity[3*(i+g.slab)+2]-0.75) < 0.000001
+}

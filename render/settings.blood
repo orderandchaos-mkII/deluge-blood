@@ -1,0 +1,50 @@
+namespace optics
+
+@derive(Copy)
+pub enum Quality { Preview, Standard, Final }
+
+/// Independent knobs for surface reconstruction, ray sampling and lighting.
+/// The presets are ordinary editable values. No setting changes a solver.
+pub struct RenderSettings {
+    pub surface: deluge.SurfaceOptions
+    pub exposure: Exposure
+    pub transport: Transport
+    pub scatter: Option<ScatterLights>
+    pub spray: bool
+}
+
+pub fn RenderSettings.new(quality: Quality,width: u64,height: u64) -> RenderSettings {
+    assert width > 0 && height > 0
+    match quality {
+        .Preview => RenderSettings {
+            surface:deluge.SurfaceOptions { samples_per_cell:1.0,budget:32_000_000 },
+            exposure:Exposure { width,height,samples:1 },
+            transport:Transport { interfaces:4,cutoff:0.003,reflection_distance:0.0,receiver_distance:0.0 },
+            scatter:.None,spray:false
+        },
+        .Standard => RenderSettings {
+            surface:deluge.SurfaceOptions { samples_per_cell:2.0,budget:128_000_000 },
+            exposure:Exposure { width,height,samples:4 },
+            transport:Transport {},
+            scatter:.Some(ScatterLights {}),spray:true
+        },
+        .Final => RenderSettings {
+            surface:deluge.SurfaceOptions { samples_per_cell:3.0,budget:512_000_000 },
+            exposure:Exposure { width,height,samples:16 },
+            transport:Transport { interfaces:16,cutoff:0.00004 },
+            scatter:.Some(ScatterLights {}),spray:true
+        },
+    }
+}
+
+/// Reuse the returned view for multiple exposures, cameras or material colours.
+/// The field borrows the position buffer only during reconstruction.
+pub fn RenderSettings.prepare(settings: RenderSettings,xyz: [f32],spacing: f32,liquid: Liquid,
+                              move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
+                              needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let field = deluge.reconstruct_parallel(xyz,spacing,settings.surface)?
+    let volume = Volume.new_parallel(field)
+    let light = if settings.scatter is .Some(lights) { Irradiance.new(volume.field,lights) } else { Irradiance {} }
+    let beads = if settings.spray { drops } else { Vec.new<deluge.Droplet>() }
+    View { volume,scene,liquid,light,drops:beads,transport:settings.transport }
+}

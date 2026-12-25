@@ -1,6 +1,19 @@
 // Yawing groups of rounded, individually inclined boxes. Transform each
-// ray once per group. Both the shape and textile stay fixed in local space.
+// ray once per group. Both the shape and texture stay fixed in local space.
 namespace optics
+
+/// A thread-safe shader supplied by the client. Pattern zero uses the
+/// object's colour unchanged. Instances supply local space, blocks world space.
+pub trait Texture {
+    fn albedo(shader: Self,pattern: u64,point: V3,normal: V3,colour: V3) -> V3
+}
+
+@derive(Copy)
+pub struct SolidColour {}
+
+impl Texture for SolidColour {
+    fn albedo(shader: SolidColour,pattern: u64,point: V3,normal: V3,colour: V3) -> V3 { colour }
+}
 
 @derive(Copy)
 pub struct Piece {
@@ -8,8 +21,7 @@ pub struct Piece {
     pub half: V3
     pub radius: f32
     pub colour: V3
-    pub thread: V3 = ZERO
-    pub pitch: f32 = 0.0
+    pub pattern: u64 = 0
     pub sin: f32 = 0.0
     pub cos: f32 = 1.0
 }
@@ -43,25 +55,6 @@ pub fn Instance.add(mut group: Instance,move p: Piece) {
     group.pieces.push(p)
 }
 
-priv fn yarn(t: f32) -> f32 {
-    let dist = std.f32.abs(t-std.f32.floor(t)-0.5)
-    let check = 0.37*deluge.ease((dist-0.09)*22.0)*(1.0-deluge.ease((dist-0.32)*28.0))
-    let pin = 0.51*(1.0-deluge.ease(std.f32.abs(dist-0.42)*32.0))
-    check+pin
-}
-
-priv fn fabric(p: Piece,q: V3,n: V3) -> V3 {
-    if p.pitch <= 0.0 { return p.colour }
-    let x = q.x/p.pitch
-    let y = q.y/p.pitch
-    let z = q.z/p.pitch
-    let a = yarn(x+0.35)
-    let b = yarn(y)
-    let c = yarn(z+0.16)
-    let facing = (b+c)*n.x*n.x+(c+a)*n.y*n.y+(a+b)*n.z*n.z
-    return p.colour.mix(p.thread,saturate(facing))
-}
-
 priv fn turn(d: V3,c: f32,s: f32) -> V3 {
     v3(c*d.x+s*d.y,c*d.y-s*d.x,d.z)
 }
@@ -77,6 +70,10 @@ priv fn inner(q: V3,h: V3,r: f32) -> V3 {
 /// The signed distance to a rounded corner is a lower bound on the
 /// remaining path. Interior rays beginning in the room use the first hit.
 pub fn Instance.closest(group: Instance,r: Ray,end: f32) -> Background {
+    group.closest_with(r,end,SolidColour {})
+}
+
+pub fn Instance.closest_with<T: Texture>(group: Instance,r: Ray,end: f32,shader: T) -> Background {
     let result = Background { t:end }
     if group.pieces.is_empty() { return result }
     let local = ray(group.pivot.add(turn(r.origin.sub(group.pivot),group.cos,group.sin)),turn(r.direction,group.cos,group.sin))
@@ -96,8 +93,9 @@ pub fn Instance.closest(group: Instance,r: Ray,end: f32) -> Background {
                 let diffuse = group.ambient+0.86*saturate(world.dot(group.key))
                 let edge = 1.0-saturate(-r.direction.dot(world))
                 let rim = 0.032*edge*edge*edge*saturate(world.z+0.16)
-                let c = fabric(p,q,n).scale(diffuse).mad(ONE,rim)
-                result = Background { t,id:1,color:c }
+                let base = if p.pattern == 0 { p.colour } else { shader.albedo(p.pattern,q,n,p.colour) }
+                let c = base.scale(diffuse).mad(ONE,rim)
+                result = Background { t,id:1,color:c,normal:world }
                 break
             }
             t += gap

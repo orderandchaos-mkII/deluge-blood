@@ -10,6 +10,24 @@ pub struct Frame {
     pub xyz: Vec<f32>
 }
 
+/// Full-precision world positions for direct reconstruction or interpolation.
+/// Reuse the caller's storage when rendering successive frames.
+pub fn Solver.positions(s: Solver,mut xyz: Vec<f32>) {
+    xyz.clear()
+    xyz.reserve(3*s.particles.len())
+    for p in s.particles {
+        xyz.push(p.x)
+        xyz.push(p.y)
+        xyz.push(p.z)
+    }
+}
+
+pub fn Solver.snapshot(s: Solver) -> Frame {
+    let xyz = Vec.new<f32>()
+    s.positions(mut xyz)
+    Frame { number:s.tick,h:s.grid.h,time:s.time.to_f32(),xyz }
+}
+
 pub fn pack_frame(s: Solver, number: u64) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(40 + 6*s.particles.len())
     let g = s.grid

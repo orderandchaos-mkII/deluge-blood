@@ -12,6 +12,7 @@ pub struct Panel {
     pub ny: f32
     pub length: f32
     pub u: f32
+    pub smear_enabled: bool = true
 }
 
 pub fn Panel.distance(w: Panel,x: f32,y: f32) -> f32 {
@@ -103,6 +104,8 @@ pub struct Film {
     pub base: f32
     pub footprint: f32 = 1.0
     pub smear: f32 = 0.0
+    /// Optional minimum rise per unit of sideways travel for an active smear.
+    pub rise_ratio: Option<f32> = .None
     pub pixels: Vec<u8>
     priv mobile: Vec<f32>
     priv scratch: Vec<f32>
@@ -171,7 +174,11 @@ pub fn Film.observe(mut f: Film, now: Frame, previous: Frame) {
             let label = (id+1).to_u32()
             if f.touched[a] == label {
                 contact = label
-                if f.smear > 0.0 && std.f32.abs(w.ty) > 0.5 && z-previous.xyz[i+2] > 0.38*std.f32.abs(w.along(x,y)-w.along(previous.xyz[i],previous.xyz[i+1])) {
+                if f.smear > 0.0 && w.smear_enabled {
+                    if f.rise_ratio is .Some(minimum) {
+                        let drift = std.f32.abs(along-w.along(previous.xyz[i],previous.xyz[i+1]))
+                        if z-previous.xyz[i+2] <= minimum*drift { continue }
+                    }
                     // Resolve the path on the wall between observations. Mobile
                     // pigment can accumulate without inventing a new impact.
                     let u0 = w.u+w.along(previous.xyz[i],previous.xyz[i+1])

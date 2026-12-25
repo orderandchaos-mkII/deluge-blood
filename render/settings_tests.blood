@@ -1,0 +1,78 @@
+namespace optics
+
+priv fn test_scene() -> Environment {
+    let lens = Lens.look_at(v3(0.9,-1.3,0.8),v3(0.0,0.4,0.25),v3(0.0,0.0,1.0),42.0,16.0,10.0)
+    let projection = Projection { lens,frame_width:32.0,frame_height:20.0 }
+    Environment { projection,sky:ONE }
+}
+
+test "arbitrary shifted camera round trips a grid of image points" {
+    let scene = test_scene()
+    let lens = scene.projection.lens
+    for u in [0.5f32,11.2,16.0,30.5] {
+        for v in [0.5f32,10.0,19.5] {
+            let p = lens.pinhole(u,v).at(1.234)
+            let (x,y) = project(lens,p.x,p.y,p.z)
+            assert std.f32.abs(x-u) < 0.00001 && std.f32.abs(y-v) < 0.00001
+            assert lens.depth(p) > 0.0
+        }
+    }
+    let center = lens.pinhole(lens.cx,lens.cy)
+    assert std.f32.abs(center.direction.dot(lens.forward)-1.0) < 0.000001
+}
+
+test "transmission colours cover clear, coloured and finite black endpoints" {
+    for tint in [ONE,v3(0.9,0.55,0.2),ZERO] {
+        let liquid = Liquid.from_transmission(tint,0.1)
+        assert std.f32.is_finite(liquid.extinction.max())
+        let t = transmittance(liquid.extinction,0.1)
+        let error = t.sub(tint)
+        assert error.dot(error) < 0.000000000004
+        assert transmittance(liquid.extinction,0.0).min() == 1.0
+    }
+}
+
+test "quality controls trade surface and sampling work without resimulating" {
+    let grid = deluge.Grid.new(0.8,0.8,0.6,0.05)
+    let sim = deluge.Solver.new(grid,0,deluge.Options {})
+    sim.fill(deluge.bounds(0.0,0.4,0.25,0.4,0.4,0.4),0.0,0.0,0.0)
+    let frame = sim.snapshot()
+    let previous = 0u64
+    let first = 0u64
+    let modes: [Quality; 3] = [.Preview,.Standard,.Final]
+    for mode in modes {
+        let settings = RenderSettings.new(mode,32,20)
+        assert settings.exposure.samples > first
+        first = settings.exposure.samples
+        let drops: Vec<deluge.Droplet> = [deluge.Droplet { body:deluge.Particle { x:0.1,y:0.4,z:0.6 },radius:0.01,id:1 }]
+        provide { std.tasks.PoolTasks } {
+            let view = settings.prepare(frame.xyz,grid.h,Liquid {},test_scene(),drops)?
+            assert view.volume.field.density.len() > previous
+            previous = view.volume.field.density.len()
+            assert view.drops.is_empty() != settings.spray
+            let clear = view.expose(settings.exposure)
+            let serial = view.expose_serial(settings.exposure)
+            assert clear.len() == 3*32*20
+            for i in 0..clear.len() { assert clear[i] == serial[i] }
+            view.liquid = Liquid.from_transmission(ZERO,0.1)
+            let dark = view.expose(settings.exposure)
+            let center = 3*(10*32+16)
+            assert clear[center] > 0.85 && dark[center] < 0.2
+            assert clear[0] == dark[0]
+        }
+    }
+    assert sim.tick == 0 && frame.xyz.len() == sim.particles.len()*3
+}
+
+test "adaptive sampling preserves constant radiance and obeys the voxel budget" {
+    let mode = RenderSettings.new(.Final,32,20)
+    mode.exposure.noise_limit = 0.01
+    provide { std.tasks.PoolTasks } {
+        let view = mode.prepare([],0.05,Liquid {},test_scene(),[])?
+        let out = view.expose(mode.exposure)
+        for pixel in out { assert pixel == 1.0 }
+        mode.surface.budget = 10
+        let error = try mode.prepare([],0.05,Liquid {},test_scene(),[])
+        assert error is .Err(.TooLarge)
+    }
+}

@@ -1,43 +1,67 @@
 namespace optics
 
-/// A shifted pinhole camera looking along the negative y axis.
+/// Shifted pinhole in world space. Intrinsics use the projection's pixel
+/// units. The image v coordinate increases down, opposite to the up vector.
 @derive(Copy)
 pub struct Lens {
-    pub position: f32
-    pub height: f32
+    pub eye: V3
+    pub forward: V3 = V3 { x:0.0,y:1.0,z:0.0 }
+    pub right: V3 = V3 { x:1.0,y:0.0,z:0.0 }
+    pub up: V3 = V3 { x:0.0,y:0.0,z:1.0 }
     pub focal: f32
     pub cx: f32
     pub cy: f32
 }
 
-pub fn project(cam: Lens, x: f32, s: f32, z: f32) -> (f32,f32) {
-    let scale = cam.focal / (cam.position - s)
-    (cam.cx + x * scale, cam.cy + (cam.height - z) * scale)
+pub fn Lens.look_at(eye: V3,target: V3,up: V3,focal: f32,cx: f32,cy: f32) -> Lens {
+    let delta = target.sub(eye)
+    assert focal > 0.0 && delta.dot(delta) > 0.0
+    let forward = delta.unit()
+    let horizontal = forward.cross(up)
+    assert horizontal.dot(horizontal) > 0.000000000001
+    let right = horizontal.unit()
+    Lens { eye,forward,right,up:right.cross(forward).unit(),focal,cx,cy }
+}
+
+@inline(always)
+pub fn Lens.depth(cam: Lens,pos: V3) -> f32 { pos.sub(cam.eye).dot(cam.forward) }
+
+pub fn project(cam: Lens,x: f32,y: f32,z: f32) -> (f32,f32) {
+    let relative = v3(x,y,z).sub(cam.eye)
+    let scale = cam.focal/relative.dot(cam.forward)
+    (cam.cx+relative.dot(cam.right)*scale,cam.cy-relative.dot(cam.up)*scale)
+}
+
+pub fn Lens.pinhole(cam: Lens,u: f32,v: f32) -> Ray {
+    let d = cam.forward.mad(cam.right,(u-cam.cx)/cam.focal).mad(cam.up,(cam.cy-v)/cam.focal)
+    ray(cam.eye,d.unit())
 }
 
 @derive(Copy)
 pub struct Exposure {
-    pub width: u64 = 1152
-    pub height: u64 = 648
+    pub width: u64 = 1280
+    pub height: u64 = 720
     pub samples: u64 = 4
-    pub seed: u64 = 237
+    pub seed: u64 = 0
     pub shutter: f32 = 0.0
-    pub focus: f32 = 4.85
-    pub aperture_radius: f32 = 0.00445
+    pub focus: f32 = 1.0
+    pub aperture_radius: f32 = 0.0
     pub gain: f32 = 1.0
     pub pixel_filter: f32 = 1.0
+    /// Positive values allow a pixel to stop at a four-sample checkpoint
+    /// once its estimated maximum linear RGB standard error falls below it.
+    pub noise_limit: f32 = 0.0
+    pub min_samples: u64 = 8
 }
 
 @inline(always)
 priv fn fract(x: f32) -> f32 { x-std.f32.floor(x) }
 
-priv fn draw_rows(viewer: View, index: SprayIndex, settings: Exposure, first: u64, mut result: [f32]) {
+priv fn draw_rows<T: Texture>(viewer: View, index: SprayIndex, settings: Exposure, first: u64, mut result: [f32],shader: T) {
     let cam = viewer.scene.projection.lens
     let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
     let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
-    let weight = settings.gain/settings.samples.to_f32()
     let pixel_size = settings.pixel_filter
-    let origin = v3(0.0,cam.position,cam.height)
     for offset in 0..result.len()/3 {
         let i = offset+first
         let x = (i%settings.width).to_f32()
@@ -47,6 +71,9 @@ priv fn draw_rows(viewer: View, index: SprayIndex, settings: Exposure, first: u6
         let jx = random(mut state)
         let jy = random(mut state)
         let sum = ZERO
+        let mean = ZERO
+        let deviations = ZERO
+        let count = settings.samples
         for sample in 0..settings.samples {
             // Randomly shifted low discrepancy sequence over the pixel.
             let rx = fract(jx+0.754877666*sample.to_f32())-0.5
@@ -55,13 +82,28 @@ priv fn draw_rows(viewer: View, index: SprayIndex, settings: Exposure, first: u6
             let v = (cam.cy-(y+0.5+ry*pixel_size)*dy)/cam.focal
             let angle = 6.2831853*random(mut state)
             let radius = settings.aperture_radius*std.f32.sqrt(random(mut state))
-            let aperture = v3(radius*std.f32.cos(angle),0.0,radius*std.f32.sin(angle))
-            let aim = v3(u,-1.0,v).mad(aperture,-1.0/settings.focus).unit()
-            let primary = ray(origin.add(aperture),aim)
+            let aperture = cam.right.scale(radius*std.f32.cos(angle)).mad(cam.up,radius*std.f32.sin(angle))
+            let aim = cam.forward.mad(cam.right,u).mad(cam.up,v).mad(aperture,-1.0/settings.focus).unit()
+            let primary = ray(cam.eye.add(aperture),aim)
             let time = (fract(jx+jy+0.438579f32*sample.to_f32())-0.5)*settings.shutter
             let bead = nearest_bead(index,viewer.drops,i%settings.width,i/settings.width,primary,time)
-            sum = sum.add(radiance(viewer,primary,bead,mut state))
+            let colour = radiance(viewer,primary,bead,mut state,shader)
+            sum = sum.add(colour)
+            if settings.noise_limit > 0.0 {
+                let n = sample+1
+                let residual = colour.sub(mean)
+                mean = mean.mad(residual,1.0/n.to_f32())
+                deviations = deviations.add(residual.hadamard(colour.sub(mean)))
+                if n >= settings.min_samples && n%4 == 0 {
+                    let limit = settings.noise_limit*settings.noise_limit*n.to_f32()*(n-1).to_f32()
+                    if deviations.max()*settings.gain*settings.gain <= limit {
+                        count = n
+                        break
+                    }
+                }
+            }
         }
+        let weight = settings.gain/count.to_f32()
         let n = offset*3
         result[n] = sum.x*weight
         result[n+1] = sum.y*weight
@@ -70,14 +112,44 @@ priv fn draw_rows(viewer: View, index: SprayIndex, settings: Exposure, first: u6
 }
 
 pub fn View.expose(viewer: View,settings: Exposure) -> Vec<f32> needs { std.tasks.Tasks } {
-    assert settings.samples > 0 && settings.width > 0 && settings.height > 0
-    assert settings.shutter >= 0.0 && settings.focus > 0.0 && settings.aperture_radius >= 0.0
+    viewer.expose_with(settings,SolidColour {})
+}
+
+pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Exposure,shader: T) -> Vec<f32> needs { std.tasks.Tasks } {
+    assert settings.valid() && viewer.valid()
     let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
     let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)
     let size = settings.width*2
     std.tasks.par_for_chunks_mut(mut out,3*size) { index,mut tile =>
-        draw_rows(viewer,drops,settings,index*size,mut tile)
+        draw_rows(viewer,drops,settings,index*size,mut tile,shader)
     }
+    out
+}
+
+priv fn Exposure.valid(ex: Exposure) -> bool {
+    ex.samples > 0 && ex.width > 0 && ex.height > 0 && ex.focus > 0.0 &&
+    ex.shutter >= 0.0 && ex.aperture_radius >= 0.0 && ex.pixel_filter >= 0.0 &&
+    ex.gain >= 0.0 && ex.noise_limit >= 0.0 && ex.min_samples > 0
+}
+
+priv fn View.valid(viewer: View) -> bool {
+    let p = viewer.scene.projection
+    let liquid = viewer.liquid
+    let t = viewer.transport
+    p.frame_width > 0.0 && p.frame_height > 0.0 && p.lens.focal > 0.0 &&
+        liquid.ior > 0.0 && liquid.extinction.min() >= 0.0 &&
+        liquid.roughness >= 0.0 && liquid.roughness <= 1.0 && t.interfaces > 0 &&
+        t.cutoff >= 0.0 && t.cutoff < 1.0 && t.scatter_distance >= 0.0 &&
+        t.shadow_floor >= 0.0 && t.shadow_floor <= 1.0 &&
+        t.reflection_occlusion >= 0.0 && t.reflection_occlusion <= 1.0
+}
+
+/// Serial tracing needs no task provider. It uses exactly the same samples.
+pub fn View.expose_serial(viewer: View,settings: Exposure) -> Vec<f32> {
+    assert settings.valid() && viewer.valid()
+    let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
+    let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)
+    draw_rows(viewer,drops,settings,0,mut out,SolidColour {})
     out
 }
 

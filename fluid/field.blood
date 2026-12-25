@@ -13,6 +13,8 @@ pub struct SurfaceOptions {
     pub floor: bool = false
     pub stride: u64 = 1
     pub budget: u64 = 950_000_000
+    /// Optional byte limit on reconstruction arrays. Zero leaves only the voxel cap.
+    pub memory_limit: u64 = 0
 }
 
 pub struct Field {
@@ -67,20 +69,45 @@ priv struct Cloud {
     search: Search
 }
 
-priv fn prepare_cloud(xyz: [f32], spacing: f32, options: SurfaceOptions) -> (Field,Cloud) fails { SurfaceError } {
+@derive(Copy)
+pub struct SurfacePlan {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub dx: f32
+    pub origin: [f32; 3]
+    pub points: u64
+    pub bins: u64
+}
+
+pub fn SurfacePlan.voxels(plan: SurfacePlan) -> u64 { plan.nx*plan.ny*plan.nz }
+
+/// Upper estimate for active array payloads during reconstruction. Excludes
+/// the caller's positions, vector headers and allocator or task overhead.
+pub fn SurfacePlan.work_bytes(plan: SurfacePlan) -> u64 {
+    // Per point: kernel (14 floats), ordered XYZ, support and source index.
+    // During sorting temporary XYZ replaces the larger kernel vector.
+    4*plan.voxels()+4*(plan.bins+1)+76*plan.points+16*((plan.nz+3)/4)
+}
+
+priv const BIN_WIDTH: f32 = 1.21
+
+/// Inspect the lattice without allocating it. The requested budgets are
+/// enforced by reconstruction, so clients can inspect an oversized plan.
+pub fn plan_surface(xyz: [f32], spacing: f32, options: SurfaceOptions) -> SurfacePlan fails { SurfaceError } {
     let opt = options
     let k = opt.samples_per_cell
     let step = opt.stride
     if xyz.len()%3 != 0 || step == 0 || !(spacing > 0.0) || !std.f32.is_finite(spacing) ||
         !(k >= 1.0 && k <= 8.0 && opt.radius > 0.2 && opt.radius <= 1.6) ||
         !(opt.centering >= 0.0 && opt.centering <= 1.0 && opt.level > 0.0 &&
+        std.f32.is_finite(opt.level) && opt.min_neighbors >= 0.0 && std.f32.is_finite(opt.min_neighbors) &&
         opt.anisotropy >= 0.0 && opt.anisotropy <= 1.0) { fail .InvalidInput }
     let count = xyz.len()/3
     let n = if count == 0 { 0u64 } else { 1+(count-1)/step }
     let h = spacing*std.f32.cbrt(step.to_f32())
-    let inv = 1.0/h
     let dx = h/k
-    let iso = normalization(opt.radius) * opt.level
+    if !(dx > 0.0) || !std.f32.is_finite(h) || !std.f32.is_finite(1.0/h) { fail .InvalidInput }
     let lower = [0.0f32,0.0,0.0]
     let upper = [0.0f32,0.0,0.0]
     if n > 0 {
@@ -108,15 +135,32 @@ priv fn prepare_cloud(xyz: [f32], spacing: f32, options: SurfaceOptions) -> (Fie
     let nx = dims[0]
     let ny = dims[1]
     let nz = dims[2]
+    if n > 0xffff_fffe { fail .TooLarge }
+    let row = std.f32.ceil(nx.to_f32()/(k*BIN_WIDTH)).to_u64()
+    let slab = row*std.f32.ceil(ny.to_f32()/(k*BIN_WIDTH)).to_u64()
+    let bins = slab*std.f32.ceil(nz.to_f32()/(k*BIN_WIDTH)).to_u64()
+    SurfacePlan { nx,ny,nz,dx,origin:lower,points:n,bins }
+}
+
+priv fn prepare_cloud(xyz: [f32],spacing: f32,opt: SurfaceOptions) -> (Field,Cloud) fails { SurfaceError } {
+    let plan = plan_surface(xyz,spacing,opt)?
+    if plan.voxels() > opt.budget || (opt.memory_limit > 0 && plan.work_bytes() > opt.memory_limit) { fail .TooLarge }
+    let nx = plan.nx
+    let ny = plan.ny
+    let nz = plan.nz
     let plane = nx*ny
-    if plane*nz > opt.budget || n > 0xffff_fffe { fail .TooLarge }
+    let lower = plan.origin
+    let dx = plan.dx
+    let n = plan.points
+    let step = opt.stride
+    let k = opt.samples_per_cell
+    let inv = 1.0/(spacing*std.f32.cbrt(step.to_f32()))
+    let iso = normalization(opt.radius)*opt.level
     let field = Vec.filled<f32>(plane*nz,0.0)
     let weights = Vec.filled<f32>(n,0.0)
-    let support = 1.21f32
-    let row = std.f32.ceil(nx.to_f32()/(k*support)).to_u64()
-    let slab = row*std.f32.ceil(ny.to_f32()/(k*support)).to_u64()
-    let total = slab*std.f32.ceil(nz.to_f32()/(k*support)).to_u64()
-    let offsets = Vec.filled<u32>(total+1,0)
+    let row = std.f32.ceil(nx.to_f32()/(k*BIN_WIDTH)).to_u64()
+    let slab = row*std.f32.ceil(ny.to_f32()/(k*BIN_WIDTH)).to_u64()
+    let offsets = Vec.filled<u32>(plan.bins+1,0)
     let ordered = Vec.filled<f32>(3*n,0.0)
     let ids = Vec.filled<u32>(n,0)
     {
@@ -124,10 +168,10 @@ priv fn prepare_cloud(xyz: [f32], spacing: f32, options: SurfaceOptions) -> (Fie
         for a in 0..n {
             for j in 0..3u64 { input[3*a+j] = (xyz[3*a*step+j]-lower[j])*inv }
         }
-        bins(input,mut offsets,mut ordered,mut ids,row,slab,1.0/support)
+        bins(input,mut offsets,mut ordered,mut ids,row,slab,1.0/BIN_WIDTH)
     }
     let floor_z = if opt.floor { -lower[2]*inv } else { -1.0f32 }
-    let search = Search { row,slab,inv:1.0/support,nx,plane,voxels:k,radius:opt.radius,
+    let search = Search { row,slab,inv:1.0/BIN_WIDTH,nx,plane,voxels:k,radius:opt.radius,
                           mean:opt.centering,floor_z,threshold:opt.min_neighbors,warp:opt.anisotropy }
     let f = Field { nx,ny,nz,plane,dx,x0:lower[0],y0:lower[1],z0:lower[2],iso,
                     density:field,support:weights }

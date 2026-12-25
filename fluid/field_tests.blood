@@ -43,3 +43,18 @@ test "volume normalization reproduces the interior density of a uniform column" 
     let at = center*(1+field.nx+field.plane)
     assert std.f32.abs(field.density[at]/normalization(0.98)-1.0) < 0.07
 }
+
+test "an allocation-free plan predicts the exact lattice and guards the byte limit" {
+    let xyz = [-0.1f32,0.25,0.0,0.2,0.3,0.04,0.6,0.1,0.39]
+    let options = SurfaceOptions { samples_per_cell:1.6,stride:2 }
+    let plan = plan_surface(xyz,0.05,options)?
+    assert plan.points == 2 && plan.work_bytes() > 4*plan.voxels()
+    options.memory_limit = plan.work_bytes()-1
+    let too_much = try reconstruct(xyz,0.05,options)
+    assert too_much is .Err(.TooLarge)
+    options.memory_limit += 1
+    let field = reconstruct(xyz,0.05,options)?
+    assert plan.voxels() == field.density.len() && plan.dx == field.dx
+    assert plan.nx == field.nx && plan.ny == field.ny && plan.nz == field.nz
+    assert plan.origin[0] == field.x0 && plan.origin[1] == field.y0 && plan.origin[2] == field.z0
+}

@@ -28,7 +28,8 @@ priv struct Bead {
 priv fn extent(d: deluge.Droplet,pr: Projection,ex: Exposure) -> Rectangle {
     let lens = pr.lens
     let p = d.body
-    let t = lens.position-p.y
+    let relative = v3(p.x,p.y,p.z).sub(lens.eye)
+    let t = relative.dot(lens.forward)
     let v = std.f32.sqrt(p.vx*p.vx+p.vy*p.vy+p.vz*p.vz)
     let reach = d.radius+v*ex.shutter*0.5
     let zero = Rectangle { left:0,top:0,right:0,bottom:0 }
@@ -38,8 +39,8 @@ priv fn extent(d: deluge.Droplet,pr: Projection,ex: Exposure) -> Rectangle {
     let defocus = ex.aperture_radius*std.f32.abs(1.0/distance-1.0/ex.focus)
     let sx = ex.width.to_f32()/pr.frame_width
     let sy = ex.height.to_f32()/pr.frame_height
-    let rx = lens.focal*(reach*(1.0+std.f32.abs(p.x)/t)/distance+defocus)
-    let ry = lens.focal*(reach*(1.0+std.f32.abs(p.z-lens.height)/t)/distance+defocus)
+    let rx = lens.focal*(reach*(1.0+std.f32.abs(relative.dot(lens.right))/t)/distance+defocus)
+    let ry = lens.focal*(reach*(1.0+std.f32.abs(relative.dot(lens.up))/t)/distance+defocus)
     let pad = 1.0+ex.pixel_filter
     let x0 = (u-rx)*sx-pad
     let x1 = (u+rx)*sx+pad

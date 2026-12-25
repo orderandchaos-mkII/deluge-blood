@@ -5,11 +5,33 @@ namespace optics
 @derive(Copy)
 pub struct Liquid {
     pub ior: f32 = 1.333
-    pub extinction: V3 = V3 { x:0.47, y:0.12, z:0.06 }
-    pub return_color: V3 = V3 { x:0.009, y:0.033, z:0.048 }
+    pub extinction: V3 = ZERO
+    pub return_color: V3 = ZERO
     pub haze: V3 = ONE
     pub roughness: f32 = 0.04
+}
+
+/// Linear RGB transmission measured through depth metres. Zero means
+/// one part per million, keeping extinction finite at the black endpoint.
+pub fn Liquid.from_transmission(rgb: V3,depth: f32) -> Liquid {
+    assert depth > 0.0 && std.f32.is_finite(depth)
+    assert rgb.x >= 0.0 && rgb.y >= 0.0 && rgb.z >= 0.0 && rgb.max() <= 1.0
+    let e = v3(-std.f32.ln(std.num.max(rgb.x,0.000001f32)),
+               -std.f32.ln(std.num.max(rgb.y,0.000001f32)),
+               -std.f32.ln(std.num.max(rgb.z,0.000001f32)))
+    Liquid { extinction:e.scale(1.0/depth) }
+}
+
+/// Optical path budget and approximations, independent of the liquid.
+@derive(Copy)
+pub struct Transport {
     pub interfaces: u64 = 10
+    pub cutoff: f32 = 0.0004
+    pub reflection_distance: f32 = 1.4
+    pub reflection_occlusion: f32 = 0.94
+    pub receiver_distance: f32 = 2.2
+    pub shadow_floor: f32 = 0.47
+    pub scatter_distance: f32 = 0.036
 }
 
 @inline(always)
@@ -54,6 +76,7 @@ pub struct View {
     pub volume: Volume
     pub liquid: Liquid
     pub scene: Environment
+    pub transport: Transport = Transport {}
     pub drops: Vec<deluge.Droplet> = []
     pub light: Irradiance = Irradiance {}
 }
@@ -61,17 +84,18 @@ pub struct View {
 /// Follow the transmitted path. For the reflected branch estimate incident
 /// radiance from the surrounding geometry and lights. Terminate when its
 /// upper bound is below the display precision or the interface budget ends.
-priv fn radiance(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64) -> V3 {
+priv fn radiance<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64,shader: T) -> V3 {
     let surf = viewer.volume
     let fluid = viewer.liquid
     let scene = viewer.scene
+    let settings = viewer.transport
     let r = primary
     let light = ZERO
     let throughput = ONE
     let epsilon = 0.0017*surf.field.dx
     let inside = surf.value(primary.origin) >= surf.field.iso
-    for bounce in 0..fluid.interfaces {
-        let bg = scene.look(r,bounce == 0)
+    for bounce in 0..settings.interfaces {
+        let bg = scene.look_with(r,bounce == 0,shader)
         let hit = surf.intersect(r,epsilon,bg.t)
         let distance = if hit is .Some(q) { q.t } else { bg.t }
         if bounce == 0 && !inside {
@@ -86,7 +110,7 @@ priv fn radiance(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64)
                     let eta = 1.0/fluid.ior
                     let (spec,ct) = fresnel(ci,eta)
                     let mirror = ray(a,incident.mad(n,2.0*ci))
-                    let highlight = scene.look(mirror,false).color
+                    let highlight = scene.look_with(mirror,false,shader).color
                     if ct < 0.0 { return highlight }
                     let inner = incident.scale(eta).mad(n,eta*ci-ct).unit()
                     let chord = 2.0*drop.radius*ct
@@ -105,11 +129,11 @@ priv fn radiance(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64)
         if hit is .Some(crossing) { inside = !crossing.entering }
         if inside {
             let weight = transmittance(fluid.extinction,distance)
-            let point = r.at(std.num.min(0.43f32*distance,0.036f32))
+            let point = r.at(std.num.min(0.43f32*distance,settings.scatter_distance))
             let scatter = fluid.return_color.hadamard(ONE.sub(weight)).scale(illumination(viewer.light,point))
             light = light.add(throughput.hadamard(scatter))
             throughput = throughput.hadamard(weight)
-            if throughput.max() < 0.0004 { return light }
+            if throughput.max() < settings.cutoff { return light }
         }
         let .Some(h) = hit else {
             let color = bg.color
@@ -118,12 +142,12 @@ priv fn radiance(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64)
                 let t = illumination(viewer.light,point)
                 let s = viewer.light.lights
                 let visibility = t/std.num.max(0.00001f32,s.ambient+s.top+s.rear)
-                color = color.scale(0.47+0.53*visibility)
+                color = color.scale(settings.shadow_floor+(1.0-settings.shadow_floor)*visibility)
             }
-            if bounce == 0 && bg.reflectivity > 0.0 {
+            if bounce == 0 && bg.reflectivity > 0.0 && settings.receiver_distance > 0.0 {
                 let point = r.at(bg.t)
-                let refl = ray(point,v3(r.direction.x,r.direction.y,-r.direction.z))
-                let occluded = surf.intersect(refl,epsilon,2.2)
+                let refl = ray(point,r.direction.mad(bg.normal,-2.0*r.direction.dot(bg.normal)))
+                let occluded = surf.intersect(refl,epsilon,settings.receiver_distance)
                 if occluded.is_some() { color = color.mix(fluid.return_color,bg.reflectivity) }
             }
             return light.add(throughput.hadamard(color))
@@ -144,10 +168,10 @@ priv fn radiance(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64)
         }
         if !inside {
             let ray_out = ray(p,mirror)
-            let reflected = scene.look(ray_out,false)
+            let reflected = scene.look_with(ray_out,false,shader)
             let returning = reflected.color
-            if bounce == 0 && surf.intersect(ray_out,epsilon,std.num.min(1.4f32,reflected.t)).is_some() {
-                returning = returning.mix(fluid.return_color,0.94)
+            if bounce == 0 && settings.reflection_distance > 0.0 && surf.intersect(ray_out,epsilon,std.num.min(settings.reflection_distance,reflected.t)).is_some() {
+                returning = returning.mix(fluid.return_color,settings.reflection_occlusion)
             }
             light = light.mad(throughput.hadamard(returning),spec)
         }
@@ -156,7 +180,7 @@ priv fn radiance(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64)
         if !inside { throughput = throughput.hadamard(fluid.haze) }
         r = ray(p,direction)
         inside = !inside
-        if throughput.max() < 0.0004 { return light }
+        if throughput.max() < settings.cutoff { return light }
     }
     light.add(throughput.hadamard(fluid.return_color))
 }

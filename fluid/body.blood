@@ -25,6 +25,8 @@ pub struct Pivot {
     pub max_speed: f32 = 6.0
     pub last_impulse: f32 = 0.0
     priv marked: Vec<u32> = []
+    priv first_face: u64 = 0
+    priv end_face: u64 = 0
 }
 
 pub fn Pivot.new(x: f32,y: f32,inertia: f32) -> Pivot {
@@ -37,12 +39,16 @@ priv fn clipped(lo: f32,hi: f32,count: u64) -> (u64,u64) {
      cap(std.f32.ceil(hi),2.0,(count-2).to_f32()).to_u64())
 }
 
+priv fn clear_mask(mut body: Pivot,mut solid: [u8]) {
+    for m in body.marked { solid[m.to_u64()] = 0 }
+    body.marked.clear()
+}
+
 /// Update a moving mask without erasing any static cells. Clear only cells
 /// this instance marked at its previous pose. Box coordinates are at rest.
 pub fn Pivot.raster(mut body: Pivot,g: Grid,mut solid: [u8]) {
     assert solid.len() == g.size
-    for m in body.marked { solid[m.to_u64()] = 0 }
-    body.marked.clear()
+    clear_mask(mut body,mut solid)
     let c = std.f32.cos(body.angle)
     let s = std.f32.sin(body.angle)
     let h = g.h
@@ -123,9 +129,24 @@ priv fn evacuate(mut p: Particle,grid: Grid,solid: [u8],q: u64,px: f32,py: f32,o
 /// Call immediately before the pressure step. This single-body convenience
 /// API owns the solver's moving face list.
 pub fn Pivot.place(mut body: Pivot,mut sim: Solver) {
-    let g = sim.grid
-    body.raster(g,mut sim.solid)
+    body.raster(sim.grid,mut sim.solid)
     sim.moving.clear()
+    append_faces(mut body,mut sim)
+}
+
+/// Place a persistent set of nonintersecting pivots in one pressure solve.
+/// Clear all old footprints before rasterizing any new one so a body can
+/// enter a cell vacated by a different body. Advance each after stepping.
+pub fn place_pivots(mut bodies: [Pivot],mut sim: Solver) {
+    sim.moving.clear()
+    for body in mut bodies { clear_mask(mut body,mut sim.solid) }
+    for body in mut bodies { body.raster(sim.grid,mut sim.solid) }
+    for body in mut bodies { append_faces(mut body,mut sim) }
+}
+
+priv fn append_faces(mut body: Pivot,mut sim: Solver) {
+    let g = sim.grid
+    body.first_face = sim.moving.len()
     let near_x = 1.0e7f32
     let far_x = -1.0e7f32
     let near_y = 1.0e7f32
@@ -140,6 +161,7 @@ pub fn Pivot.place(mut body: Pivot,mut sim: Solver) {
         emit_face(mut sim.moving,sim.solid,q,0,1,body.omega,body.y-y)
         emit_face(mut sim.moving,sim.solid,q,1,g.nx,body.omega,x-body.x)
     }
+    body.end_face = sim.moving.len()
     if body.angle == 0.0 && body.omega == 0.0 { return }
     for p in mut sim.particles {
         if p.x < near_x || p.x > far_x || p.y < near_y || p.y > far_y { continue }
@@ -155,7 +177,7 @@ pub fn Pivot.advance(mut body: Pivot,sim: Solver,dt: f32) {
     assert dt > 0.0 && body.inertia > 0.0 && body.damping >= 0.0 && body.friction >= 0.0 && body.lower < body.upper
     let impulse: f64 = 0.0
     if sim.wet > 0 {
-        for face in sim.moving { impulse += (sim.pressure[face.fluid]*face.arm).to_f64() }
+        for face in sim.moving[body.first_face..body.end_face] { impulse += (sim.pressure[face.fluid]*face.arm).to_f64() }
     }
     let h = sim.grid.h
     body.last_impulse = impulse.to_f32()*body.density*h*h*h

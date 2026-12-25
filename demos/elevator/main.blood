@@ -27,13 +27,15 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
     std.sys.Fs.make_dir_all(dest)?
     let g = domain(mm.to_f32()/1000.0)
     let cfg = deluge.Options {
-        gravity: SET_GRAVITY, transfer: .Flip { fraction: 0.995 }, residual_advection: 0.245, compression: 0.046, floor_drag: 0.078,
+        gravity: SET_GRAVITY, viscosity: 0.0, restitution: [0.16,0.14,0.12],
+        transfer: .Flip { fraction: 0.995 }, residual_advection: 0.245, compression: 0.046, floor_drag: 0.078,
         relative_tolerance: 0.002, absolute_tolerance: 0.000004, max_iterations: 64
     }
     let sim = deluge.Solver.new(g,g.capacity(11.4),cfg)
     build_set(g,mut sim.solid)
     let seat = chair()
     let control = Gate {}
+    let flow = Vec.filled<f32>(g.nx*g.nz,0.0)
     let phase = Vec.filled<f32>(4*g.nx*g.nz,0.0)
     let seed: u64 = 237
     for f in mut phase {
@@ -55,9 +57,16 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
             let peak = std.num.max(14.2f32,sim.speed())
             let parts = std.f64.ceil(remaining / sim.step_bound(peak,0.92).to_f64())
             let dt = (remaining/parts).to_f32()
-            std.slice.fill(mut sim.inlet,0.0)
-            emit(mut sim.particles,mut phase,mut sim.inlet,1+sim.tick*7823,
+            std.slice.fill(mut flow,0.0)
+            emit(mut sim.particles,mut phase,mut flow,1+sim.tick*7823,
                              g.nx,g.nz,g.h,sim.time.to_f32()+0.5*dt,dt,control)
+            sim.clear_boundary()
+            for z in 0..g.nz-4 {
+                for x in 0..g.nx-4 {
+                    let speed = flow[z*g.nx+x+2]
+                    if speed != 0.0 { sim.prescribe(.MinY,x,z,speed) }
+                }
+            }
             seat.place(mut sim)
             sim.step_parallel(dt)
             seat.advance(sim,dt)

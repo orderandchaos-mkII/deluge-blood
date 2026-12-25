@@ -1,5 +1,10 @@
 namespace deluge
 
+/// Component diffusion trades shear coupling for a smaller workspace.
+/// Strain solves for all three velocity components together.
+@derive(Copy)
+pub enum ViscosityModel { Component, Strain }
+
 // Explicit face-centred Laplacian for low kinematic viscosities in m²/s.
 // Neumann at a missing sample, zero normal speed at an immobile solid.
 // Diffuse in a separate array so exchange between valid faces is symmetric.
@@ -12,7 +17,7 @@ priv fn diffuse(mut v: [f32], mut delta: [f32], mass: [f32], solid: [u8], nx: u6
         for axis in 0..3u64 {
             let f = 3*i + axis
             let step = strides[axis]
-            if mass[f] < 0.000001 || solid[i-step] != 0 { continue }
+            if mass[f] <= 0.000001 || solid[i-step] != 0 { continue }
             for d in strides {
                 let j = i+d
                 let t = 3*j+axis
@@ -25,4 +30,72 @@ priv fn diffuse(mut v: [f32], mut delta: [f32], mass: [f32], solid: [u8], nx: u6
         }
     }
     for i in 0..v.len() { v[i] += delta[i] }
+}
+
+// For a = nu*dt/h² and graph Laplacian L, solve
+// (I/a + L) delta = -L v, then v' = v + delta. Solving for the change
+// keeps a uniform field exactly constant, even when a is very small.
+// Unoccupied neighbours carry no traction. On a flat stationary wall
+// the tangential sample is half a cell away, hence 2*wall_friction.
+priv fn viscous_component(mut s: Solver, axis: u64, a: f32) -> Residual {
+    let g = s.grid
+    let strides = [1u64,g.nx,g.slab]
+    let step = strides[axis]
+    let n = 0u64
+    std.slice.fill(mut s.diffusion.slice_mut(0,g.size),0.0)
+    for i in g.slab..g.size-g.slab {
+        let f = 3*i+axis
+        if s.solid[i] != 0 || s.solid[i-step] != 0 || s.mass[f] <= 0.000001 { continue }
+        let diagonal = 1.0f32/a
+        let flux = 0.0f32
+        let value = s.velocity[f]
+        for d in strides {
+            for j in [i-d,i+d] {
+                let other = 3*j+axis
+                if s.solid[j] == 0 && s.solid[j-step] == 0 && s.mass[other] > 0.000001 {
+                    diagonal += 1.0
+                    flux += s.velocity[other]-value
+                } else if d != step && s.solid[j] != 0 && s.solid[j-step] != 0 {
+                    diagonal += 2.0*s.config.wall_friction
+                    flux -= 2.0*s.config.wall_friction*value
+                }
+            }
+        }
+        s.active[n] = i.to_u32()
+        s.stencil[2*n] = flux
+        s.stencil[2*n+1] = diagonal
+        n += 1
+    }
+    let stats = solve_system(mut s.pcg,mut s.diffusion.slice_mut(0,g.size),s.stencil,s.active[..n],
+        g.nx,g.slab,s.config.max_iterations,s.config.relative_tolerance,s.config.absolute_tolerance/a,true)
+    for i in 0..n {
+        let k = s.active[i].to_u64()
+        s.velocity[3*k+axis] += s.diffusion[k]
+    }
+    Residual { iterations:stats.iterations, initial:a*stats.initial,
+        final_rms:a*stats.final_rms, maximum:a*stats.maximum }
+}
+
+priv fn apply_viscosity(mut s: Solver, a: f32) {
+    assert a >= 0.0 && std.f32.is_finite(a)
+    if a == 0.0 { return }
+    if s.config.viscosity_model is .Strain {
+        s.viscous_stats = solve_strain(mut s.strain,mut s.velocity,s.mass,s.occupied,s.solid,s.grid,s.config,a)
+        return
+    }
+    // Forward Euler has a six-neighbour stability bound of 1/6.
+    let explicit = a <= 0.162 && s.config.wall_friction == 0.0
+    let count = if explicit { s.velocity.len() } else { s.grid.size }
+    if s.diffusion.len() < count { s.diffusion = Vec.filled<f32>(count,0.0) }
+    if explicit {
+        diffuse(mut s.velocity,mut s.diffusion,s.mass,s.solid,s.grid.nx,s.grid.slab,a)
+        return
+    }
+    for axis in 0..3u64 {
+        let r = viscous_component(mut s,axis,a)
+        s.viscous_stats.iterations = std.num.max(s.viscous_stats.iterations,r.iterations)
+        s.viscous_stats.initial = std.num.max(s.viscous_stats.initial,r.initial)
+        s.viscous_stats.final_rms = std.num.max(s.viscous_stats.final_rms,r.final_rms)
+        s.viscous_stats.maximum = std.num.max(s.viscous_stats.maximum,r.maximum)
+    }
 }

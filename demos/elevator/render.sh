@@ -26,13 +26,16 @@ if [ -n "$audio" ]; then
     "$ffmpeg" -nostdin -v error -xerror -protocol_whitelist file -f wav -i "$audio" -map 0:a:0 -f null -
 fi
 mkdir -p .work output
+width=${WIDTH:-960}
+samples=${SAMPLES:-6}
+detail=${DETAIL:-2.14}
 take=$(mktemp -d .work/elevator.XXXXXXXX)
 bin=$take/elevator
 frames=$take/frames
 cache=$take/cache
 echo "Take directory $take"
-if [ ! -s reference/01.png ]; then
-    echo 'Using the geometric set. Place a clean lobby plate at reference/01.png for projection.'
+if [ ! -s demos/elevator/reference/01.png ]; then
+    echo 'Using the geometric set. Place a clean lobby plate at demos/elevator/reference/01.png for projection.'
 fi
 tools/blood build elevator.main --opt 3 -o "$bin"
 built=$(date +%s)
@@ -43,10 +46,10 @@ echo "Solve finished in $((solved-built)) s. Depositing spray and measuring cont
 "$bin" coat "$cache" 176 315 > "$take/coat.log"
 "$bin" cue "$cache" 176 2.14
 coated=$(date +%s)
-echo "Calibration and deposition finished in $((coated-solved)) s. Tracing 960 x 540 at 24 fps."
+echo "Calibration and deposition finished in $((coated-solved)) s. Tracing at width $width, $samples samples per pixel and 24 fps."
 for first in 36 96 156 216 276 336 396 456 516; do
     last=$((first+60))
-    "$bin" sequence "$cache" "$frames" "$first" "$last" 960 6 2.14 >> "$take/render.log"
+    "$bin" sequence "$cache" "$frames" "$first" "$last" "$width" "$samples" "$detail" >> "$take/render.log"
     echo "Through $last/576 exposures. $(($(date +%s)-start)) s elapsed."
 done
 rendered=$(date +%s)
