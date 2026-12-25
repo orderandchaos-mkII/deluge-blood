@@ -1,0 +1,78 @@
+namespace deluge
+
+test "rotating a compound mask clears old cells and preserves fixed solids" {
+    let g = Grid.new(2.0,2.0,1.0,0.1)
+    let solid = g.boundary()
+    let p = Pivot.new(0.0,1.0,2.0)
+    p.pieces.push(bounds(0.50,1.0,0.5,0.4,0.3,0.4))
+    let peg = g.cell(0.55,1.05,0.55)
+    let old = g.cell(0.45,1.05,0.55)
+    let next = g.cell(0.05,1.45,0.55)
+    solid[peg] = 1
+    p.raster(g,mut solid)
+    assert solid[old] == 1 && solid[next] == 0
+    p.angle = 1.5707963
+    p.raster(g,mut solid)
+    assert solid[old] == 0 && solid[next] == 1 && solid[peg] == 1
+    p.raster(g,mut solid)
+    assert solid[old] == 0 && solid[next] == 1 && solid[peg] == 1
+}
+
+test "signed pressure impulse accelerates a pivot and equal opposite traction cancels" {
+    let g = Grid.new(2.0,2.0,1.0,0.1)
+    let water = Solver.new(g,0,Options {})
+    let p = Pivot.new(0.0,1.0,2.0)
+    p.pieces.push(bounds(0.45,1.05,0.55,0.098,0.098,0.098))
+    p.place(mut water)
+    assert water.moving.len() == 4
+    let q = g.cell(0.45,1.05,0.55)
+    water.pressure[q-g.nx] = 2.0
+    water.pressure[q+g.nx] = 2.0
+    water.wet = 2
+    p.advance(water,0.01)
+    assert std.f32.abs(p.last_impulse) < 0.00001 && p.angle == 0.0
+    water.pressure[q+g.nx] = 0.0
+    p.advance(water,0.01)
+    assert std.f32.abs(p.last_impulse-0.90) < 0.00001
+    assert std.f32.abs(p.omega-0.45) < 0.00001
+    assert std.f32.abs(p.angle-0.0045) < 0.00001
+    p.upper = 0.005
+    p.advance(water,0.01)
+    assert p.angle == p.upper && p.omega == 0.0
+}
+
+test "angular velocity prescribes both face components and swept markers leave solid cells" {
+    let g = Grid.new(2.0,2.0,1.0,0.1)
+    let water = Solver.new(g,1,Options { gravity:0.0 })
+    let p = Pivot.new(0.0,1.0,1.0)
+    p.pieces.push(bounds(0.45,1.05,0.55,0.098,0.098,0.098))
+    water.add(0.45,1.05,0.55,0.0,0.0,0.0)
+    p.omega = 2.0
+    p.place(mut water)
+    assert water.moving.len() == 4 && water.particles.len() == 1
+    let marker = water.particles[0]
+    assert water.solid[g.cell(marker.x,marker.y,marker.z)] == 0
+    for face in water.moving {
+        if face.dof%3 == 0 { assert std.f32.abs(face.speed+0.10) < 0.00001 }
+        else { assert std.f32.abs(face.speed-0.90) < 0.00001 }
+    }
+    water.step(0.001)
+    for face in water.moving {
+        assert std.f32.abs(water.velocity[face.dof]-face.speed) < 0.00001
+    }
+}
+
+test "a dry body stays at rest and friction cannot reverse its velocity" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let water = Solver.new(g,1,Options {})
+    let p = Pivot.new(0.4,0.7,0.5)
+    p.friction = 5.0
+    p.pieces.push(bounds(0.2,0.5,0.3,0.15,0.4,0.4))
+    p.place(mut water)
+    water.step(0.01)
+    p.advance(water,0.01)
+    assert p.angle == 0.0 && p.last_impulse == 0.0
+    p.omega = -0.009
+    p.advance(water,0.01)
+    assert p.angle == 0.0 && p.omega == 0.0
+}

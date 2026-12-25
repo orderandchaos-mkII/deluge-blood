@@ -1,0 +1,108 @@
+// Yawing groups of rounded, individually inclined boxes. Transform each
+// ray once per group. Both the shape and textile stay fixed in local space.
+namespace optics
+
+@derive(Copy)
+pub struct Piece {
+    pub center: V3
+    pub half: V3
+    pub radius: f32
+    pub colour: V3
+    pub thread: V3 = ZERO
+    pub pitch: f32 = 0.0
+    pub sin: f32 = 0.0
+    pub cos: f32 = 1.0
+}
+
+pub struct Instance {
+    pub pivot: V3
+    pub sin: f32
+    pub cos: f32
+    pub pieces: Vec<Piece> = []
+    pub lo: V3 = V3 { x:1.0e6,y:1.0e6,z:1.0e6 }
+    pub hi: V3 = V3 { x:-1.0e6,y:-1.0e6,z:-1.0e6 }
+    pub key: V3 = V3 { x:-0.28,y:-0.36,z:0.89 }
+    pub ambient: f32 = 0.23
+}
+
+pub fn Instance.new(pivot: V3,angle: f32) -> Instance {
+    Instance { pivot,cos:std.f32.cos(angle),sin:std.f32.sin(angle) }
+}
+
+pub fn Instance.add(mut group: Instance,move p: Piece) {
+    assert p.radius >= 0.0 && p.half.min() >= p.radius
+    let c = p.center
+    let dx = p.half.x*std.f32.abs(p.cos)+p.half.z*std.f32.abs(p.sin)
+    let dz = p.half.z*std.f32.abs(p.cos)+p.half.x*std.f32.abs(p.sin)
+    group.lo.x = std.num.min(group.lo.x,c.x-dx)
+    group.lo.y = std.num.min(group.lo.y,c.y-p.half.y)
+    group.lo.z = std.num.min(group.lo.z,c.z-dz)
+    group.hi.x = std.num.max(group.hi.x,c.x+dx)
+    group.hi.y = std.num.max(group.hi.y,c.y+p.half.y)
+    group.hi.z = std.num.max(group.hi.z,c.z+dz)
+    group.pieces.push(p)
+}
+
+priv fn yarn(t: f32) -> f32 {
+    let dist = std.f32.abs(t-std.f32.floor(t)-0.5)
+    let check = 0.37*deluge.ease((dist-0.09)*22.0)*(1.0-deluge.ease((dist-0.32)*28.0))
+    let pin = 0.51*(1.0-deluge.ease(std.f32.abs(dist-0.42)*32.0))
+    check+pin
+}
+
+priv fn fabric(p: Piece,q: V3,n: V3) -> V3 {
+    if p.pitch <= 0.0 { return p.colour }
+    let x = q.x/p.pitch
+    let y = q.y/p.pitch
+    let z = q.z/p.pitch
+    let a = yarn(x+0.35)
+    let b = yarn(y)
+    let c = yarn(z+0.16)
+    let facing = (b+c)*n.x*n.x+(c+a)*n.y*n.y+(a+b)*n.z*n.z
+    return p.colour.mix(p.thread,saturate(facing))
+}
+
+priv fn turn(d: V3,c: f32,s: f32) -> V3 {
+    v3(c*d.x+s*d.y,c*d.y-s*d.x,d.z)
+}
+
+priv fn lean(d: V3,c: f32,s: f32) -> V3 {
+    v3(c*d.x-s*d.z,d.y,s*d.x+c*d.z)
+}
+
+priv fn inner(q: V3,h: V3,r: f32) -> V3 {
+    v3(q.x-deluge.cap(q.x,r-h.x,h.x-r),q.y-deluge.cap(q.y,r-h.y,h.y-r),q.z-deluge.cap(q.z,r-h.z,h.z-r))
+}
+
+/// The signed distance to a rounded corner is a lower bound on the
+/// remaining path. Interior rays beginning in the room use the first hit.
+pub fn Instance.closest(group: Instance,r: Ray,end: f32) -> Background {
+    let result = Background { t:end }
+    if group.pieces.is_empty() { return result }
+    let local = ray(group.pivot.add(turn(r.origin.sub(group.pivot),group.cos,group.sin)),turn(r.direction,group.cos,group.sin))
+    let (entry,exit) = local.interval(group.lo,group.hi)
+    if entry > exit || entry >= end || exit <= 0.0 { return result }
+    for p in group.pieces {
+        let local_ray = ray(lean(local.origin.sub(p.center),p.cos,p.sin),lean(local.direction,p.cos,p.sin))
+        let (t,limit) = local_ray.interval(p.half.scale(-1.0),p.half)
+        if t < 0.00001 || t >= result.t || t > limit { continue }
+        for i in 0..10u64 {
+            let q = local_ray.at(t)
+            let v = inner(q,p.half,p.radius)
+            let gap = std.f32.sqrt(v.dot(v))-p.radius
+            if gap < 0.00018 {
+                let n = v.unit()
+                let world = turn(lean(n,p.cos,-p.sin),group.cos,-group.sin)
+                let diffuse = group.ambient+0.86*saturate(world.dot(group.key))
+                let edge = 1.0-saturate(-r.direction.dot(world))
+                let rim = 0.032*edge*edge*edge*saturate(world.z+0.16)
+                let c = fabric(p,q,n).scale(diffuse).mad(ONE,rim)
+                result = Background { t,id:1,color:c }
+                break
+            }
+            t += gap
+            if t > limit || t > result.t { break }
+        }
+    }
+    result
+}

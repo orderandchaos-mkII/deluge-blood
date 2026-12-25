@@ -1,0 +1,21 @@
+namespace optics
+
+test "the nearest surface follows a rotating piece while the original location clears" {
+    let object = Instance.new(v3(0.0,0.0,0.0),1.5707963)
+    object.add(Piece { center:v3(0.5,0.0,0.5),half:v3(0.2,0.1,0.1),
+        radius:0.03,colour:rgb8(100,50,15) })
+    let straight = ray(v3(0.0,1.5,0.5),v3(0.0,-1.0,0.0))
+    let old = ray(v3(0.5,1.5,0.5),v3(0.0,-1.0,0.0))
+    let hit = object.closest(straight,2.0)
+    assert hit.id == 1 && std.f32.abs(hit.t-0.80) < 0.001
+    assert hit.color.x > hit.color.z
+    assert object.closest(straight,0.65).id == 0
+    assert object.closest(old,2.0).id == 0
+}
+
+test "a rounded corner admits rays which miss the solid part of the box" {
+    let object = Instance.new(ZERO,0.0)
+    object.add(Piece { center:ZERO,half:v3(0.5,0.5,0.5),radius:0.2,colour:ONE })
+    let r = ray(v3(0.49,2.0,0.49),v3(0.0,-1.0,0.0))
+    assert object.closest(r,10.0).id == 0
+}

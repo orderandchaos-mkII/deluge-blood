@@ -4,7 +4,7 @@ namespace elevator
 /// as the solver obstacles. Only connected faces share texture space.
 pub fn receivers() -> deluge.Walls {
     let walls = deluge.Walls {}
-    walls.add(-2.23,0.0,2.23,0.0,.Left,0.47)
+    walls.add(-OFFSET[0],0.0,OFFSET[0],0.0,.Left,0.47)
     for side in [-1.0f32,1.0] {
         let face: deluge.Side = if side < 0.0 { .Right } else { .Left }
         for j in 0..5u64 {
@@ -19,6 +19,80 @@ pub fn receivers() -> deluge.Walls {
     walls
 }
 
+// Jets glancing off the inner edge of a return shed drops back into the
+// empty bay. Resolve subsequent gravity, reabsorption and contact in Spray.
+priv fn ricochet(mut spray: deluge.Spray,film: deluge.Film,count: u64) {
+    for i in 0..count {
+        let hit = film.hits()[i]
+        let face = film.walls.panels[hit.panel]
+        let u = hit.u-face.u
+        if hit.panel != 2 && hit.panel != 11 && hit.panel != 3 && hit.panel != 12 { continue }
+        let end = hit.panel == 2 || hit.panel == 11
+        if (end && u < 0.73) || (!end && u > 0.22) || hit.z < 0.68 || hit.z > 2.10 { continue }
+        let speed = std.f32.sqrt(hit.normal*hit.normal+hit.along*hit.along+hit.up*hit.up)
+        if speed < 3.8 { continue }
+        let sign = if hit.panel > 9 { 1.0f32 } else { -1.0f32 }
+        let seed = deluge.advance(hit.id*383+29)
+        let weight = if end { 0.033f32 } else { 0.12f32 }
+        if sign > 0.0 { weight *= 2.48 }
+        let density = film.grid.h/0.04
+        if deluge.uniform(seed) > weight*density*density { continue }
+        seed = deluge.advance(seed)
+        let vx = -sign*(0.015+1.08*deluge.uniform(seed))
+        seed = deluge.advance(seed)
+        let vy = -speed*(0.82+0.34*deluge.uniform(seed))
+        seed = deluge.advance(seed)
+        let vz = speed*(0.25+0.49*deluge.uniform(seed))
+        seed = deluge.advance(seed)
+        let radius = 0.0019+0.0093*deluge.uniform(seed)
+        let x = face.x+u*face.tx-sign*0.036
+        let y = face.y+u*face.ty-0.038
+        spray.emit(deluge.Particle { x,y,z:hit.z,vx,vy,vz },radius)
+    }
+}
+
+// A fraction of the splash at the inside corner stays on the plaster.
+// Launch thin streams from actual contacts. A second family forms the
+// trailing filaments beneath larger airborne drops that hit the back wall.
+priv fn adhesion(mut film: deluge.Film,primary: u64) {
+    let count = film.hits().len()
+    for i in 0..count {
+        let hit = film.hits()[i]
+        if hit.z < 0.44 { continue }
+        let seed = deluge.advance(hit.id*8039+779)
+        let draw = deluge.uniform(seed)
+        seed = deluge.advance(seed)
+        let amount = deluge.uniform(seed)
+        if i >= primary {
+            if hit.scale < 0.009 || hit.normal < 1.1 || draw > 0.71 { continue }
+            film.streaks.push(deluge.Rivulet { panel:hit.panel,u:hit.u,z:hit.z,
+                du:0.025*hit.along,dz:-0.5-amount*0.76,width:0.0025+hit.scale*0.145,load:0.52*amount+0.21 })
+            continue
+        }
+        if hit.panel != 2 && hit.panel != 11 && hit.panel != 3 && hit.panel != 12 { continue }
+        let end = hit.panel == 2 || hit.panel == 11
+        let p = if end { hit.panel+1 } else { hit.panel }
+        let panel = film.walls.panels[p]
+        let offset = hit.u-panel.u
+        if offset < -0.16 || offset > 0.38 || hit.up < 0.60 || hit.normal < 0.67 { continue }
+        let speed = std.f32.sqrt(hit.up*hit.up+hit.normal*hit.normal+hit.along*hit.along)
+        let density = film.grid.h/0.04
+        let selection = if p == 12 { 0.071f32 } else { 0.018f32 }
+        if speed < 2.2 || draw > density*density*selection { continue }
+        seed = deluge.advance(seed)
+        let u = panel.u+std.num.max(0.004f32,offset)+0.206*amount*amount
+        let along = deluge.uniform(seed)*speed*0.48
+        seed = deluge.advance(seed)
+        let gain = deluge.uniform(seed)
+        let up = std.num.min(3.96f32,0.21*speed+0.62*hit.up)*(0.55+0.48*gain)
+        let width = 0.013+0.021*gain
+        film.streaks.push(deluge.Rivulet { u,z:hit.z,du:along,dz:up,width,load:0.38,panel:p })
+        if hit.normal > 1.4 {
+            film.streaks.push(deluge.Rivulet { u,z:hit.z,du:along*1.52,dz:-0.78*hit.normal,width:width*1.02,load:0.42,panel:p })
+        }
+    }
+}
+
 pub fn coat(folder: str, frames: u64, ppm: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     assert ppm >= 32 && ppm <= 1080
     let clock = std.time.Timer.start()
@@ -27,10 +101,13 @@ pub fn coat(folder: str, frames: u64, ppm: u64) needs { std.sys.Fs, std.sys.Cloc
     let solid = g.boundary()
     build_set(g,mut solid)
     let film = deluge.Film.new(g,receivers(),3.65,ppm.to_f32())
+    film.footprint = 0.39
+    film.smear = 0.012
+    let seat = chair()
     let density = 0.018/g.h
     let stride = std.num.max(1u64,std.f32.round(560.0*density*density*density).to_u64())
     let spray = deluge.Spray.new(g,deluge.SprayOptions {
-        stride, jitter:0.48, source:.Some(deluge.bounds(0.0,3.0,1.85,4.48,5.87,3.43)) })
+        stride, gravity:SET_GRAVITY, jitter:0.59, source:.Some(deluge.bounds(0.0,3.0,1.85,4.48,5.87,3.43)) })
     let stats = Vec.new<u8>()
     stats.push_str("frame,primary_impacts,spray_impacts,left_side,right_side,doors,drops_alive,bytes,elapsed_ms\n")
     std.sys.Fs.write_atomic(path_for(folder,1,"wet"),film.pack(spray.drops,prev))?
@@ -39,7 +116,10 @@ pub fn coat(folder: str, frames: u64, ppm: u64) needs { std.sys.Fs, std.sys.Cloc
         if now.time <= prev.time || now.h != prev.h || now.xyz.len() < prev.xyz.len() { fail std.Malformed { at:16 } }
         film.observe(now,prev)
         let total = film.hits().len()
+        seat.angle = read_angle(folder,frame)?
+        seat.raster(g,mut solid)
         spray.step(mut film,solid,now,prev)
+        ricochet(mut spray,film,total)
         let count = film.hits().len()-total
         let left = 0u64
         let right = 0u64
@@ -49,6 +129,8 @@ pub fn coat(folder: str, frames: u64, ppm: u64) needs { std.sys.Fs, std.sys.Cloc
             else if hit.panel <= 9 { left += 1 }
             else { right += 1 }
         }
+        adhesion(mut film,total)
+        film.runoff(now.time-prev.time,9.81)
         film.advance(now.time-prev.time)
         let data = film.pack(spray.drops,now)
         std.sys.Fs.write_atomic(path_for(folder,frame,"wet"),data)?

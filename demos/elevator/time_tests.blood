@@ -1,0 +1,47 @@
+namespace elevator
+
+test "screen timing samples the measured hit at exactly 21 seconds in a 24-second cut" {
+    let hit = 134.14209f32
+    assert LENGTH == 576 && FPS == 24 && CONTACT == 504
+    assert sample_position(0,hit) == 1.0
+    assert sample_position(LEAD,hit) == 1.0
+    assert sample_position(CONTACT,hit) == hit
+    assert sample_position(LENGTH-1,hit) < 176.0
+    for n in LEAD+1..LENGTH {
+        let p = sample_position(n,hit)
+        assert sample_position(n-1,hit) < p
+    }
+}
+
+test "the lens gate ignores the floor and picks up a sheet flush against the shield" {
+    let frame = deluge.Frame { h:0.03,time:0.7,number:1,xyz:[] }
+    for j in 0..14u64 {
+        for i in 0..22u64 {
+            for r in 0..4u64 {
+                frame.xyz.push((i.to_f32()-10.0)*0.015)
+                frame.xyz.push(DISTANCE-GUARD-0.015*r.to_f32())
+                frame.xyz.push((0.5+j.to_f32())*0.015)
+            }
+        }
+    }
+    assert covered(frame,2.14)? == 0.0
+    for j in 0..frame.xyz.len()/3 { frame.xyz[3*j+2] += 0.494 }
+    assert covered(frame,2.14)? > 0.90
+}
+
+test "a hidden bay connects to the corridor and the chair rotates towards the aisle" {
+    let g = domain(0.06)
+    let mask = g.boundary()
+    build_set(g,mut mask)
+    assert mask[g.cell(2.34,0.72,0.50)] == 0
+    assert mask[g.cell(2.34,1.46,0.50)] == 1
+    assert mask[g.cell(1.45,1.46,0.50)] == 0
+    let p = chair()
+    let x = 1.40-PEG_X
+    let y = 2.55-PEG_Y
+    let c = std.f32.cos(p.lower)
+    let s = std.f32.sin(p.lower)
+    let (u,_) = optics.project(CAMERA,PEG_X+c*x-s*y,PEG_Y+s*x+c*y,0.50)
+    let (u0,_) = optics.project(CAMERA,1.40,2.55,0.50)
+    assert u0 > 965.0 && u < 875.0
+}

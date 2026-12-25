@@ -1,6 +1,6 @@
 # What changes when the work is expressed in Blood?
 
-This measurement isolates the first data-layout and scheduling revision relative to [ff5414e](https://github.com/orderandchaos-mkII/shinning-elevator-scene-in-blood/tree/ff5414e). Both builds use Blood 0.0.22 at `--opt 3` on the same Apple arm64 machine running macOS 14.6.1. The native pool reported 12 workers. The results describe these two builds and workloads. Later images use more shading and exposure samples.
+This measurement isolates the first data-layout and scheduling revision relative to [ff5414e](https://github.com/orderandchaos-mkII/deluge-blood/tree/ff5414e). Both builds use Blood 0.0.22 at `--opt 3` on the same Apple arm64 machine running macOS 14.6.1. The native pool reported 12 workers. The results describe these two builds and workloads. Later images use more shading and exposure samples.
 
 ## Particle transfer
 

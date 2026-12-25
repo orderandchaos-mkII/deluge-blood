@@ -55,3 +55,53 @@ test "drainage conserves mobile fluid in an interior band" {
     assert std.f32.abs(mass-2.0) < 0.00001
     assert film[32+31*64] > 0.0
 }
+test "a sliding contact wets the traversed path while a dry neighbour stays clean" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let walls = Walls {}
+    walls.add(0.0,0.6,0.0,0.0,.Left,0.2)
+    let film = Film.new(g,walls,1.0,160.0)
+    film.smear = 0.8
+    let a = Frame { h:g.h,number:1,time:0.01,xyz:[0.07,0.3,0.30] }
+    let b = Frame { h:g.h,number:2,time:0.03,xyz:[0.016,0.3,0.32] }
+    let c = Frame { h:g.h,number:3,time:0.08,xyz:[0.013,0.3,0.88] }
+    film.observe(b,a)
+    film.advance(0.02)
+    film.observe(c,b)
+    assert film.hits().is_empty()
+    film.advance(0.05)
+    let wet = unpack_wet(film.pack([],c))?
+    assert wet.coating.sample(0.5,0.60) > 0.2
+    assert wet.coating.sample(0.75,0.60) == 0.0
+}
+
+test "an upward rivulet slows then drains and leaves retained pigment" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let walls = Walls {}
+    walls.add(-0.5,0.0,0.5,0.0,.Left,0.2)
+    let film = Film.new(g,walls,1.0,125.0)
+    film.streaks.push(Rivulet { u:0.60,z:0.41,du:0.05,dz:1.8,width:0.035,load:0.61,panel:0 })
+    for k in 0..17u64 {
+        film.runoff(0.01,9.81)
+        film.advance(0.01)
+    }
+    assert film.streaks.len() == 1 && film.streaks[0].z > 0.53
+    for k in 0..36u64 {
+        film.runoff(0.01,9.81)
+        film.advance(0.01)
+    }
+    assert film.streaks[0].z < 0.41
+    let frame = Frame { h:g.h,number:1,time:0.53,xyz:[] }
+    let wet = unpack_wet(film.pack([],frame))?
+    assert wet.coating.sample(0.602,0.51) > 0.2
+}
+
+test "secondary emitters use persistent IDs even after a drop is removed" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let s = Spray.new(g,SprayOptions {})
+    let p = Particle { x:0.2,y:0.4,z:0.5 }
+    s.emit(p,0.001)
+    let id = s.drops[0].id
+    s.drops.clear()
+    s.emit(p,0.001)
+    assert s.drops[0].id > id
+}

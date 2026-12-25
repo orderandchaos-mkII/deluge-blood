@@ -1,0 +1,104 @@
+namespace elevator
+
+/// Repository file names count from 1. The timeline starts at exposure 0.
+pub fn sample_position(n: u64,cue: f32) -> f32 {
+    assert cue > 1.0 && n < LENGTH
+    if n <= LEAD { return 1.0 }
+    let t = (n-LEAD).to_f32()/(CONTACT-LEAD).to_f32()
+    1.0+t*(cue-1.0)
+}
+
+pub fn surface(k: f32) -> deluge.SurfaceOptions {
+    deluge.SurfaceOptions { floor:true,samples_per_cell:k,radius:1.17,centering:0.55,level:0.419 }
+}
+
+// Coverage of the optical gate by the first up-rush along the camera
+// shield. Use the same world lattice and density threshold as the exposure.
+// The bounded crop keeps the neighbourhood of every sampled ray.
+pub fn covered(frame: deluge.Frame,k: f32) -> f32 fails { std.Malformed } {
+    let near = Vec.new<f32>()
+    let end = GUARD+0.088f32
+    let pad = 5.0*frame.h
+    let span = end*0.70+pad
+    let z0 = CAMERA.height-0.28*end-pad
+    let z1 = CAMERA.height+0.44*end+pad
+    for i in 0..frame.xyz.len()/3 {
+        let y = frame.xyz[i*3+1]
+        if y < DISTANCE-end-pad { continue }
+        let x = frame.xyz[i*3]
+        let z = frame.xyz[i*3+2]
+        if std.f32.abs(x) > span || z < z0 || z > z1 { continue }
+        near.push(x)
+        near.push(y)
+        near.push(z)
+    }
+    if near.len() < 6 { return 0.0 }
+    let .Ok(field) = try deluge.reconstruct(near,frame.h,surface(k)) else { fail std.Malformed { at:12 } }
+    let v = optics.Volume.new(field)
+    let origin = optics.v3(0.0,DISTANCE,CAMERA.height)
+    let hit = 0u64
+    for j in 0..54u64 {
+        let b = (CAMERA.cy-(j.to_f32()+0.5)*12.0)/CAMERA.focal
+        for i in 0..96u64 {
+            let a = ((i.to_f32()+0.5)*12.0-CAMERA.cx)/CAMERA.focal
+            let dir = optics.v3(a,-1.0,b).unit()
+            let r = optics.ray(origin,dir)
+            if v.intersect(r,0.00001,-end/dir.y).is_some() { hit += 1 }
+        }
+    }
+    hit.to_f32()/5184.0
+}
+
+pub const MIN_COVER: f32 = 0.012
+
+/// Locate the first coherent strike. Testing an area instead of a single
+/// extremal marker excludes disconnected beads and the low floor wave.
+pub fn calibrate(folder: str,frames: u64,k: f32) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let previous = read_frame(folder,1)?
+    let cue = 0.0f32
+    let report = Vec.new<u8>()
+    report.push_str("sample,time_s,near_fraction\n")
+    for index in 2..=frames {
+        let now = read_frame(folder,index)?
+        let area = covered(now,k)?
+        report.push_str("$index,${now.time},$area\n")
+        if cue == 0.0 && area >= MIN_COVER {
+            let lo = 0.0f32
+            let hi = 1.0f32
+            for _ in 0..11u64 {
+                let mid = (lo+hi)*0.5
+                let trial = deluge.sample_inlet(previous,now,mid)?
+                if covered(trial,k)? >= MIN_COVER { hi = mid } else { lo = mid }
+            }
+            cue = (index-1).to_f32()+hi
+        }
+        if cue > 0.0 && index.to_f32() > cue+9.0 { break }
+        previous = now
+    }
+    std.sys.Fs.write_atomic("$folder/guard.csv",report)?
+    if cue == 0.0 || sample_position(LENGTH-1,cue) > frames.to_f32() {
+        std.sys.Stdio.write_out("The take needs more simulated states to include the lens impact and the tail.\n")?
+        fail std.Malformed { at:frames }
+    }
+    let bytes = Vec.new<u8>()
+    bytes.push_str("$cue")
+    std.sys.Fs.write_atomic("$folder/cue.txt",bytes)?
+    let timeline = Vec.new<u8>()
+    timeline.push_str("exposure,screen_seconds,sample,simulation_seconds,chair_rad\n")
+    for n in 0..LENGTH {
+        let position = sample_position(n,cue)
+        let first = position.to_u64()
+        let fraction = position-first.to_f32()
+        let angle = read_angle(folder,first)?
+        if fraction > 0.0 { angle = std.f32.lerp(angle,read_angle(folder,first+1)?,fraction) }
+        timeline.push_str("$n,${n.to_f32()/FPS.to_f32()},$position,${position/RATE.to_f32()},$angle\n")
+    }
+    std.sys.Fs.write_atomic("$folder/timeline.csv",timeline)?
+    std.sys.Stdio.write_out("Lens contact at sample $cue on exposure $CONTACT. Last sample ${sample_position(LENGTH-1,cue)}.\n")?
+}
+
+pub fn read_cue(folder: str) -> f32 needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let cue = std.num.parse_f32_bytes(std.sys.Fs.read("$folder/cue.txt")?)?
+    if !(cue > 1.0 && cue <= 216.0) { fail std.Malformed { at:0 } }
+    cue
+}

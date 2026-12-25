@@ -1,0 +1,171 @@
+// Partitioned pressure coupling for a compound solid on a vertical pivot.
+// Generalized velocity has a single coordinate. Positive angles turn +x to +y.
+namespace deluge
+
+@derive(Copy)
+pub struct MovingFace {
+    pub dof: u64
+    pub fluid: u64
+    pub speed: f32
+    pub arm: f32
+}
+
+pub struct Pivot {
+    pub x: f32
+    pub y: f32
+    pub pieces: Vec<Box3> = []
+    pub angle: f32 = 0.0
+    pub omega: f32 = 0.0
+    pub inertia: f32 = 1.0
+    pub damping: f32 = 0.0
+    pub friction: f32 = 0.0
+    pub density: f32 = 1000.0
+    pub lower: f32 = -3.141593
+    pub upper: f32 = 3.141593
+    pub max_speed: f32 = 6.0
+    pub last_impulse: f32 = 0.0
+    priv marked: Vec<u32> = []
+}
+
+pub fn Pivot.new(x: f32,y: f32,inertia: f32) -> Pivot {
+    assert inertia > 0.0
+    Pivot { x,y,inertia }
+}
+
+priv fn clipped(lo: f32,hi: f32,count: u64) -> (u64,u64) {
+    (cap(std.f32.floor(lo),2.0,(count-2).to_f32()).to_u64(),
+     cap(std.f32.ceil(hi),2.0,(count-2).to_f32()).to_u64())
+}
+
+/// Update a moving mask without erasing any static cells. Clear only cells
+/// this instance marked at its previous pose. Box coordinates are at rest.
+pub fn Pivot.raster(mut body: Pivot,g: Grid,mut solid: [u8]) {
+    assert solid.len() == g.size
+    for m in body.marked { solid[m.to_u64()] = 0 }
+    body.marked.clear()
+    let c = std.f32.cos(body.angle)
+    let s = std.f32.sin(body.angle)
+    let h = g.h
+    let half = g.nx.to_f32()*0.5
+    for b in body.pieces {
+        let x = body.x+c*(b.x-body.x)-s*(b.y-body.y)
+        let y = body.y+s*(b.x-body.x)+c*(b.y-body.y)
+        let dx = 0.5*(std.f32.abs(c)*b.width+std.f32.abs(s)*b.depth)
+        let dy = 0.5*(std.f32.abs(s)*b.width+std.f32.abs(c)*b.depth)
+        let (x0,x1) = clipped(half+(x-dx)/h,half+(x+dx)/h,g.nx)
+        let (y0,y1) = clipped(2.0+(y-dy)/h,2.0+(y+dy)/h,g.ny)
+        let (z0,z1) = clipped(2.0+(b.z-b.height*0.5)/h,2.0+(b.z+b.height*0.5)/h,g.nz)
+        for j in y0..y1 {
+            let ry = (j.to_f32()-1.5)*h-y
+            for i in x0..x1 {
+                let rx = (i.to_f32()+0.5-half)*h-x
+                if std.f32.abs(c*rx+s*ry) > 0.5*b.width || std.f32.abs(c*ry-s*rx) > 0.5*b.depth { continue }
+                for k in z0..z1 {
+                    if std.f32.abs((k.to_f32()-1.5)*h-b.z) > b.height*0.5 { continue }
+                    let q = g.slab*k+g.nx*j+i
+                    if solid[q] == 0 {
+                        solid[q] = 1
+                        body.marked.push(q.to_u32())
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_face(mut out: Vec<MovingFace>,solid: [u8],cell: u64,axis: u64,stride: u64,angular: f32,lever: f32) {
+    if solid[cell-stride] == 0 {
+        out.push(MovingFace { dof:3*cell+axis,fluid:cell-stride,speed:angular*lever,arm:lever })
+    }
+    if solid[cell+stride] == 0 {
+        out.push(MovingFace { dof:3*(cell+stride)+axis,fluid:cell+stride,speed:angular*lever,arm:-lever })
+    }
+}
+
+/// Move a marker swept by a voxel transition to the nearest open face.
+/// The solid moves by much less than one cell between calls.
+priv fn evacuate(mut p: Particle,grid: Grid,solid: [u8],q: u64,px: f32,py: f32,omega: f32) {
+    let (x,y,z) = grid.center(q)
+    let sx = if p.x < x { -1.0f32 } else { 1.0f32 }
+    let sy = if p.y < y { -1.0f32 } else { 1.0f32 }
+    let sz = if p.z < z { -1.0f32 } else { 1.0f32 }
+    let h = grid.h
+    for range in 1..5u64 {
+        let r = (range.to_f32()-0.475)*h
+        for sign in [1.0f32,-1.0] {
+            let a = sx*sign
+            let b = sy*sign
+            let d = sz*sign
+            let ix = x+r*a
+            let iy = y+r*b
+            let iz = z+r*d
+            if std.f32.abs(ix) < 0.5*h*(grid.nx-4).to_f32() && solid[grid.cell(ix,y,z)] == 0 {
+                p.x = ix
+                let v = -omega*(p.y-py)
+                if a*(p.vx-v) < 0.0 { p.vx = v }
+                return
+            }
+            if iy > 0.0 && iy < h*(grid.ny-4).to_f32() && solid[grid.cell(x,iy,z)] == 0 {
+                p.y = iy
+                let v = omega*(p.x-px)
+                if b*(p.vy-v) < 0.0 { p.vy = v }
+                return
+            }
+            if iz > 0.0 && iz < h*(grid.nz-4).to_f32() && solid[grid.cell(x,y,iz)] == 0 {
+                p.z = iz
+                if d*p.vz < 0.0 { p.vz = 0.0 }
+                return
+            }
+        }
+    }
+}
+
+/// Call immediately before the pressure step. This single-body convenience
+/// API owns the solver's moving face list.
+pub fn Pivot.place(mut body: Pivot,mut sim: Solver) {
+    let g = sim.grid
+    body.raster(g,mut sim.solid)
+    sim.moving.clear()
+    let near_x = 1.0e7f32
+    let far_x = -1.0e7f32
+    let near_y = 1.0e7f32
+    let far_y = -1.0e7f32
+    for m in body.marked {
+        let q = m.to_u64()
+        let (x,y,_) = g.center(q)
+        near_x = std.num.min(near_x,x-g.h)
+        far_x = std.num.max(far_x,x+g.h)
+        near_y = std.num.min(near_y,y-g.h)
+        far_y = std.num.max(far_y,y+g.h)
+        emit_face(mut sim.moving,sim.solid,q,0,1,body.omega,body.y-y)
+        emit_face(mut sim.moving,sim.solid,q,1,g.nx,body.omega,x-body.x)
+    }
+    if body.angle == 0.0 && body.omega == 0.0 { return }
+    for p in mut sim.particles {
+        if p.x < near_x || p.x > far_x || p.y < near_y || p.y > far_y { continue }
+        let q = g.cell(p.x,p.y,p.z)
+        if sim.solid[q] != 0 { evacuate(mut p,g,sim.solid,q,body.x,body.y,body.omega) }
+    }
+}
+
+/// q = dt p / (rho h). Integrating pressure on one square grid face
+/// gives the normal impulse rho h³ q. A signed moment arm turns this
+/// into angular impulse. Floor drag and stops are external constraints.
+pub fn Pivot.advance(mut body: Pivot,sim: Solver,dt: f32) {
+    assert dt > 0.0 && body.inertia > 0.0 && body.damping >= 0.0 && body.friction >= 0.0 && body.lower < body.upper
+    let impulse: f64 = 0.0
+    if sim.wet > 0 {
+        for face in sim.moving { impulse += (sim.pressure[face.fluid]*face.arm).to_f64() }
+    }
+    let h = sim.grid.h
+    body.last_impulse = impulse.to_f32()*body.density*h*h*h
+    let v = body.omega*body.inertia+body.last_impulse
+    let drag = dt*body.friction
+    let net = if v < 0.0 { std.num.min(v+drag,0.0f32) } else { std.num.max(v-drag,0.0f32) }
+    body.omega = cap(net/(body.inertia+dt*body.damping),-body.max_speed,body.max_speed)
+    body.angle += dt*body.omega
+    if body.angle < body.lower { body.angle = body.lower
+        body.omega = 0.0 }
+    if body.angle > body.upper { body.angle = body.upper
+        body.omega = 0.0 }
+}

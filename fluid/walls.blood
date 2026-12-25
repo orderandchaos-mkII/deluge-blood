@@ -74,6 +74,19 @@ priv fn proximity(g: Grid, panels: [Panel]) -> Vec<u8> {
     mask
 }
 
+/// A thin filament attached to a panel. Height and velocity are resolved in
+/// metres, in the same tangent and vertical basis as the impact.
+@derive(Copy)
+pub struct Rivulet {
+    pub u: f32
+    pub z: f32
+    pub du: f32
+    pub dz: f32
+    pub width: f32
+    pub load: f32
+    pub panel: u64
+}
+
 priv struct Batch {
     events: Vec<Impact> = []
 }
@@ -88,10 +101,13 @@ pub struct Film {
     pub ceiling: f32
     pub ppm: f32
     pub base: f32
+    pub footprint: f32 = 1.0
+    pub smear: f32 = 0.0
     pub pixels: Vec<u8>
     priv mobile: Vec<f32>
     priv scratch: Vec<f32>
     priv stain: Vec<f32>
+    pub streaks: Vec<Rivulet> = []
     priv recent: Vec<Batch>
     priv cursor: u64 = 0
     priv touched: Vec<u32> = []
@@ -127,6 +143,7 @@ pub fn Film.observe(mut f: Film, now: Frame, previous: Frame) {
     assert now.h == f.grid.h && previous.h == now.h && now.time > previous.time
     let g = f.grid
     let h = g.h
+    assert f.footprint > 0.0
     let rate = 1.0/(now.time-previous.time)
     let size = std.num.min(previous.xyz.len(),now.xyz.len())/3
     if size > f.touched.len() {
@@ -152,18 +169,57 @@ pub fn Film.observe(mut f: Film, now: Frame, previous: Frame) {
             let along = w.along(x,y)
             if along < -0.25*h || along > w.length+0.25*h { continue }
             let label = (id+1).to_u32()
-            if f.touched[a] == label { contact = label
-                continue }
+            if f.touched[a] == label {
+                contact = label
+                if f.smear > 0.0 && std.f32.abs(w.ty) > 0.5 && z-previous.xyz[i+2] > 0.38*std.f32.abs(w.along(x,y)-w.along(previous.xyz[i],previous.xyz[i+1])) {
+                    // Resolve the path on the wall between observations. Mobile
+                    // pigment can accumulate without inventing a new impact.
+                    let u0 = w.u+w.along(previous.xyz[i],previous.xyz[i+1])
+                    let u1 = w.u+along
+                    let z0 = previous.xyz[i+2]
+                    let fade = 1.0-ease(d/h)
+                    let scale = h*f.footprint
+                    trail(mut f.mobile,f.width,f.height,f.ppm,f.base,u0,z0,u1,z,scale,f.smear*fade)
+                }
+                continue
+            }
             let normal = -vx*w.nx-vy*w.ny
             if normal < 0.018 { continue }
             let hit = Impact { u:w.u+along,z,normal,along:vx*w.tx+vy*w.ty,
-                up:(z-previous.xyz[i+2])*rate,id:a,panel:id,scale:h }
+                up:(z-previous.xyz[i+2])*rate,id:a,panel:id,scale:h*f.footprint }
             f.deposit(hit)
             contact = label
             break
         }
         f.touched[a] = contact
     }
+}
+
+/// Advance inertial wall runoff before the low-speed finite volume pass.
+/// Strong transversal friction redirects thin fingers towards the floor.
+/// Terminate at panel boundaries so they cannot cross empty atlas space.
+pub fn Film.runoff(mut f: Film,dt: f32,gravity: f32) {
+    assert dt > 0.0 && gravity >= 0.0
+    let size = 0u64
+    for index in 0..f.streaks.len() {
+        let s = f.streaks[index]
+        let w = f.walls.panels[s.panel]
+        let du = s.du/(1.0+20.0*dt)
+        let dz = (s.dz-dt*gravity)/(1.0+dt*(if s.dz > 0.0 { 1.32f32 } else { 9.1f32 }))
+        let u = cap(s.u+(du+s.du)*(0.5*dt),w.u,w.u+w.length)
+        let z = cap(s.z+(dz+s.dz)*(0.5*dt),0.0,f.ceiling)
+        trail(mut f.mobile,f.width,f.height,f.ppm,f.base,s.u,s.z,u,z,s.width,s.load)
+        s.u = u
+        s.z = z
+        s.du = du
+        s.dz = dz
+        s.load /= 1.0+dt*2.43
+        if u > w.u && u < w.u+w.length && z > 0.0 && z < f.ceiling && s.load > 0.032 {
+            f.streaks[size] = s
+            size += 1
+        }
+    }
+    f.streaks.truncate(size)
 }
 
 /// Spread each new footprint over four exposures. Subcycle downhill flow
@@ -203,6 +259,22 @@ priv fn dab(mut film: [f32], nx: u64, ny: u64, x: f32, y: f32, radius: f32, ux: 
                 film[k] = cap(film[k] + amount * d * (2.0 - d), 0.0, 2.16)
             }
         }
+    }
+}
+
+// Subdivide in surface coordinates so even a fast upstroke leaves an
+// unbroken mark. A stationary particle transfers no sliding pigment.
+priv fn trail(mut film: [f32],nx: u64,ny: u64,ppm: f32,base: f32,ax: f32,az: f32,bx: f32,bz: f32,width: f32,load: f32) {
+    let dx = bx-ax
+    let dz = bz-az
+    let length = std.f32.sqrt(dx*dx+dz*dz)
+    if length < 0.00001 || load <= 0.0 { return }
+    let r = std.num.max(0.92f32,ppm*width*0.57)
+    let count = std.num.max(1u64,std.f32.ceil(length*ppm/r).to_u64())
+    let weight = load*length/(count.to_f32()*width)
+    for j in 0..count {
+        let t = (j.to_f32()+0.5)/count.to_f32()
+        dab(mut film,nx,ny,(ax+t*dx)*ppm,(az+t*dz+base)*ppm,r,dx/length,dz/length,1.43,weight)
     }
 }
 

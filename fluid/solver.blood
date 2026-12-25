@@ -25,6 +25,7 @@ pub struct Solver {
     pub particles: Vec<Particle>
     pub inlet: Vec<f32>
     pub solid: Vec<u8>
+    pub moving: Vec<MovingFace> = []
     pub pressure: Vec<f32>
     pub velocity: Vec<f32>
     priv gradients: Vec<f32>
@@ -121,6 +122,9 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     }
 
     faces(mut s.velocity,mut s.original,s.mass,s.solid,s.inlet,g.nx,g.slab,dt,cfg.gravity)
+    // The pressure stencil sees the current boundary flux in exactly
+    // the same units as the velocities deposited by the markers.
+    for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
     if cfg.viscosity > 0.0 {
         if s.diffusion.len() != s.velocity.len() { s.diffusion = Vec.filled<f32>(s.velocity.len(),0.0) }

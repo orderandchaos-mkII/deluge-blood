@@ -1,9 +1,9 @@
 namespace elevator
 
 pub fn practical() -> optics.Liquid {
-    optics.Liquid { ior:1.346, extinction:optics.v3(20.4,127.0,148.0),
-        haze:optics.v3(0.865,0.62,0.56),
-        return_color:optics.v3(0.0215,0.00098,0.00125),roughness:0.139,interfaces:9 }
+    optics.Liquid { ior:1.346, extinction:optics.v3(22.7,93.0,117.0),
+        haze:optics.v3(0.741,0.642,0.591),
+        return_color:optics.v3(0.0136,0.00163,0.00129),roughness:0.165,interfaces:9 }
 }
 
 priv fn source(env: optics.Environment, u: f32, v: f32, end_u: f32, end_v: f32, s: f32, color: optics.V3) -> optics.Object {
@@ -44,19 +44,19 @@ pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
     scene.objects.push(source(scene,611.0,175.0,673.0,489.0,0.016,vermilion))
     if t > 0.0 {
         let width = 148.0*gate_width(t)
-        let open = source(scene,403.0,178.0,403.0+width,489.0,0.020,optics.rgb8(17,9,10))
+        let open = source(scene,403.0,178.0,403.0+width,489.0,0.020,optics.rgb8(15,13,13))
         open.project = false
         open.receiver = false
         scene.objects.push(open)
     }
     scene.cards.push(optics.card(optics.v3(0.0,0.42,1.06),optics.v3(1.89,0.0,0.0),
-        optics.v3(0.0,0.0,0.79),optics.v3(1.30,1.46,1.60),0.96))
+        optics.v3(0.0,0.0,0.79),optics.v3(0.89,0.98,1.10),0.96))
     scene.cards.push(optics.card(optics.v3(0.0,1.12,3.67),optics.v3(1.18,0.0,0.0),
-        optics.v3(0.0,0.85,0.0),optics.v3(2.9,2.7,2.35),0.47))
+        optics.v3(0.0,0.85,0.0),optics.v3(1.72,1.64,1.56),0.47))
     scene.cards.push(optics.card(optics.v3(-0.35,5.63,2.74),optics.v3(1.42,0.0,0.0),
-        optics.v3(0.0,0.53,0.74),optics.v3(2.35,2.29,2.20),0.73))
+        optics.v3(0.0,0.53,0.74),optics.v3(1.72,1.68,1.56),0.73))
     scene.cards.push(optics.card(optics.v3(1.62,2.64,3.34),optics.v3(0.0,0.9,0.0),
-        optics.v3(-0.53,0.0,0.48),optics.v3(2.46,2.68,2.89),0.64))
+        optics.v3(-0.53,0.0,0.48),optics.v3(1.8,1.91,2.02),0.64))
     scene
 }
 
@@ -66,23 +66,45 @@ pub fn load_projection(path: str) -> optics.Projection needs { std.sys.Fs } fail
     }
     let img = optics.png_decode(std.sys.Fs.read(path)?)?
     let ratio = std.num.min(1.0f32,(img.width.to_f32()*0.5625-6.0)/img.height.to_f32())
-    optics.Projection.from_plate(CAMERA,1152.0,648.0,img,1.59,ratio)
+    optics.Projection.from_plate(CAMERA,1152.0,648.0,img,0.87,ratio)
 }
 
-pub fn look(folder: str,index: u64,path: str,width: u64,samples: u64,voxels: f32) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
-    let start = std.time.Timer.start()
-    let frame = read_frame(folder,index)?
-    let plate = load_projection("reference/01.png")?
-    let env = room(frame.time,plate)
-    let drops = Vec.new<deluge.Droplet>()
-    let wet_path = path_for(folder,index,"wet")
-    if std.sys.Fs.exists(wet_path)? {
-        let wet = deluge.unpack_wet(std.sys.Fs.read(wet_path)?)?
-        if wet.h != frame.h || wet.time != frame.time || wet.number != frame.number { fail std.Malformed { at:8 } }
-        drops = wet.drops
-        env.paint = optics.Paint { walls:receivers(),mask:wet.coating }
+priv fn read_wet(folder: str,frame: deluge.Frame) -> deluge.WetFrame needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let path = path_for(folder,frame.number,"wet")
+    if !std.sys.Fs.exists(path)? {
+        return deluge.WetFrame { number:frame.number,h:frame.h,time:frame.time,
+            coating:deluge.Coating {},drops:[] }
     }
-    let .Ok(f) = try deluge.reconstruct_parallel(frame.xyz,frame.h,deluge.SurfaceOptions { floor:true,samples_per_cell:voxels,radius:1.17,centering:0.55,level:0.419 }) else {
+    let wet = deluge.unpack_wet(std.sys.Fs.read(path)?)?
+    if wet.h != frame.h || wet.time != frame.time || wet.number != frame.number { fail std.Malformed { at:8 } }
+    wet
+}
+
+priv fn expose(folder: str,position: f32,path: str,width: u64,samples: u64,voxels: f32,isolated: bool,seed: u64,shutter: f32,move plate: optics.Projection) -> optics.Projection needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks } fails { std.sys.IoError,std.Malformed } {
+    if !(position >= 1.0 && position <= 216.0) || width < 16 || width > 8192 || samples == 0 { fail std.Malformed { at:0 } }
+    let start = std.time.Timer.start()
+    let index = position.to_u64()
+    let fraction = position-index.to_f32()
+    let frame = read_frame(folder,index)?
+    let angle = read_angle(folder,index)?
+    let wet = read_wet(folder,frame)?
+    let drops = wet.drops
+    let map = wet.coating
+    if fraction > 0.0 {
+        let next = read_frame(folder,index+1)?
+        let layer = read_wet(folder,next)?
+        drops = deluge.sample_spray(drops,layer.drops,next.time-frame.time,fraction)?
+        map.blend(layer.coating,fraction)?
+        angle = std.f32.lerp(angle,read_angle(folder,index+1)?,fraction)
+        frame = deluge.sample_inlet(frame,next,fraction)?
+    }
+    let env = room(frame.time,plate)
+    stage_seat(mut env,angle)
+    env.paint = optics.Paint { walls:receivers(),mask:map,
+        pigment:optics.v3(0.048,0.0058,0.0032),attenuation:optics.v3(1.43,3.65,4.05) }
+    if isolated { frame.xyz.clear()
+        drops.clear() }
+    let .Ok(f) = try deluge.reconstruct_parallel(frame.xyz,frame.h,surface(voxels)) else {
         fail std.Malformed { at: 32 }
     }
     std.sys.Stdio.write_out("${frame.xyz.len()/3} points, ${f.nx} × ${f.ny} × ${f.nz} in ${start.elapsed_ms()} ms\n")?
@@ -90,10 +112,32 @@ pub fn look(folder: str,index: u64,path: str,width: u64,samples: u64,voxels: f32
     let volume = optics.Volume.new_parallel(f)
     let light = optics.Irradiance.new(volume.field,optics.ScatterLights { ambient:0.48,top:1.9,rear:2.4,extinction:10.3 })
     let viewer = optics.View { volume,liquid:practical(),scene:env,drops,light }
-    let options = optics.Exposure { width,height:width*9/16,samples,seed:237+index*823,pixel_filter:1.85,aperture_radius:0.0069,shutter:0.65/RATE.to_f32() }
+    let options = optics.Exposure { width,height:width*9/16,samples,seed:237+seed*823,pixel_filter:1.85,aperture_radius:0.0069,shutter:shutter/RATE.to_f32() }
     std.sys.Stdio.write_out("Tracing with ${std.tasks.Tasks.width()} workers after ${start.elapsed_ms()} ms\n")?
     let linear = viewer.expose(options)
     let img = optics.develop(linear,width,options.height)
     std.sys.Fs.write_atomic(path,img.png())?
     std.sys.Stdio.write_out("$path in ${start.elapsed_ms()} ms\n")?
+    viewer.scene.projection
+}
+
+pub fn look(folder: str,position: f32,path: str,width: u64,samples: u64,voxels: f32,isolated: bool) needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks } fails { std.sys.IoError,std.Malformed } {
+    let plate = load_projection("reference/01.png")?
+    let _ = expose(folder,position,path,width,samples,voxels,isolated,position.to_u64(),0.65,plate)?
+}
+
+/// Render a half-open interval of zero-based timeline frames. Preserve the
+/// decoded plate across exposures and use the same seed for a resumed frame.
+pub fn sequence(folder: str,output: str,begin: u64,end: u64,width: u64,samples: u64,k: f32) needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks } fails { std.sys.IoError,std.Malformed } {
+    if begin >= end || end > LENGTH { fail std.Malformed { at:0 } }
+    let cue = read_cue(folder)?
+    let shutter = 0.65*(cue-1.0)/(CONTACT-LEAD).to_f32()
+    std.sys.Fs.make_dir_all(output)?
+    let plate = load_projection("reference/01.png")?
+    for n in begin..end {
+        let p = sample_position(n,cue)
+        let path = path_for(output,n+1,"png")
+        let seed = if n <= LEAD { 0u64 } else { n }
+        plate = expose(folder,p,path,width,samples,k,false,seed,shutter,plate)?
+    }
 }

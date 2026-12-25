@@ -1,5 +1,9 @@
 # Local production media, input archive, baked caches and large renders
 *.flow
+*.pose
+*.wet
+*.wav
+*.mp4
 *.partial
 reference/
 output/

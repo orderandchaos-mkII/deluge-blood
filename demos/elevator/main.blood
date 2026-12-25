@@ -12,16 +12,27 @@ pub fn read_frame(folder: str, index: u64) -> deluge.Frame needs { std.sys.Fs } 
     f
 }
 
+pub fn read_angle(folder: str,index: u64) -> f32 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = path_for(folder,index,"pose")
+    if !std.sys.Fs.exists(path)? { return 0.0 }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() != 4 { fail std.Malformed { at:0 } }
+    let angle = std.f32.from_bits(std.bytes.load_u32_le(bytes,0))
+    if !std.f32.is_finite(angle) { fail std.Malformed { at:0 } }
+    angle
+}
+
 priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     assert mm >= 12 && mm <= 120 && frames > 0 && frames <= 216
     std.sys.Fs.make_dir_all(dest)?
     let g = domain(mm.to_f32()/1000.0)
     let cfg = deluge.Options {
-        transfer: .Flip { fraction: 0.994 }, residual_advection: 0.21, compression: 0.046, floor_drag: 0.078,
+        gravity: SET_GRAVITY, transfer: .Flip { fraction: 0.995 }, residual_advection: 0.245, compression: 0.046, floor_drag: 0.078,
         relative_tolerance: 0.002, absolute_tolerance: 0.000004, max_iterations: 64
     }
-    let sim = deluge.Solver.new(g,g.capacity(8.8),cfg)
+    let sim = deluge.Solver.new(g,g.capacity(11.4),cfg)
     build_set(g,mut sim.solid)
+    let seat = chair()
     let control = Gate {}
     let phase = Vec.filled<f32>(4*g.nx*g.nz,0.0)
     let seed: u64 = 237
@@ -31,9 +42,10 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
     }
     let total = std.time.Timer.start()
     let report = Vec.new<u8>()
-    report.push_str("frame,time_s,markers,volume_m3,water_cells,substeps,speed_m_s,cg_max,final_rms_max,frame_ms\n")
+    report.push_str("frame,time_s,markers,volume_m3,water_cells,substeps,speed_m_s,cg_max,final_rms_max,frame_ms,chair_rad,chair_rad_s,angular_impulse_Nms\n")
     for frame in 1..=frames {
         let start = std.time.Timer.start()
+        let momentum = 0.0f32
         let steps: u64 = 0
         let end = frame.to_f64()/RATE.to_f64()
         let residual: f32 = 0.0
@@ -46,15 +58,21 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
             std.slice.fill(mut sim.inlet,0.0)
             emit(mut sim.particles,mut phase,mut sim.inlet,1+sim.tick*7823,
                              g.nx,g.nz,g.h,sim.time.to_f32()+0.5*dt,dt,control)
+            seat.place(mut sim)
             sim.step_parallel(dt)
+            seat.advance(sim,dt)
+            momentum += seat.last_impulse
             steps += 1
             residual = std.num.max(residual,sim.stats.final_rms)
             iters = std.num.max(iters,sim.stats.iterations)
         }
         let bytes = deluge.pack_frame(sim,frame)
         std.sys.Fs.write_atomic(path_for(dest,frame,"flow"),bytes)?
+        let pose = Vec.new<u8>()
+        pose.push_u32_le(std.f32.to_bits(seat.angle))
+        std.sys.Fs.write_atomic(path_for(dest,frame,"pose"),pose)?
         let ms = start.elapsed_ms()
-        let line = "$frame,${sim.time},${sim.particles.len()},${sim.volume()},${sim.wet},$steps,${sim.speed()},$iters,$residual,$ms\n"
+        let line = "$frame,${sim.time},${sim.particles.len()},${sim.volume()},${sim.wet},$steps,${sim.speed()},$iters,$residual,$ms,${seat.angle},${seat.omega},$momentum\n"
         report.push_str(line)
         std.sys.Stdio.write_out(line)?
         std.sys.Fs.write_atomic("$dest/measurements.csv",report)?
@@ -64,9 +82,19 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let a = std.os.args()
-    if a.len() == 7 && a[0] == "look" {
+    if a.len() == 4 && a[0] == "cue" {
+        calibrate(a[1],std.num.parse_u64(a[2])?,std.num.parse_f32(a[3])?)?
+        return
+    }
+    if a.len() == 8 && a[0] == "sequence" {
         provide { std.tasks.PoolTasks } {
-            look(a[1],std.num.parse_u64(a[2])?,a[3],std.num.parse_u64(a[4])?,std.num.parse_u64(a[5])?,std.num.parse_f32(a[6])?)?
+            sequence(a[1],a[2],std.num.parse_u64(a[3])?,std.num.parse_u64(a[4])?,std.num.parse_u64(a[5])?,std.num.parse_u64(a[6])?,std.num.parse_f32(a[7])?)?
+        }
+        return
+    }
+    if a.len() == 7 && (a[0] == "look" || a[0] == "walls") {
+        provide { std.tasks.PoolTasks } {
+            look(a[1],std.num.parse_f32(a[2])?,a[3],std.num.parse_u64(a[4])?,std.num.parse_u64(a[5])?,std.num.parse_f32(a[6])?,a[0] == "walls")?
         }
         return
     }
@@ -77,6 +105,6 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fa
             bake(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?)?
         }
     } else {
-        std.sys.Stdio.write_out("Deluge  /  elevator\nsimulate DIRECTORY CELL_MM FRAMES\ncoat DIRECTORY FRAMES PIXELS_PER_METRE\nlook DIRECTORY FRAME OUT.png WIDTH SAMPLES VOXELS\n")?
+        std.sys.Stdio.write_out("Deluge  /  elevator\nsimulate DIRECTORY CELL_MM FRAMES\ncoat DIRECTORY FRAMES PIXELS_PER_METRE\ncue DIRECTORY FRAMES VOXELS\nlook|walls DIRECTORY SAMPLE OUT.png WIDTH SAMPLES VOXELS\nsequence DIRECTORY OUTPUT BEGIN END WIDTH SAMPLES VOXELS\n")?
     }
 }

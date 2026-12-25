@@ -55,6 +55,14 @@ pub fn Spray.new(grid: Grid, move options: SprayOptions) -> Spray {
     Spray { grid,options,cells:Vec.filled<u8>(grid.size,0) }
 }
 
+/// Emit a secondary drop with a stable ID, in the same order as automatic
+/// breakup. External emitters are responsible for sampling the free surface.
+pub fn Spray.emit(mut s: Spray,body: Particle,radius: f32) {
+    assert radius > 0.0
+    s.drops.push(Droplet { body,radius,id:s.next_id })
+    s.next_id += 1
+}
+
 priv fn breakup(mut s: Spray, now: Frame, prev: Frame) {
     let opt = s.options
     let stride = opt.stride
@@ -92,8 +100,7 @@ priv fn breakup(mut s: Spray, now: Frame, prev: Frame) {
             let j = uniform(u)
             let radius = opt.small+(opt.large-opt.small)*j*j*j
             let body = Particle { x,y,z,vx:vx+gain*px,vy:vy+gain*py,vz:vz+gain*pz }
-            s.drops.push(Droplet { body,radius,id:s.next_id })
-            s.next_id += 1
+            s.emit(body,radius)
         }
     }
 }

@@ -96,6 +96,7 @@ pub struct Environment {
     pub projection: Projection
     pub objects: Vec<Object> = []
     pub cards: Vec<Card> = []
+    pub instances: Vec<Instance> = []
     pub paint: Paint = Paint {}
 }
 
@@ -133,6 +134,15 @@ pub fn Environment.look(env: Environment,r: Ray,primary: bool) -> Background {
             }
         }
         if obj.receiver { c = env.paint.tint(pos,c) }
+    }
+    for i in 0..env.instances.len() {
+        let hit = env.instances[i].closest(r,t)
+        if hit.id != 0 {
+            t = hit.t
+            id = env.objects.len()+i+1
+            c = hit.color
+            strength = 0.0
+        }
     }
     if !primary {
         for source in env.cards {

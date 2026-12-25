@@ -1,0 +1,92 @@
+// Sample the particle trajectories before surface reconstruction. Bulk
+// frames have append-only marker IDs. Spray IDs survive removal and may
+// differ in the two states, so that phase uses a sorted merge instead.
+namespace deluge
+
+/// Interpolate a stable prefix in world space. New markers enter through
+/// the y=0 pressure inlet in append order. This method is for that specific
+/// boundary condition, and assumes no deletion or reordering of the prefix.
+pub fn sample_inlet(a: Frame,b: Frame,t: f32) -> Frame fails { std.Malformed } {
+    if !(t >= 0.0 && t <= 1.0) || a.h != b.h || b.time <= a.time ||
+       b.xyz.len() < a.xyz.len() || a.xyz.len()%3 != 0 || b.xyz.len()%3 != 0 {
+        fail std.Malformed { at:8 }
+    }
+    let n = a.xyz.len()
+    let created = (b.xyz.len()-n)/3
+    let births = std.num.min(created,(t*created.to_f32()+0.5).to_u64())
+    let xyz = Vec.filled<f32>(n+3*births,0.0)
+    for i in 0..n { xyz[i] = std.f32.lerp(a.xyz[i],b.xyz[i],t) }
+    for j in 0..births {
+        let i = n+3*j
+        let birth = (j.to_f32()+0.5)/created.to_f32()
+        let fraction = if t == 1.0 { 1.0f32 } else { cap((t-birth)/(1.0-birth),0.0,1.0) }
+        xyz[i] = b.xyz[i]
+        xyz[i+1] = b.xyz[i+1]*fraction
+        xyz[i+2] = b.xyz[i+2]
+    }
+    let number = if t == 1.0 { b.number } else { a.number }
+    Frame { xyz,h:a.h,number,time:std.f32.lerp(a.time,b.time,t) }
+}
+
+priv fn drift_drop(d: Droplet,dt: f32,weight: f32) -> Droplet {
+    let p = d.body
+    p.x += dt*p.vx
+    p.y += dt*p.vy
+    p.z += dt*p.vz
+    Droplet { id:d.id,body:p,radius:d.radius*std.f32.sqrt(weight) }
+}
+
+priv fn blend_drop(a: Droplet,b: Droplet,t: f32) -> Droplet {
+    let p = a.body
+    let q = b.body
+    let body = Particle { x:std.f32.lerp(p.x,q.x,t),y:std.f32.lerp(p.y,q.y,t),z:std.f32.lerp(p.z,q.z,t),
+        vx:std.f32.lerp(p.vx,q.vx,t),vy:std.f32.lerp(p.vy,q.vy,t),vz:std.f32.lerp(p.vz,q.vz,t) }
+    Droplet { id:a.id,body,radius:std.f32.lerp(a.radius,b.radius,t) }
+}
+
+priv fn increasing(drops: [Droplet]) -> bool {
+    if drops.len() < 2 { return true }
+    for j in 1..drops.len() { if drops[j-1].id >= drops[j].id { return false } }
+    true
+}
+
+/// Interpolate droplet locations by persistent ID. At birth or removal,
+/// drift from the available state and ramp projected area over the interval.
+pub fn sample_spray(a: [Droplet],b: [Droplet],dt: f32,t: f32) -> Vec<Droplet> fails { std.Malformed } {
+    if !(t >= 0.0 && t <= 1.0 && dt > 0.0) || !increasing(a) || !increasing(b) {
+        fail std.Malformed { at:0 }
+    }
+    let i = 0u64
+    let j = 0u64
+    let out = Vec.with_capacity<Droplet>(std.num.max(a.len(),b.len()))
+    while i < a.len() || j < b.len() {
+        if j == b.len() || (i < a.len() && a[i].id < b[j].id) {
+            if t < 1.0 { out.push(drift_drop(a[i],dt*t,1.0-t)) }
+            i += 1
+        } else if i == a.len() || b[j].id < a[i].id {
+            if t > 0.0 { out.push(drift_drop(b[j],dt*(t-1.0),t)) }
+            j += 1
+        } else {
+            out.push(blend_drop(a[i],b[j],t))
+            i += 1
+            j += 1
+        }
+    }
+    out
+}
+
+/// Blend retained coating in the wall's local coordinates. The layer is
+/// quantized once, with integer weights summing to exactly 256.
+pub fn Coating.blend(mut a: Coating,b: Coating,t: f32) fails { std.Malformed } {
+    if !(t >= 0.0 && t <= 1.0) || a.width != b.width || a.height != b.height ||
+       a.ppm != b.ppm || a.base != b.base || a.pixels.len() != b.pixels.len() {
+        fail std.Malformed { at:16 }
+    }
+    let w = (256.0*t+0.5).to_u32()
+    let v = 256u32-w
+    for i in 0..a.pixels.len() {
+        let p = a.pixels[i]
+        let q = b.pixels[i]
+        if p != q { a.pixels[i] = ((p.to_u32()*v+q.to_u32()*w+128)>>8).to_u8() }
+    }
+}

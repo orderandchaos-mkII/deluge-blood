@@ -1,0 +1,49 @@
+namespace deluge
+
+test "fractional inlet frames retain identities and place new arrivals at the opening" {
+    let a = Frame { h:0.05,number:10,time:0.1,xyz:[0.1,0.25,0.6] }
+    let b = Frame { h:0.05,number:11,time:0.2,xyz:[0.3,0.45,0.3,0.2,0.06,0.7,0.6,0.1,0.1] }
+    let p = sample_inlet(a,b,0.5)?
+    assert p.xyz.len() == 6 && p.number == a.number
+    assert std.f32.abs(p.xyz[0]-0.2) < 0.00001
+    assert std.f32.abs(p.xyz[4]-0.02) < 0.00001
+    assert std.f32.abs(p.time-0.15) < 0.00001
+    let start = sample_inlet(a,b,0.0)?
+    let end = sample_inlet(a,b,1.0)?
+    assert start.xyz.len() == 3 && end.xyz.len() == 9 && end.number == b.number
+    for i in 0..b.xyz.len() { assert std.f32.abs(end.xyz[i]-b.xyz[i]) < 0.00001 }
+    let malformed = try sample_inlet(b,a,0.5)
+    assert malformed.is_err()
+}
+
+priv fn falling(id: u64,y: f32) -> Droplet {
+    Droplet { id,body:Particle { x:0.5,y,z:0.7,vy:2.0 },radius:0.001 }
+}
+
+test "spray interpolation merges live IDs through births and deaths" {
+    let a = [falling(1,0.3),falling(2,0.45),falling(4,0.32)]
+    let b = [falling(2,0.50),falling(3,0.71),falling(4,0.33)]
+    let middle = sample_spray(a,b,0.02,0.5)?
+    assert middle.len() == 4
+    for i in 0..4u64 { assert middle[i].id == i+1 }
+    assert std.f32.abs(middle[0].body.y-0.32) < 0.00001
+    assert std.f32.abs(middle[1].body.y-0.475) < 0.00001
+    assert std.f32.abs(middle[2].body.y-0.69) < 0.00001
+    assert middle[0].radius < middle[1].radius
+    assert sample_spray(a,b,0.02,0.0)?.len() == 3
+    assert sample_spray(a,b,0.02,1.0)?.len() == 3
+    let invalid = try sample_spray([a[0],a[0]],b,0.02,0.5)
+    assert invalid.is_err()
+}
+
+test "fractional wall density respects both limits and rejects an atlas change" {
+    let a = Coating { width:2,height:2,pixels:[0,15,128,255] }
+    let b = Coating { width:2,height:2,pixels:[255,15,64,0] }
+    a.blend(b,0.5)?
+    assert a.pixels[0] == 128 && a.pixels[1] == 15 && a.pixels[2] == 96 && a.pixels[3] == 128
+    a.blend(b,1.0)?
+    assert a.pixels[0] == 255 && a.pixels[3] == 0
+    b.base = 0.001
+    let invalid = try a.blend(b,0.5)
+    assert invalid.is_err()
+}

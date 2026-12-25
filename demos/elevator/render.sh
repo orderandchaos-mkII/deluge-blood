@@ -1,6 +1,12 @@
 #!/bin/sh
-# Build and time one complete take. Blood computes the motion and all images.
+# Build and time the 24-second take. The optional WAV is a local input.
 set -eu
+[ "$#" -le 1 ] || { echo 'Usage: demos/elevator/render.sh [LOCAL.wav]' >&2; exit 2; }
+audio=${1:-}
+if [ -n "$audio" ]; then
+    [ -f "$audio" ] || { echo 'Supply a local WAV file or omit it to render silently.' >&2; exit 1; }
+    case "$audio" in /*) ;; *) audio=$PWD/$audio ;; esac
+fi
 cd "$(dirname "$0")/../.."
 start=$(date +%s)
 ffmpeg=${FFMPEG:-ffmpeg}
@@ -16,52 +22,38 @@ if ! "$ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q ' libx264 '; then
     echo 'This FFmpeg build needs the libx264 video encoder.' >&2
     exit 1
 fi
+if [ -n "$audio" ]; then
+    "$ffmpeg" -nostdin -v error -xerror -protocol_whitelist file -f wav -i "$audio" -map 0:a:0 -f null -
+fi
 mkdir -p .work output
 take=$(mktemp -d .work/elevator.XXXXXXXX)
 bin=$take/elevator
 frames=$take/frames
 cache=$take/cache
-mkdir "$frames"
 echo "Take directory $take"
 if [ ! -s reference/01.png ]; then
-    echo 'Using the built-in geometric set. Place a clean lobby plate at reference/01.png for projection.'
+    echo 'Using the geometric set. Place a clean lobby plate at reference/01.png for projection.'
 fi
 tools/blood build elevator.main --opt 3 -o "$bin"
 built=$(date +%s)
-echo 'Simulating 157 samples at 192 Hz'
-"$bin" simulate "$cache" 33 157 > "$take/solve.log"
+echo 'Simulating 176 samples at 192 Hz'
+"$bin" simulate "$cache" 38 176 > "$take/solve.log"
 solved=$(date +%s)
-echo "Solve finished in $((solved-built)) s. Computing wall deposits and spray."
-"$bin" coat "$cache" 157 350 > "$take/coat.log"
+echo "Solve finished in $((solved-built)) s. Depositing spray and measuring contact."
+"$bin" coat "$cache" 176 315 > "$take/coat.log"
+"$bin" cue "$cache" 176 2.14
 coated=$(date +%s)
-echo "Deposition finished in $((coated-solved)) s. Rendering 1024 x 576 at 24 fps."
-# One dry exposure, 35 frames of lead-in, then every simulated instant.
-i=1
-while [ "$i" -le 157 ]; do
-    frame=$(printf '%04d' "$((i+35))")
-    "$bin" look "$cache" "$i" "$frames/$frame.png" 1024 7 2.22 >> "$take/render.log"
-    if [ $((i%12)) -eq 0 ] || [ "$i" -eq 157 ]; then
-        echo "Rendered $i/157 moving frames. $(($(date +%s)-start)) s elapsed."
-    fi
-    i=$((i+1))
-done
-i=1
-while [ "$i" -le 35 ]; do
-    ln "$frames/0036.png" "$frames/$(printf '%04d' "$i").png"
-    i=$((i+1))
+echo "Calibration and deposition finished in $((coated-solved)) s. Tracing 960 x 540 at 24 fps."
+for first in 36 96 156 216 276 336 396 456 516; do
+    last=$((first+60))
+    "$bin" sequence "$cache" "$frames" "$first" "$last" 960 6 2.14 >> "$take/render.log"
+    echo "Through $last/576 exposures. $(($(date +%s)-start)) s elapsed."
 done
 rendered=$(date +%s)
-# Small optical low-pass before converting full-range sRGB to limited-range YUV.
-"$ffmpeg" -hide_banner -loglevel error -framerate 24 -start_number 1 -i "$frames/%04d.png" \
-    -frames:v 192 -vf 'gblur=sigma=0.94:steps=3,scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p' \
-    -an -c:v libx264 -crf 14 -preset medium -color_primaries bt709 -colorspace bt709 \
-    -color_trc iec61966_2_1 -movflags +faststart "$take/Deluge.mp4"
-"$ffmpeg" -v error -xerror -i "$take/Deluge.mp4" -map 0:v -f framemd5 "$take/decoded.md5"
-[ "$(grep -vc '^#' "$take/decoded.md5")" -eq 192 ] || { echo 'Incomplete video' >&2; exit 1; }
-mv "$take/Deluge.mp4" output/Deluge.mp4
-cp "$cache/measurements.csv" "$cache/deposition.csv" "$take/"
+demos/elevator/assemble.sh "$take" "$audio"
+cp "$cache/measurements.csv" "$cache/deposition.csv" "$cache/guard.csv" "$cache/timeline.csv" "$cache/cue.txt" "$take/"
 end=$(date +%s)
-printf 'build_s,solve_s,coat_s,render_s,encode_check_s,total_s\n%d,%d,%d,%d,%d,%d\n' \
+printf 'build_s,solve_s,coat_cue_s,render_s,encode_check_s,total_s\n%d,%d,%d,%d,%d,%d\n' \
     "$((built-start))" "$((solved-built))" "$((coated-solved))" "$((rendered-coated))" \
     "$((end-rendered))" "$((end-start))" > "$take/timing.csv"
 echo "Verified output/Deluge.mp4 in $((end-start)) s. Measurements in $take"

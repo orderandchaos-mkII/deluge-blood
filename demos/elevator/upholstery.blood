@@ -1,0 +1,42 @@
+namespace elevator
+
+priv fn textile(b: deluge.Box3,r: f32,tilt: f32,shade: f32) -> optics.Piece {
+    optics.Piece { center:optics.v3(b.x,b.y,b.z),half:optics.v3(b.width,b.depth,b.height).scale(0.5),
+        radius:r,sin:std.f32.sin(tilt),cos:std.f32.cos(tilt),
+        colour:optics.rgb8(70,52,39).scale(shade),thread:optics.rgb8(154,128,91).scale(shade),
+        pitch:0.072 }
+}
+
+pub fn armchair(angle: f32) -> optics.Instance {
+    let model = optics.Instance.new(optics.v3(PEG_X,PEG_Y,0.0),angle)
+    model.key = optics.v3(-0.24,-0.32,0.91)
+    model.ambient = 0.044
+    // Box spring and piping, cushion with a small backward rake, and the
+    // sloping backrest visible as the side of the chair swings into view.
+    model.add(textile(deluge.bounds(1.771,3.035,0.219,0.735,0.853,0.192),0.033,0.0,0.68))
+    model.add(textile(deluge.bounds(1.747,3.035,0.353,0.71,0.736,0.136),0.043,0.033,1.00))
+    model.add(textile(deluge.bounds(2.102,3.035,0.623,0.138,0.904,0.704),0.053,0.317,0.73))
+    for d in [-1.0f32,1.0] {
+        model.add(textile(deluge.bounds(1.769,3.035+0.412*d,0.391,0.742,0.125,0.526),0.035,0.0,0.66))
+        for a in [-1.0f32,1.0] {
+            model.add(optics.Piece { center:optics.v3(1.79+0.309*a,3.035+0.412*d,0.068),
+                half:optics.v3(0.039,0.042,0.068),radius:0.007,colour:optics.rgb8(49,33,20) })
+        }
+    }
+    model
+}
+
+pub fn stage_seat(mut env: optics.Environment,angle: f32) {
+    // The plate cannot supply the wall hidden behind the armchair. Place a
+    // piece of dark wainscot behind it and a separate foreground side table.
+    let back = optics.block(deluge.bounds(1.87,2.508,0.330,0.94,0.028,0.659),optics.rgb8(21,20,17))
+    back.project = false
+    env.objects.push(back)
+    let rail = optics.block(deluge.bounds(1.795,3.61,0.525,0.731,0.25,0.094),optics.rgb8(78,48,29))
+    env.objects.push(rail)
+    let corner = optics.block(deluge.bounds(1.456,3.61,0.255,0.060,0.25,0.508),optics.rgb8(66,42,30))
+    env.objects.push(corner)
+    let plinth = optics.block(deluge.bounds(1.816,3.61,0.111,0.735,0.25,0.063),optics.rgb8(62,38,27))
+    env.objects.push(plinth)
+    env.instances.push(armchair(angle))
+}
