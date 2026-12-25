@@ -1,4 +1,4 @@
-# Only the README contact sheet is distributed with the sources.
+# Only the four README images are distributed with the sources.
 *.[Ww][Aa][Vv]
 *.m4a
 *.mp3
@@ -12,6 +12,9 @@
 *.jpeg
 *.jpg
 !/docs/contact-sheet.jpg
+!/docs/water.png
+!/docs/amber.png
+!/docs/oil.png
 *.zip
 reference/
 output/

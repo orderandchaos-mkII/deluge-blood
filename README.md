@@ -1,10 +1,22 @@
 # Deluge
 
-Deluge is a native 3D fluid simulation and rendering library for [Blood](https://blood-lang.org/). Its particle–grid solver models free-surface flow. The solver reconstructs a surface from particle positions, and the renderer traces light through it.
+Deluge is a native 3D fluid simulation and rendering library for [Blood](https://blood-lang.org/). Simulate a free surface with PIC, FLIP or APIC, reconstruct it from particles, and trace light through the liquid. The solver and renderer are separate packages.
+
+| Clear water | Amber liquid | Thick black oil |
+| :---: | :---: | :---: |
+| [![Clear liquid rising into a thin crown](docs/water.png)](docs/water.png) | [![An amber sheet spreading across the grid](docs/amber.png)](docs/amber.png) | [![A glossy, viscous black mound](docs/oil.png)](docs/oil.png) |
+| 0.000001 m²/s | 0.007 m²/s | 0.087 m²/s |
+
+Each image shows the same initial drop and pool after **146 ms**. Kinematic viscosity controls the motion. Absorption, scattering, refraction and roughness control the appearance. These are illustrative settings.
 
 [Getting started](#getting-started) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work)
 
+<details>
+<summary>Contact sheet of a free-surface flow with spray and wall deposits</summary>
+
 ![Nine rendered frames showing a liquid sheet breaking into droplets, spreading over a floor and splashing against walls.](docs/contact-sheet.jpg)
+
+</details>
 
 ## Getting started
 
@@ -17,6 +29,8 @@ tools/blood test --engine native
 ```
 
 The [launcher](tools/blood) selects the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes the Darwin stack probe in a temporary LLVM module to resolve the `_inline-asm` link error. It leaves the installed toolchain intact.
+
+The [standalone demos and run instructions](demos/README.md) are optional. Neither library package depends on them.
 
 ## 1. Library packages
 

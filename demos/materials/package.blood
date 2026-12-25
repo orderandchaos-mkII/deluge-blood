@@ -1,0 +1,8 @@
+Package {
+    name: "materials"
+    entry: "materials.main"
+    deps: [
+        Dep { name: "deluge" }
+        Dep { name: "optics" }
+    ]
+}

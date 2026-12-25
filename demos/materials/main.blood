@@ -1,0 +1,112 @@
+// A single falling drop with independent mechanical and optical controls.
+// All three runs have the same geometry, clock, transfer and wall treatment.
+namespace materials
+
+priv fn release(viscosity: f32) -> deluge.Frame needs { std.tasks.Tasks } {
+    let grid = deluge.Grid.new(1.16,0.96,0.51,0.010)
+    let solver = deluge.Solver.new(grid,grid.capacity(0.025),deluge.Options {
+        viscosity,viscosity_model:.Strain,wall_friction:1.0,transfer:.Flip { fraction:0.96 },relative_tolerance:0.0001
+    })
+    solver.seed { x,y,z =>
+        let a = x+0.143
+        let b = y-0.48
+        let c = z-0.305
+        if a*a+b*b+c*c < 0.147*0.147 { .Some([1.52,0.15,-2.52]) }
+        else if x*x+b*b < 0.246*0.246 && z < 0.038 { .Some([0.0,0.0,0.0]) }
+        else { .None }
+    }
+    let end = 0.146f64
+    while solver.time+0.000000001 < end {
+        let dt = std.num.min((end-solver.time).to_f32(),solver.step_bound(solver.speed(),0.7))
+        solver.step_parallel(std.num.min(dt,0.004f32))
+    }
+    solver.snapshot()
+}
+
+priv fn liquid(i: u64) -> optics.Liquid {
+    if i == 0 { return optics.Liquid { roughness:0.035,extinction:optics.v3(1.28,0.32,0.13) } }
+    let amber = i == 1
+    let tint = if amber { optics.v3(0.92,0.53,0.085) } else { optics.v3(0.015,0.009,0.008) }
+    let l = optics.Liquid.from_transmission(tint,0.035)
+    l.ior = if amber { 1.43f32 } else { 1.48f32 }
+    l.return_color = if amber { optics.v3(0.107,0.031,0.001) } else { optics.v3(0.0018,0.0015,0.0014) }
+    l.roughness = if amber { 0.085f32 } else { 0.075f32 }
+    l
+}
+
+@derive(Copy)
+priv struct Tile {}
+
+impl optics.Texture for Tile {
+    fn albedo(shader: Tile,pattern: u64,p: optics.V3,n: optics.V3,base: optics.V3) -> optics.V3 {
+        let x = std.f32.floor(10.0*p.x)
+        let y = std.f32.floor(10.0*p.y)
+        let a = 10.0*p.x-x
+        let b = 10.0*p.y-y
+        let grout = std.num.min(a,b) < 0.014
+        let shade = if grout { 0.5f32 } else if (x+y+100.0).to_u64()%2 == 0 { 0.92f32 } else { 1.0f32 }
+        let fade = deluge.cap((p.y-0.1)*0.42-p.x*0.17,0.0,1.0)
+        let studio = base.mix(optics.v3(0.0097,0.0273,0.063),deluge.ease(fade))
+        let spread = (p.x+0.25)*(p.x+0.25)+0.5*(p.y-0.25)*(p.y-0.25)
+        let pool = std.f32.exp(-2.4*spread)
+        studio.scale(shade*(0.5+0.70*pool))
+    }
+}
+
+priv fn studio() -> optics.Environment {
+    let camera = optics.Lens.look_at(optics.v3(0.69,-1.03,0.624),optics.v3(0.045,0.488,0.102),
+        optics.v3(0.0,0.0,1.0),895.0,320.0,200.0)
+    let projection = optics.Projection { lens:camera,frame_width:640.0,frame_height:400.0 }
+    let env = optics.Environment { projection,sky:optics.v3(0.015,0.042,0.097) }
+    let floor = optics.block(deluge.bounds(0.0,0.0,-0.05,40.0,40.0,0.1),optics.rgb8(163,184,194))
+    floor.reflection = 0.13
+    floor.pattern = 1
+    env.objects.push(floor)
+    env.cards.push(optics.card(optics.v3(-0.6,0.5,0.86),optics.v3(0.0,0.95,0.0),
+        optics.v3(0.26,0.0,0.37),optics.v3(1.7,2.1,2.6),0.23))
+    env.cards.push(optics.card(optics.v3(0.72,0.66,0.58),optics.v3(-0.12,0.0,0.09),
+        optics.v3(0.0,0.9,0.0),optics.v3(2.4,2.1,1.8),0.15))
+    env.cards.push(optics.card(optics.v3(0.0,1.1,0.35),optics.v3(1.1,0.0,0.0),
+        optics.v3(0.0,0.0,0.158),optics.v3(1.6,1.7,1.9),0.12))
+    env
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.Malformed,deluge.SurfaceError } {
+    let args = std.os.args()
+    let mode = if args.len() == 0 { "standard" } else { args[0] }
+    let tier: optics.Quality = if mode == "preview" { .Preview } else if mode == "final" { .Final }
+        else if mode == "standard" { .Standard } else { fail std.Malformed { at:0 } }
+    let folder = if args.len() < 2 { "output/materials" } else { args[1] }
+    let matrix = args.len() == 3 && args[2] == "matrix"
+    if args.len() > 2 && !matrix { fail std.Malformed { at:2 } }
+    std.sys.Fs.make_dir_all(folder)?
+    let names = ["water","amber","oil"]
+    let rates = [0.000001f32,0.007,0.087]
+    let settings = optics.RenderSettings.new(tier,640,400)
+    settings.surface.floor = true
+    settings.surface.radius = 1.18
+    settings.surface.centering = 0.52
+    settings.transport.shadow_floor = 0.73
+    provide { std.tasks.PoolTasks } {
+        for m in 0..3u64 {
+            let solve = std.time.Timer.start()
+            let frame = release(rates[m])
+            let elapsed = solve.elapsed_ms()
+            std.sys.Stdio.write_out("${names[m]}  ${frame.xyz.len()/3} markers, ${frame.number} steps, solve ${elapsed} ms\n")?
+            let start = std.time.Timer.start()
+            let view = settings.prepare(frame.xyz,frame.h,liquid(m),studio(),[])?
+            let build = start.elapsed_ms()
+            for i in 0..3u64 {
+                if !matrix && m != i { continue }
+                view.liquid = liquid(i)
+                let timer = std.time.Timer.start()
+                let pixels = view.expose_with(settings.exposure,Tile {})
+                let trace = timer.elapsed_ms()
+                let image = optics.develop(pixels,settings.exposure.width,settings.exposure.height)
+                let file = "$folder/${names[m]}-${names[i]}.png"
+                std.sys.Fs.write_atomic(file,image.png())?
+                std.sys.Stdio.write_out("$file  ${view.volume.field.density.len()} voxels, build ${build} ms, trace ${trace} ms\n")?
+            }
+        }
+    }
+}
