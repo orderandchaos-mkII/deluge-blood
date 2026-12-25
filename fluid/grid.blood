@@ -199,7 +199,7 @@ pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, sla
         let dw = pts[p + 5] - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
         // Sub-voxel drift at solid boundaries destabilizes thin floor
         // layers. Use a more PIC-like transfer in that small boundary band.
-        let free = cap((pts[p + 2] - 0.061) * 6.7, 0.0, 1.0)
+        let free = cap((pts[p + 2] * inv - 2.5) * 0.16, 0.0, 1.0)
         let mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
         pts[p + 3] = cap(u + mix * du, -limit, limit)
         pts[p + 4] = cap(v + mix * dv, -limit, limit)
@@ -242,7 +242,7 @@ pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, sla
             pts[p + 4] *= 1.0 - floor_drag * 0.01282
         }
         pts[p] = tx
-        pts[p + 1] = cap(ty, 0.0001, reach)
+        pts[p + 1] = cap(ty, 0.005 / inv, reach - 0.005 / inv)
         pts[p + 2] = tz
     }
 }
@@ -266,6 +266,41 @@ pub fn complete_faces(mut v: [f32], mut old: [f32], mass: [f32], occupied: [u8],
             if mass[b] <= 0.000001 && mass[a] > 0.000001 && solid[i+d] == 0 && occupied[i+d] == 0 {
                 v[b] = v[a]
                 old[b] = old[a]
+            }
+        }
+    }
+}
+
+// Free slip at voxel walls. A face between two solid cells carries no
+// pressure flux, but its two tangential neighbours can be in the kernel of
+// a particle on the fluid side. Setting those samples to zero imposes
+// unintended no-slip friction. Copy the nearest valid parallel face into
+// both fields so the same boundary rule applies to PIC and FLIP. At an
+// inside corner use a diagonal sample only if no direct neighbour exists.
+@inline(always)
+priv fn slip_candidate(i: u64, step: u64, solid: [u8]) -> bool {
+    solid[i] == 0 && solid[i-step] == 0
+}
+
+pub fn free_slip(mut v: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u64, slab: u64) {
+    let pitch = [1u64,nx,slab]
+    for i in slab+nx+1..solid.len()-slab-nx-1 {
+        if solid[i] == 0 { continue }
+        for axis in 0..3u64 {
+            let face = 3*i+axis
+            if mass[face] < 0.000001 { continue }
+            let normal = pitch[axis]
+            if solid[i-normal] == 0 { continue }
+            let a = pitch[(axis+1)%3]
+            let b = pitch[(axis+2)%3]
+            let near = [i+a,i-a,i+b,i-b,i+a+b,i-a-b,i+a-b,i+b-a]
+            for other in near {
+                if slip_candidate(other,normal,solid) {
+                    let j = 3*other+axis
+                    old[face] = old[j]
+                    v[face] = v[j]
+                    break
+                }
             }
         }
     }

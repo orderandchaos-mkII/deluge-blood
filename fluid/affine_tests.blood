@@ -1,0 +1,33 @@
+namespace deluge
+
+test "all three affine rows survive P2G and G2P on a staggered grid" {
+    let grid = Grid.new(1.0,1.0,1.0,0.125)
+    let p = [-0.084f32,0.413,0.537,0.65,-0.32,1.3,0.0]
+    let c = [0.05f32,-0.2,0.14,0.2,-0.05,-0.08,-0.14,0.08,0.0]
+    let out = Vec.filled<f32>(9,0.0)
+    let g = Vec.filled<f32>(grid.size*3,0.0)
+    let m = Vec.filled<f32>(grid.size*3,0.0)
+    let wet = Vec.filled<u8>(grid.size,0)
+    deposit_affine(p,c,mut g,mut m,mut wet,grid)
+    for i in 0..g.len() {
+        if m[i] > 0.0 { g[i] /= m[i] }
+    }
+    affine_gradients(p,g,mut out,grid)
+    for i in 0..9u64 { assert std.f32.abs(out[i]-c[i]) < 0.000001 }
+    let x = p[0]/grid.h+0.5*grid.nx.to_f32()
+    let y = p[1]/grid.h+2.0
+    let z = p[2]/grid.h+2.0
+    let u = sample_field(g,0,grid.nx*3,grid.slab*3,x,y-0.5,z-0.5)
+    let v = sample_field(g,1,grid.nx*3,grid.slab*3,x-0.5,y,z-0.5)
+    let w = sample_field(g,2,grid.nx*3,grid.slab*3,x-0.5,y-0.5,z)
+    assert std.f32.abs(u-p[3])+std.f32.abs(v-p[4])+std.f32.abs(w-p[5]) < 0.000001
+}
+
+test "a stationary APIC tank maintains pressure with no horizontal drift" {
+    let grid = Grid.new(1.0,1.5,1.0,0.125)
+    let sim = Solver.new(grid,grid.capacity(1.0),Options { affine: true, relative_tolerance: 0.000001 })
+    sim.fill(bounds(0.0,0.75,0.25,1.0,1.5,0.5),0.0,0.0,0.0)
+    for step in 0..8u64 { sim.step(0.002) }
+    assert sim.stats.final_rms < 0.000002
+    assert sim.speed() < 0.0001
+}

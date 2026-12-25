@@ -1,0 +1,138 @@
+// A small, dependency-free PNG adapter for linear pipeline tests, plates
+// and final frames. 8-bit non-interlaced gray, RGB and RGBA only.
+// PNG specification, W3C Recommendation, sections 9, 10 and 11.
+namespace optics
+
+pub struct Image {
+    pub width: u64
+    pub height: u64
+    pub channels: u64
+    pub pixels: Vec<u8>
+}
+
+pub fn Image.black(width: u64,height: u64,channels: u64) -> Image {
+    assert channels == 1 || channels == 3 || channels == 4
+    Image { width, height, channels, pixels: Vec.filled<u8>(width*height*channels,0) }
+}
+
+@inline(always)
+priv fn be32(data: [u8], i: u64) -> u32 {
+    (data[i].to_u32()<<24) | (data[i+1].to_u32()<<16) | (data[i+2].to_u32()<<8) | data[i+3].to_u32()
+}
+
+priv fn chunk(mut out: Vec<u8>, tag: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let offset = out.len()
+    out.push_str(tag)
+    out.push_bytes(data)
+    let sum = std.hash.crc32(out[offset..])
+    out.push_u32_be(sum)
+}
+
+priv const MAGIC: [u8;8] = [137,80,78,71,13,10,26,10]
+
+pub fn png_encode(pixels: [u8], width: u64, height: u64, channels: u64) -> Vec<u8> {
+    assert width > 0 && height > 0 && (channels == 1 || channels == 3 || channels == 4)
+    let row = width*channels
+    assert pixels.len() == row*height
+    let out = Vec.with_capacity<u8>(pixels.len()/2+256)
+    out.push_bytes(MAGIC)
+    let header = Vec.new<u8>()
+    header.push_u32_be(width.to_u32())
+    header.push_u32_be(height.to_u32())
+    header.push(8)
+    header.push(if channels == 1 { 0u8 } else if channels == 3 { 2u8 } else { 6u8 })
+    header.push_bytes([0u8,0,0])
+    chunk(mut out,"IHDR",header)
+    let data = Vec.filled<u8>((row+1)*height,0)
+    for j in 0..height {
+        let r = j*row
+        let b = j*(row+1)
+        data[b] = 1
+        for x in 0..channels { data[b+1+x] = pixels[r+x] }
+        for x in channels..row {
+            data[b+1+x] = ((256u32+pixels[r+x].to_u32()-pixels[r+x-channels].to_u32()) & 255).to_u8()
+        }
+    }
+    let deflated = std.compress.deflate.deflate_zlib_level(data,2)
+    chunk(mut out,"IDAT",deflated)
+    chunk(mut out,"IEND",b"")
+    out
+}
+
+pub fn Image.png(img: Image) -> Vec<u8> {
+    png_encode(img.pixels,img.width,img.height,img.channels)
+}
+
+@inline(always)
+priv fn paeth(a: u32,b: u32,c: u32) -> u32 {
+    let p = a.to_i32()+b.to_i32()-c.to_i32()
+    let da = std.f32.abs((p-a.to_i32()).to_f32())
+    let db = std.f32.abs((p-b.to_i32()).to_f32())
+    let dc = std.f32.abs((p-c.to_i32()).to_f32())
+    if da <= db && da <= dc { return a }
+    if db <= dc { return b }
+    c
+}
+
+/// Decode the image into the original byte order, preserving source alpha.
+pub fn png_decode(data: [u8]) -> Image fails { std.Malformed } {
+    if data.len() < 45 { fail std.Malformed { at: 0 } }
+    for i in 0..8u64 { if data[i] != MAGIC[i] { fail std.Malformed { at: i } } }
+    let at: u64 = 8
+    let width: u64 = 0
+    let height: u64 = 0
+    let stride: u64 = 0
+    let stream = Vec.new<u8>()
+    let finished = false
+    while at+12 <= data.len() {
+        let n = be32(data,at).to_u64()
+        let tag = be32(data,at+4)
+        let b = at+8
+        if b+n+4 > data.len() || std.hash.crc32(data[at+4..b+n]) != be32(data,b+n) {
+            fail std.Malformed { at }
+        }
+        if tag == 0x49484452 {
+            if at != 8 || n != 13 || data[b+8] != 8 || data[b+10] != 0 || data[b+11] != 0 || data[b+12] != 0 {
+                fail std.Malformed { at }
+            }
+            width = be32(data,b).to_u64()
+            height = be32(data,b+4).to_u64()
+            stride = match data[b+9] {
+                0 => 1u64, 2 => 3u64, 6 => 4u64, _ => { fail std.Malformed { at } }
+            }
+        } else if tag == 0x49444154 {
+            stream.push_bytes(data[b..b+n])
+        } else if tag == 0x49454e44 {
+            finished = true
+            break
+        }
+        at = b+n+4
+    }
+    if !finished || width == 0 || height == 0 || width*height > 80_000_000 {
+        fail std.Malformed { at }
+    }
+    let row = width*stride
+    let total = (row+1)*height
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(stream,std.compress.deflate.Options { max_out: total, size_hint: total }) else {
+        fail std.Malformed { at }
+    }
+    if raw.len() != total { fail std.Malformed { at } }
+    let pixels = Vec.filled<u8>(row*height,0)
+    for y in 0..height {
+        let b = y*(row+1)
+        let filter = raw[b]
+        if filter > 4 { fail std.Malformed { at: b } }
+        for j in 0..row {
+            let i = y*row+j
+            let left = if j >= stride { pixels[i-stride].to_u32() } else { 0u32 }
+            let above = if y > 0 { pixels[i-row].to_u32() } else { 0u32 }
+            let corner = if y > 0 && j >= stride { pixels[i-row-stride].to_u32() } else { 0u32 }
+            let pred = match filter {
+                0 => 0u32, 1 => left, 2 => above, 3 => (left+above)/2, _ => paeth(left,above,corner)
+            }
+            pixels[i] = ((raw[b+1+j].to_u32()+pred)&255).to_u8()
+        }
+    }
+    Image { width, height, channels:stride, pixels }
+}

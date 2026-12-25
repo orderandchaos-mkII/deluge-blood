@@ -75,3 +75,21 @@ test "particle cache preserves identity and bounds error by half a quantization 
     let short = try unpack_frame(packed[..packed.len()-1])
     assert short.is_err()
 }
+
+test "a tangential current is not damped by a stationary slip wall" {
+    let grid = Grid.new(1.0,1.0,1.0,0.0625)
+    let sim = Solver.new(grid,grid.capacity(1.0),Options { gravity: 0.0, flip: 0.0 })
+    sim.fill(bounds(0.0,0.5,0.5,1.0,1.0,1.0),0.0,1.0,0.0)
+    // Inspect a supported pair away from the two ends of the current.
+    let g = Vec.filled<f32>(3*grid.size,0.0)
+    let old = Vec.filled<f32>(3*grid.size,0.0)
+    let mass = Vec.filled<f32>(3*grid.size,0.0)
+    let occ = Vec.filled<u8>(grid.size,0)
+    deposit(sim.markers,mut g,mut mass,mut occ,grid.nx,grid.slab,1.0/grid.h)
+    faces(mut g,mut old,mass,sim.solid,sim.inlet,grid.nx,grid.slab,0.001,0.0)
+    free_slip(mut g,mut old,mass,sim.solid,grid.nx,grid.slab)
+    let i = grid.cell(0.0,0.5,0.02)
+    assert g[3*i+1] == 1.0
+    assert g[3*(i-grid.slab)+1] == 1.0
+    assert g[3*i+2] == 0.0
+}

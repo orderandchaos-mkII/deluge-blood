@@ -6,6 +6,8 @@ namespace deluge
 @derive(Copy)
 pub struct Options {
     pub gravity: f32 = 9.81
+    pub affine: bool = false
+
     pub flip: f32 = 0.98
     pub residual_advection: f32 = 0.0
     pub compression: f32 = 0.0
@@ -28,6 +30,8 @@ pub struct Solver {
     pub solid: Vec<u8>
     pub pressure: Vec<f32>
     pub velocity: Vec<f32>
+    pub gradients: Vec<f32>
+
     pub stats: Residual = Residual {}
     priv original: Vec<f32>
     priv mass: Vec<f32>
@@ -43,6 +47,8 @@ pub fn Solver.new(grid: Grid, capacity: u64, config: Options) -> Solver {
     Solver {
         grid, config,
         markers: Vec.filled<f32>(capacity * 7,0.0),
+        gradients: Vec.filled<f32>(if config.affine { 9*capacity } else { 0 },0.0),
+
         inlet: Vec.filled<f32>(grid.nx * grid.nz,0.0),
         solid: grid.boundary(), pressure: Vec.filled<f32>(n,0.0),
         velocity: Vec.filled<f32>(3*n,0.0), original: Vec.filled<f32>(3*n,0.0),
@@ -120,7 +126,14 @@ pub fn Solver.step(mut s: Solver, dt: f32) {
     std.slice.fill(mut s.original,0.0)
     std.slice.fill(mut s.mass,0.0)
     std.slice.fill(mut s.occupied,0u8)
-    deposit(s.markers[..len],mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+    let blend = cfg.flip
+    if cfg.affine {
+        deposit_affine(s.markers[..len],s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
+        blend = 0.0
+    } else {
+        deposit(s.markers[..len],mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+    }
+
     faces(mut s.velocity,mut s.original,s.mass,s.solid,s.inlet,g.nx,g.slab,dt,cfg.gravity)
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
     if cfg.viscosity > 0.0 {
@@ -132,6 +145,9 @@ pub fn Solver.step(mut s: Solver, dt: f32) {
     s.stats = s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,cfg.max_iterations,
                           cfg.relative_tolerance,cfg.absolute_tolerance)
     project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
+    free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
+    if cfg.affine { affine_gradients(s.markers[..len],s.velocity,mut s.gradients,g) }
+
     transport(mut s.markers.slice_mut(0,len),s.velocity,s.original,s.solid,g.nx,g.slab,
-              1.0/g.h,dt,cfg.flip,cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag)
+              1.0/g.h,dt,blend,cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag)
 }

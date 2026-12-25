@@ -6,6 +6,8 @@ namespace dam
 priv struct Measurements {
     z: f32
     column: f32
+    mass_depth: f32
+
     energy: f32
     peak: f32
     depth_front: f32
@@ -17,6 +19,8 @@ priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
     let potential: f64 = 0.0
     let kinetic: f64 = 0.0
     let count: u64 = 0
+    let top = Vec.filled<f32>(g.nx-4,0.0)
+
     let peak: f32 = 0.0
     let bins = Vec.filled<u32>(g.ny,0)
     // Integrate the smooth column over one cell behind the back wall.
@@ -36,11 +40,19 @@ priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
         peak = std.num.max(peak,d)
         potential += z.to_f64()
         kinetic += d.to_f64()
-        if y < g.h { count += 1 }
+        if y < g.h {
+            count += 1
+            let slice = g.cell(x,y,z)%g.nx-2
+            top[slice] = std.num.max(top[slice],z)
+        }
+
         bins[(y/g.h).to_u64()] += 1
     }
     let scaled = (g.nx-4).to_f32()*8.0
-    let column = count.to_f32()*g.h/(scaled*2.0*a)
+    let mass_depth = count.to_f32()*g.h/(scaled*2.0*a)
+    let column: f32 = 0.0
+    for z in top { column += (z+0.25*g.h)/(2.0*a*top.len().to_f32()) }
+
     let front: f32 = 0.0
     for i in 0..bins.len() {
         if bins[i].to_f32() >= 0.5 * scaled {
@@ -48,14 +60,15 @@ priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
         }
     }
     let energy = (potential + 0.5*kinetic/9.81) / (s.count.to_f64()*a.to_f64())
-    Measurements { z: (ymax+g.h*0.25)/a, column, energy: energy.to_f32(), peak: std.f32.sqrt(peak),depth_front: front }
+    Measurements { z: (ymax+g.h*0.25)/a, column, mass_depth, energy: energy.to_f32(), peak: std.f32.sqrt(peak),depth_front: front }
 }
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
     let resolution = if args.len() > 0 { std.num.parse_u64(args[0])? } else { 24u64 }
     let frames = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 120u64 }
-    let ratio = if args.len() > 2 { std.num.parse_f32(args[2])? } else { 0.98f32 }
+    let affine = args.len() > 2 && args[2] == "apic"
+    let ratio = if args.len() > 2 && !affine { std.num.parse_f32(args[2])? } else { 0.98f32 }
     assert resolution >= 4 && resolution <= 96 && resolution%4 == 0
     let a = 0.05715f32
     let h = a / resolution.to_f32()
@@ -63,7 +76,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sy
     let width = 8.0*h
     let grid = deluge.Grid.new(width,5.5*a,3.0*a,h)
     let config = deluge.Options { relative_tolerance: 0.0001, max_iterations: 140,
-                                  absolute_tolerance: 0.0000001, flip: ratio }
+                                  absolute_tolerance: 0.0000001, flip: ratio, affine }
     let sim = deluge.Solver.new(grid,grid.capacity(width*2.15*a*a),config)
     sim.fill(deluge.bounds(0.0,0.5*a,a,width,a,2.0*a),0.0,0.0,0.0)
     let watch = std.time.Timer.start()
@@ -71,7 +84,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sy
     let start = sim.count
     assert start == resolution*resolution*128
     let initial = sim.volume()
-    std.sys.Stdio.write_out("cells_per_a,markers,steps,t_s,tau,T,Z_tip,Z_bulk,H,volume_m3,energy_ratio,max_speed_m_s,cg_iters,initial_rms,final_rms,elapsed_ms\n")?
+    std.sys.Stdio.write_out("cells_per_a,markers,steps,t_s,tau,T,Z_tip,Z_bulk,H,volume_m3,energy_ratio,max_speed_m_s,cg_iters,initial_rms,final_rms,elapsed_ms,H_mass\n")?
     for frame in 0..=frames {
         let tau = frame.to_f64()/40.0
         let end = tau*scale
@@ -82,6 +95,6 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sy
         assert sim.count == start && sim.volume() == initial
         let r = sim.stats
         let m = measure(sim,a)
-        std.sys.Stdio.write_out("$resolution,$start,${sim.tick},${sim.time},$tau,${tau*std.f64.sqrt(2.0)},${m.z},${m.depth_front},${m.column},$initial,${m.energy},${m.peak},${r.iterations},${r.initial},${r.final_rms},${watch.elapsed_ms()}\n")?
+        std.sys.Stdio.write_out("$resolution,$start,${sim.tick},${sim.time},$tau,${tau*std.f64.sqrt(2.0)},${m.z},${m.depth_front},${m.column},$initial,${m.energy},${m.peak},${r.iterations},${r.initial},${r.final_rms},${watch.elapsed_ms()},${m.mass_depth}\n")?
     }
 }

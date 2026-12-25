@@ -1,0 +1,96 @@
+// Affine particle-to-grid and grid-to-particle transfer, following Jiang
+// et al. (2015), using the trilinear basis of each of the three MAC lattices.
+// C stores one velocity gradient per row. It is multiplied by h so it has
+// units of metres per second and acts on offsets expressed in grid cells.
+namespace deluge
+
+@inline(always)
+priv fn affine_scatter(mut g: [f32], mut m: [f32], c: [f32], r: u64, axis: u64, row: u64, slab: u64, value: f32, x: f32, y: f32, z: f32) {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let k = z.to_u64()
+    let dx = x-i.to_f32()
+    let dy = y-j.to_f32()
+    let dz = z-k.to_f32()
+    let start = 3*i+row*j+slab*k+axis
+    let cx = c[r]
+    let cy = c[r+1]
+    let cz = c[r+2]
+    let u = value - dx*cx - dy*cy - dz*cz
+    let wz = 1.0-dz
+    for a in 0..2u64 {
+        let wy = 1.0-dy
+        for b in 0..2u64 {
+            let q = start + a*slab + b*row
+            let v = u + a.to_f32()*cz + b.to_f32()*cy
+            let weight = wz*wy
+            let right = weight*dx
+            let left = weight-right
+            m[q] += left
+            m[q+3] += right
+            g[q] += left*v
+            g[q+3] += right*(v+cx)
+            wy = dy
+        }
+        wz = dz
+    }
+}
+
+pub fn deposit_affine(pts: [f32], c: [f32], mut velocity: [f32], mut mass: [f32], mut occ: [u8], grid: Grid) {
+    let row = grid.nx*3
+    let slab = grid.slab*3
+    let inv = 1.0/grid.h
+    for i in 0..pts.len()/7 {
+        let p = i*7
+        let r = i*9
+        let x = pts[p]*inv + grid.nx.to_f32()*0.5
+        let y = pts[p+1]*inv + 2.0
+        let z = pts[p+2]*inv + 2.0
+        occ[x.to_u64()+y.to_u64()*grid.nx+z.to_u64()*grid.slab] = 1
+        affine_scatter(mut velocity,mut mass,c,r,0,row,slab,pts[p+3],x,y-0.5,z-0.5)
+        affine_scatter(mut velocity,mut mass,c,r+3,1,row,slab,pts[p+4],x-0.5,y,z-0.5)
+        affine_scatter(mut velocity,mut mass,c,r+6,2,row,slab,pts[p+5],x-0.5,y-0.5,z)
+    }
+}
+
+@inline(always)
+priv fn gradient(g: [f32], mut c: [f32], r: u64, axis: u64, row: u64, slab: u64, x: f32, y: f32, z: f32) {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let k = z.to_u64()
+    let dx = x-i.to_f32()
+    let dy = y-j.to_f32()
+    let dz = z-k.to_f32()
+    let q = 3*i+row*j+slab*k+axis
+    let a = g[q]
+    let b = g[q+3]
+    let d = g[q+row]
+    let e = g[q+row+3]
+    let f = g[q+slab]
+    let l = g[q+slab+3]
+    let m = g[q+slab+row]
+    let n = g[q+slab+row+3]
+    let ax = a + dx*(b-a)
+    let bx = d + dx*(e-d)
+    let cx = f + dx*(l-f)
+    let ex = m + dx*(n-m)
+    c[r] = (1.0-dz)*((1.0-dy)*(b-a)+dy*(e-d)) + dz*((1.0-dy)*(l-f)+dy*(n-m))
+    c[r+1] = (1.0-dz)*(bx-ax)+dz*(ex-cx)
+    c[r+2] = (1.0-dy)*(cx-ax)+dy*(ex-bx)
+}
+
+pub fn affine_gradients(pts: [f32], velocity: [f32], mut c: [f32], grid: Grid) {
+    let row = grid.nx*3
+    let slab = grid.slab*3
+    let inv = 1.0/grid.h
+    for i in 0..pts.len()/7 {
+        let p = 7*i
+        let r = 9*i
+        let x = pts[p]*inv + grid.nx.to_f32()*0.5
+        let y = pts[p+1]*inv + 2.0
+        let z = pts[p+2]*inv + 2.0
+        gradient(velocity,mut c,r,0,row,slab,x,y-0.5,z-0.5)
+        gradient(velocity,mut c,r+3,1,row,slab,x-0.5,y,z-0.5)
+        gradient(velocity,mut c,r+6,2,row,slab,x-0.5,y-0.5,z)
+    }
+}

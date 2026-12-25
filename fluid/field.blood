@@ -1,0 +1,115 @@
+// Point cloud to a scalar density field. Fixed world-space samples avoid
+// crawling detail when the moving cloud's bounding box changes.
+namespace deluge
+
+@derive(Copy)
+pub struct SurfaceOptions {
+    pub samples_per_cell: f32 = 2.0
+    pub radius: f32 = 0.98
+    pub centering: f32 = 0.385
+    pub level: f32 = 0.474
+    pub min_neighbors: f32 = 1.29
+    pub anisotropy: f32 = 1.0
+    pub floor: bool = false
+    pub stride: u64 = 1
+    pub budget: u64 = 950_000_000
+}
+
+pub struct Field {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub plane: u64
+    pub dx: f32
+    pub x0: f32
+    pub y0: f32
+    pub z0: f32
+    pub iso: f32
+    pub density: Vec<f32>
+    pub support: Vec<f32>
+}
+
+@derive(Copy)
+pub enum SurfaceError {
+    InvalidInput
+    TooLarge
+}
+
+priv fn aligned_cells(extent: f32) -> u64 {
+    8*std.f32.ceil(extent/8.0).to_u64()+1
+}
+
+/// Approximate the integral of eight poly6 kernels per solver cell.
+pub fn normalization(radius: f32) -> f32 {
+    5.10633473 * radius * radius * radius
+}
+
+/// Reconstruct an arbitrary point cloud supplied as [x0,y0,z0,x1,...].
+/// The active bounds are aligned to the same lattice in every frame.
+pub fn reconstruct(xyz: [f32], spacing: f32, options: SurfaceOptions) -> Field fails { SurfaceError } {
+    let opt = options
+    let k = opt.samples_per_cell
+    let step = opt.stride
+    if xyz.len()%3 != 0 || step == 0 || !(spacing > 0.0) || !std.f32.is_finite(spacing) ||
+        !(k >= 1.0 && k <= 8.0 && opt.radius > 0.2 && opt.radius <= 1.6) ||
+        !(opt.centering >= 0.0 && opt.centering <= 1.0 && opt.level > 0.0 &&
+        opt.anisotropy >= 0.0 && opt.anisotropy <= 1.0) { fail .InvalidInput }
+    let count = xyz.len()/3
+    let n = if count == 0 { 0u64 } else { 1+(count-1)/step }
+    let h = spacing*std.f32.cbrt(step.to_f32())
+    let inv = 1.0/h
+    let dx = h/k
+    let iso = normalization(opt.radius) * opt.level
+    let lower = [0.0f32,0.0,0.0]
+    let upper = [0.0f32,0.0,0.0]
+    if n > 0 {
+        for j in 0..3u64 { lower[j] = xyz[j]
+            upper[j] = xyz[j] }
+    }
+    for i in 0..n {
+        for j in 0..3u64 {
+            let t = xyz[i*step*3+j]
+            if !std.f32.is_finite(t) { fail .InvalidInput }
+            lower[j] = std.num.min(lower[j],t)
+            upper[j] = std.num.max(upper[j],t)
+        }
+    }
+    // Pad with seven cells to bound every anisotropic kernel, including
+    // a one-ring search and the two outer samples for central differences.
+    let dims = [0u64,0,0]
+    for j in 0..3u64 {
+        lower[j] = std.f32.floor(lower[j]/dx)-std.f32.ceil(7.0*k)
+        let length = std.f32.ceil(upper[j]/dx)+std.f32.ceil(7.0*k)-lower[j]
+        if !(length >= 1.0 && length < 100000.0) { fail .TooLarge }
+        dims[j] = aligned_cells(length)
+        lower[j] *= dx
+    }
+    let nx = dims[0]
+    let ny = dims[1]
+    let nz = dims[2]
+    let plane = nx*ny
+    if plane*nz > opt.budget || n > 0xffff_fffe { fail .TooLarge }
+    let field = Vec.filled<f32>(plane*nz,0.0)
+    let weights = Vec.filled<f32>(n,0.0)
+    if n != 0 {
+        let support = 1.21f32
+        let row = std.f32.ceil(nx.to_f32()/(k*support)).to_u64()
+        let slab = row*std.f32.ceil(ny.to_f32()/(k*support)).to_u64()
+        let total = slab*std.f32.ceil(nz.to_f32()/(k*support)).to_u64()
+        let offsets = Vec.filled<u32>(total+1,0)
+        let ordered = Vec.filled<f32>(3*n,0.0)
+        let ids = Vec.filled<u32>(n,0)
+        {
+            let input = Vec.filled<f32>(3*n,0.0)
+            for a in 0..n {
+                for j in 0..3u64 { input[3*a+j] = (xyz[3*a*step+j]-lower[j])*inv }
+            }
+            bins(input,mut offsets,mut ordered,mut ids,row,slab,1.0/support)
+        }
+        let floor_z = if opt.floor { -lower[2]*inv } else { -1.0f32 }
+        density(ordered,offsets,ids,mut weights,mut field,row,slab,1.0/support,
+                nx,plane,k,opt.radius,opt.centering,floor_z,opt.min_neighbors,opt.anisotropy)
+    }
+    Field { nx,ny,nz,plane,dx,x0:lower[0],y0:lower[1],z0:lower[2],iso,
+            density:field,support:weights }
+}

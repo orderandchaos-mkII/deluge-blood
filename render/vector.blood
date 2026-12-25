@@ -1,0 +1,84 @@
+namespace optics
+
+/// Linear RGB triples, positions and directions share the same contiguous
+/// three-component representation. All geometry uses the solver's axes.
+@derive(Copy)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub const ZERO: V3 = V3 { x: 0.0,y: 0.0,z: 0.0 }
+pub const ONE: V3 = V3 { x: 1.0,y: 1.0,z: 1.0 }
+
+@inline(always)
+pub fn v3(x: f32,y: f32,z: f32) -> V3 { V3 { x,y,z } }
+
+@inline(always)
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x+b.x,a.y+b.y,a.z+b.z) }
+
+@inline(always)
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x-b.x,a.y-b.y,a.z-b.z) }
+
+@inline(always)
+pub fn V3.hadamard(a: V3,b: V3) -> V3 { v3(a.x*b.x,a.y*b.y,a.z*b.z) }
+
+@inline(always)
+pub fn V3.scale(a: V3, b: f32) -> V3 { v3(a.x*b,a.y*b,a.z*b) }
+
+@inline(always)
+pub fn V3.mad(a: V3,b: V3,t: f32) -> V3 { v3(a.x+b.x*t,a.y+b.y*t,a.z+b.z*t) }
+
+@inline(always)
+pub fn V3.mix(a: V3, b: V3,t: f32) -> V3 { a.mad(b.sub(a),t) }
+
+@inline(always)
+pub fn V3.dot(a: V3,b: V3) -> f32 { a.x*b.x+a.y*b.y+a.z*b.z }
+
+@inline(always)
+pub fn V3.cross(a: V3,b: V3) -> V3 {
+    v3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x)
+}
+
+@inline(always)
+pub fn V3.unit(a: V3) -> V3 { a.scale(1.0/std.f32.sqrt(a.dot(a)+1.0e-24)) }
+
+@inline(always)
+pub fn V3.max(a: V3) -> f32 { std.num.max(a.x,std.num.max(a.y,a.z)) }
+
+@inline(always)
+pub fn V3.min(a: V3) -> f32 { std.num.min(a.x,std.num.min(a.y,a.z)) }
+
+@inline(always)
+pub fn saturate(a: f32) -> f32 { deluge.cap(a,0.0,1.0) }
+
+@inline(always)
+priv fn rcp(x: f32) -> f32 {
+    if std.f32.abs(x) < 1.0e-18 { return if x < 0.0 { -1.0e18f32 } else { 1.0e18f32 } }
+    1.0/x
+}
+
+@derive(Copy)
+pub struct Ray {
+    pub origin: V3
+    pub direction: V3
+    pub inverse: V3
+}
+
+@inline(always)
+pub fn ray(origin: V3, dir: V3) -> Ray {
+    Ray { origin, direction:dir, inverse:v3(rcp(dir.x),rcp(dir.y),rcp(dir.z)) }
+}
+
+@inline(always)
+pub fn Ray.at(r: Ray,t: f32) -> V3 { r.origin.mad(r.direction,t) }
+
+@inline(always)
+pub fn Ray.interval(r: Ray,lo: V3,hi: V3) -> (f32,f32) {
+    let a = lo.sub(r.origin).hadamard(r.inverse)
+    let b = hi.sub(r.origin).hadamard(r.inverse)
+    let near = v3(std.num.min(a.x,b.x),std.num.min(a.y,b.y),std.num.min(a.z,b.z))
+    let far = v3(std.num.max(a.x,b.x),std.num.max(a.y,b.y),std.num.max(a.z,b.z))
+    (near.max(),far.min())
+}

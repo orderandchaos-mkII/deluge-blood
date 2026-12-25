@@ -38,7 +38,7 @@ pub fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32],
 // The weighted neighbourhood covariance follows the local flow sheet. We
 // regularize before inversion instead of diagonalizing each small matrix.
 // det(metric) = 1 preserves kernel volume under anisotropic stretching.
-pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], row: u64, slab: u64, inv: f32, nx: u64, plane: u64, voxels: f32, radius: f32, mean: f32, floor_z: f32) {
+pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], row: u64, slab: u64, inv: f32, nx: u64, plane: u64, voxels: f32, radius: f32, mean: f32, floor_z: f32, threshold: f32, warp: f32) {
     let inv2 = inv * inv
     let support = radius * voxels
     let r2 = support * support
@@ -90,7 +90,7 @@ pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut 
         }
         weight[ids[a].to_u64()] = w
         // Disconnected markers are rendered as separate moving droplets.
-        if w < 1.29 {
+        if w < threshold {
             continue
         }
         let scale = 1.0 / w
@@ -103,7 +103,14 @@ pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut 
         xy = xy * scale - mx * my
         xz = xz * scale - mx * mz
         yz = yz * scale - my * mz
-        let reg = 0.019 + 0.088 * (xx + yy + zz)
+        let trace = xx + yy + zz
+        let reg = 0.019 + 0.088 * trace + (1.0 - warp)*trace/3.0
+        xx *= warp
+        yy *= warp
+        zz *= warp
+        xy *= warp
+        xz *= warp
+        yz *= warp
         xx += reg
         yy += reg
         zz += reg
@@ -155,7 +162,7 @@ pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut 
 }
 
 // Smooth the velocities in a compact neighbourhood of each surface vertex.
-// Use physical coordinates in the hash, Blender axes in the result.
+// All velocity components remain in the input basis.
 pub fn velocities(ordered: [f32], start: [u32], ids: [u32], velocity: [f32], verts: [f32], mut result: [f32], row: u64, slab: u64, inv: f32) {
     let inv2 = inv * inv
     for a in 0..verts.len() / 3 {
@@ -190,7 +197,7 @@ pub fn velocities(ordered: [f32], start: [u32], ids: [u32], velocity: [f32], ver
         }
         if w > 0.000001 {
             result[p] = vx / w
-            result[p + 1] = -vy / w
+            result[p + 1] = vy / w
             result[p + 2] = vz / w
         }
     }

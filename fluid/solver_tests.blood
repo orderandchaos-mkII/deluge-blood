@@ -34,7 +34,7 @@ test "a lone marker belongs to spray, not the continuous surface" {
     assert start[445] == 1
     let weight = Vec.filled<f32>(1, 0.0)
     let field = Vec.filled<f32>(1000, 0.0)
-    density(sorted, start, ids, mut weight, mut field, 10, 100, 0.8, 10, 100, 1.0, 1.0, 0.5, 4.0)
+    density(sorted, start, ids, mut weight, mut field, 10, 100, 0.8, 10, 100, 1.0, 1.0, 0.5, 4.0, 1.29, 1.0)
     assert weight[0] == 1.0
     assert field[666] == 0.0
 }

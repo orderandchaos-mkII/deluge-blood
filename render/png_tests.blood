@@ -1,0 +1,20 @@
+namespace optics
+
+test "PNG encodes all channel counts losslessly and rejects a corrupt stream" {
+    for channels in [1u64,3,4] {
+        let image = Image.black(13,17,channels)
+        for i in 0..image.pixels.len() { image.pixels[i] = ((i*47+i/11)%256).to_u8() }
+        let wire = image.png()
+        let .Ok(decoded) = try png_decode(wire) else {
+            assert false
+            return
+        }
+        assert decoded.width == image.width
+        assert decoded.height == image.height
+        assert decoded.channels == channels
+        assert decoded.pixels == image.pixels
+        wire[27] = 123
+        let bad = try png_decode(wire)
+        assert bad.is_err()
+    }
+}
