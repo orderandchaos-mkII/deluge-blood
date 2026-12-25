@@ -1,6 +1,7 @@
 # Local production media, input archive, baked caches and large renders
 *.flow
-*.partialreference/
+*.partial
+reference/
 output/
 audio/
 .work/
