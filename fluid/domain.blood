@@ -1,0 +1,89 @@
+namespace deluge
+
+/// MAC grid with two guard cells on each side. Metres, z up, x centred
+/// about zero. The second axis begins at zero, as does the floor.
+@derive(Copy)
+pub struct Grid {
+    pub h: f32
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub slab: u64
+    pub size: u64
+}
+
+pub fn Grid.new(width: f32, depth: f32, height: f32, h: f32) -> Grid {
+    assert h > 0.0 && width >= 2.0*h && depth >= 2.0*h && height >= 2.0*h
+    let nx = 2 * std.f32.ceil(0.5*width/h).to_u64() + 4
+    let ny = std.f32.ceil(depth/h).to_u64() + 4
+    let nz = std.f32.ceil(height/h).to_u64() + 4
+    let slab = nx * ny
+    let size = slab * nz
+    assert size < 4_294_967_295
+    Grid { h, nx, ny, nz, slab, size }
+}
+
+pub fn Grid.center(g: Grid, i: u64) -> (f32, f32, f32) {
+    let x = (i % g.nx).to_f32() + 0.5 - g.nx.to_f32() * 0.5
+    let y = ((i / g.nx) % g.ny).to_f32() - 1.5
+    let z = (i / g.slab).to_f32() - 1.5
+    (x * g.h, y * g.h, z * g.h)
+}
+
+pub fn Grid.cell(g: Grid,x: f32,y: f32,z: f32) -> u64 {
+    cell_at(x,y,z,g.nx,g.slab,1.0/g.h)
+}
+
+pub fn Grid.boundary(g: Grid) -> Vec<u8> {
+    let solid = Vec.filled<u8>(g.size,1)
+    for k in 2..g.nz-2 {
+        for j in 2..g.ny-2 {
+            let start = k * g.slab + j * g.nx
+            for i in start+2..start+g.nx-2 { solid[i] = 0 }
+        }
+    }
+    solid
+}
+
+@derive(Copy)
+pub struct Box3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub width: f32
+    pub depth: f32
+    pub height: f32
+}
+
+pub fn bounds(x: f32,y: f32,z: f32,width: f32,depth: f32,height: f32) -> Box3 {
+    Box3 { x,y,z,width,depth,height }
+}
+
+pub fn Box3.contains(b: Box3, x: f32, y: f32, z: f32) -> bool {
+    std.f32.abs(x-b.x) < b.width*0.5 && std.f32.abs(y-b.y) < b.depth*0.5 &&
+        std.f32.abs(z-b.z) < b.height*0.5
+}
+
+priv fn interval(lo: f32, hi: f32, size: u64) -> (u64,u64) {
+    let a = cap(std.f32.floor(lo + 0.5),2.0,(size-2).to_f32())
+    let b = cap(std.f32.ceil(hi - 0.5),2.0,(size-2).to_f32())
+    (a.to_u64(),b.to_u64())
+}
+
+pub fn Grid.obstacle(g: Grid, mut solid: [u8], b: Box3) {
+    let shift = 0.5 * g.nx.to_f32()
+    let (x0,x1) = interval(shift+(b.x-0.5*b.width)/g.h,shift+(b.x+0.5*b.width)/g.h,g.nx)
+    let (y0,y1) = interval(2.0+(b.y-0.5*b.depth)/g.h,2.0+(b.y+0.5*b.depth)/g.h,g.ny)
+    let (z0,z1) = interval(2.0+(b.z-0.5*b.height)/g.h,2.0+(b.z+0.5*b.height)/g.h,g.nz)
+    for k in z0..z1 {
+        for j in y0..y1 {
+            let start = k * g.slab + j * g.nx
+            for i in x0..x1 { solid[start+i] = 1 }
+        }
+    }
+}
+
+/// Capacity in markers for the requested maximum fluid volume in m³.
+pub fn Grid.capacity(g: Grid, cubic_metres: f32) -> u64 {
+    std.f32.ceil(cubic_metres * 8.0 / (g.h*g.h*g.h)).to_u64()
+}

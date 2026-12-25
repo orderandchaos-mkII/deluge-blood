@@ -1,16 +1,5 @@
 namespace deluge
 
-test "panel travel is monotone and limited by its stop" {
-    assert gate_width(-0.1) == 0.0
-    let last: f32 = 0.0
-    for i in 0..121u64 {
-        let width = gate_width(i.to_f32() / 144.0)
-        assert width >= last
-        assert width <= 0.4981
-        last = width
-    }
-    assert last > 0.4979
-}
 
 test "one pressure cell eliminates divergence and respects a closed face" {
     let p = Vec.filled<f32>(125, 0.0)
@@ -34,15 +23,6 @@ test "one pressure cell eliminates divergence and respects a closed face" {
     assert divergence == 0.0
 }
 
-test "inlet reports insufficient capacity without writing beyond it" {
-    let points = Vec.filled<f32>(7, 0.0)
-    let phase = Vec.filled<f32>(80 * 80, 0.0)
-    let flow = Vec.filled<f32>(40 * 40, 0.0)
-    let controls = [1.06f32, 0.111, 0.454, 8.96, 8.90, 2.18]
-    let n = emit(mut points, mut phase, mut flow, 0, 78, 40, 40, 0.1, 0.2, 0.02, controls)
-    assert n == 2
-    assert points[1] > 0.0
-}
 
 test "a lone marker belongs to spray, not the continuous surface" {
     let q = [6.0f32, 6.0, 6.0]
@@ -98,4 +78,44 @@ test "the film drains downward and leaves a mark" {
     film[75] = 0.0
     drain(mut film,mut scratch,mut stain,mut pixels,10,10,1.0)
     assert pixels[75] > 0
+}
+
+test "a fast droplet is absorbed at its first crossing, at the correct wall position" {
+    let drop = [0.4f32,0.032,0.80,1.0,-7.0,0.5,0.002,103.0]
+    let events = Vec.filled<f32>(7,0.0)
+    let counts = Vec.filled<u32>(1,0)
+    let panels = [0.0f32,0.0,1.0,0.0,0.0,1.0,1.0,0.45]
+    let solid = Vec.filled<u8>(20,0)
+    let cells = Vec.filled<u8>(20,0)
+    let n = flight(mut drop,panels,solid,cells,mut events,mut counts,10,100,0.02,0.01,3.5,6.49)
+    assert n == 0
+    assert counts[0] == 1
+    assert events[0] > 0.854
+    assert events[0] < 0.855
+    assert events[2] > 6.9
+    assert events[5] == 103.0
+}
+
+test "a fast graze spreads pigment along the wall and leaves smaller beads" {
+    let events = [0.37f32,0.37,5.3,6.1,0.0,1.0,0.0]
+    let film = Vec.filled<f32>(8100,0.0)
+    spread(events,mut film,90,90,100.0,0.0,0.03,0)
+    let count: u64 = 0
+    for i in 0..film.len() {
+        if film[i] > 0.0 {
+            count += 1
+        }
+    }
+    for j in 1..4u64 {
+        spread(events,mut film,90,90,100.0,0.0,0.03,j)
+    }
+    let final: u64 = 0
+    for i in 0..film.len() {
+        if film[i] > 0.0 {
+            final += 1
+        }
+    }
+    assert count > 0
+    assert final > count
+    assert film[37 * 90 + 41] > film[37 * 90 + 33]
 }

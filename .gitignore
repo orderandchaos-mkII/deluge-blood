@@ -1,5 +1,6 @@
 # Local production media, input archive, baked caches and large renders
-reference/
+*.flow
+*.partialreference/
 output/
 audio/
 .work/
@@ -12,7 +13,4 @@ hello/
 install.sh
 .blood/
 
-# Python and macOS
-__pycache__/
-*.py[cod]
 .DS_Store

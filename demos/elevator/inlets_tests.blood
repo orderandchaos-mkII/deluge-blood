@@ -1,0 +1,21 @@
+namespace elevator
+test "panel travel is monotone and limited by its stop" {
+    assert gate_width(-0.1) == 0.0
+    let last: f32 = 0.0
+    for i in 0..121u64 {
+        let width = gate_width(i.to_f32() / 144.0)
+        assert width >= last
+        assert width <= 0.4981
+        last = width
+    }
+    assert last > 0.4979
+}
+test "inlet reports insufficient capacity without writing beyond it" {
+    let points = Vec.filled<f32>(7, 0.0)
+    let phase = Vec.filled<f32>(80 * 80, 0.0)
+    let flow = Vec.filled<f32>(40 * 40, 0.0)
+    let controls = [1.06f32, 0.111, 0.454, 8.96, 8.90, 2.18]
+    let n = emit(mut points, mut phase, mut flow, 0, 78, 40, 40, 0.1, 0.2, 0.02, controls)
+    assert n == 2
+    assert points[1] > 0.0
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "dam"
+    entry: "dam.main"
+    deps: [ Dep { name: "deluge" } ]
+}

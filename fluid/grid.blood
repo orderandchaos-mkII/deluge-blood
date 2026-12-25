@@ -29,7 +29,6 @@ priv fn scatter(mut g: [f32], mut mass: [f32], b: u64, row: u64, slab: u64, u: f
     }
 }
 
-@export("deluge_scatter")
 pub fn deposit(pts: [f32], mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, slab: u64, inv: f32) {
     let row3 = 3 * nx
     let slab3 = 3 * slab
@@ -50,8 +49,7 @@ pub fn deposit(pts: [f32], mut g: [f32], mut mass: [f32], mut occupied: [u8], nx
 
 // Keep the unprojected field for FLIP differences. For faces at a solid,
 // substitute the normal speed of that solid (or prescribed boundary flux).
-@export("deluge_faces")
-pub fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f32], nx: u64, slab: u64, dt: f32) {
+pub fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f32], nx: u64, slab: u64, dt: f32, gravity: f32) {
     for i in slab..solid.len() {
         let b = 3 * i
         let edge = solid[i] == 1
@@ -74,7 +72,7 @@ pub fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f32
         w = mass[b + 2]
         if w > 0.000001 {
             old[b + 2] = g[b + 2] / w
-            g[b + 2] = old[b + 2] - dt * 9.81
+            g[b + 2] = old[b + 2] - dt * gravity
             if edge || solid[i - slab] == 1 {
                 g[b + 2] = 0.0
             }
@@ -90,7 +88,6 @@ pub fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], inlet: [f32
 
 // Gauge pressure in velocity units dt/(rho*h). Dirichlet on the free
 // surface, Neumann against walls. Warm-start in cells that stay wet.
-@export("deluge_rhs")
 pub fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f32], mut stencil: [f32], mut cells: [u32], nx: u64, slab: u64, drift: f32) -> u64 {
     let n: u64 = 0
     for i in 0..solid.len() {
@@ -120,7 +117,6 @@ pub fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f3
 
 // Sparse symmetric successive over-relaxation. The alternating order avoids
 // biasing the solution toward a particular end of the hall.
-@export("deluge_relax")
 pub fn relax(mut pressure: [f32], stencil: [f32], cells: [u32], nx: u64, slab: u64, passes: u64, omega: f32) {
     for pass in 0..passes {
         let reverse = pass % 2 == 1
@@ -140,7 +136,6 @@ pub fn relax(mut pressure: [f32], stencil: [f32], cells: [u32], nx: u64, slab: u
 }
 
 // Apply each pressure impulse once to all its non-solid faces.
-@export("deluge_project")
 pub fn project(mut g: [f32], pressure: [f32], cells: [u32], solid: [u8], nx: u64, slab: u64) {
     for a in 0..cells.len() {
         let i = cells[a].to_u64()
@@ -184,12 +179,12 @@ priv fn sample_field(g: [f32], b: u64, row: u64, slab: u64, x: f32, y: f32, z: f
     return (1.0 - dz) * low + dz * high
 }
 
-@export("deluge_transport")
-pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32) {
+pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
     let slab3 = slab * 3
     let n = pts.len() / 7
+    let limit = 0.97 / (dt * inv)
     let radius = 0.165 / inv
     for a in 0..n {
         let p = a * 7
@@ -205,19 +200,19 @@ pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, sla
         // Sub-voxel drift at solid boundaries destabilizes thin floor
         // layers. Use a more PIC-like transfer in that small boundary band.
         let free = cap((pts[p + 2] - 0.061) * 6.7, 0.0, 1.0)
-        let mix = blend - 0.078 * (1.0 - free)
-        pts[p + 3] = cap(u + mix * du, -16.0, 16.0)
-        pts[p + 4] = cap(v + mix * dv, -16.0, 16.0)
-        pts[p + 5] = cap(w + mix * dw, -16.0, 16.0)
+        let mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
+        pts[p + 3] = cap(u + mix * du, -limit, limit)
+        pts[p + 4] = cap(v + mix * dv, -limit, limit)
+        pts[p + 5] = cap(w + mix * dw, -limit, limit)
         // Retain a fraction of the sub-grid residual during transport to
         // avoid overdamping free sheets. The MAC field supplies the rest.
         u += advect * free * mix * du
         v += advect * free * mix * dv
         w += advect * free * mix * dw
         // Test face crossings in each direction.
-        let tx = pts[p] + dt * cap(u, -16.0, 16.0)
-        let ty = pts[p + 1] + dt * cap(v, -16.0, 16.0)
-        let tz = pts[p + 2] + dt * cap(w, -16.0, 16.0)
+        let tx = pts[p] + dt * cap(u, -limit, limit)
+        let ty = pts[p + 1] + dt * cap(v, -limit, limit)
+        let tz = pts[p + 2] + dt * cap(w, -limit, limit)
         let ix = x.to_u64()
         let iy = y.to_u64()
         let iz = z.to_u64()
@@ -243,11 +238,35 @@ pub fn transport(mut pts: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, sla
         }
         if tz < radius {
             tz = radius
-            pts[p + 3] *= 0.999
-            pts[p + 4] *= 0.999
+            pts[p + 3] *= 1.0 - floor_drag * 0.01282
+            pts[p + 4] *= 1.0 - floor_drag * 0.01282
         }
         pts[p] = tx
         pts[p + 1] = cap(ty, 0.0001, reach)
         pts[p + 2] = tz
+    }
+}
+
+// A marker centred exactly on a MAC face can leave the opposite face of
+// its cell without support. Using zero there spuriously compresses a
+// translating free surface. Extend the same component across that cell,
+// including its pre-force value so the FLIP difference remains correct.
+pub fn complete_faces(mut v: [f32], mut old: [f32], mass: [f32], occupied: [u8], solid: [u8], nx: u64, slab: u64) {
+    let stride = [1u64,nx,slab]
+    for i in slab..occupied.len()-slab {
+        if occupied[i] == 0 || solid[i] != 0 { continue }
+        for axis in 0..3u64 {
+            let d = stride[axis]
+            let a = 3*i + axis
+            let b = a+3*d
+            if mass[a] <= 0.000001 && mass[b] > 0.000001 && solid[i-d] == 0 && occupied[i-d] == 0 {
+                v[a] = v[b]
+                old[a] = old[b]
+            }
+            if mass[b] <= 0.000001 && mass[a] > 0.000001 && solid[i+d] == 0 && occupied[i+d] == 0 {
+                v[b] = v[a]
+                old[b] = old[a]
+            }
+        }
     }
 }

@@ -1,0 +1,67 @@
+namespace deluge
+
+/// Portable particle frames. Millimetre fractions in little-endian u16,
+/// scaled independently along each axis. Layout and scale are in the file.
+/// Stable indices permit centred shutter velocities without saving the grid.
+pub struct Frame {
+    pub number: u64
+    pub h: f32
+    pub time: f32
+    pub xyz: Vec<f32>
+}
+
+pub fn pack_frame(s: Solver, number: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(40 + 6*s.count)
+    let g = s.grid
+    let dx = g.h*(g.nx-4).to_f32()
+    let sx = dx/65535.0
+    let sy = g.h*(g.ny-4).to_f32()/65535.0
+    let sz = g.h*(g.nz-4).to_f32()/65535.0
+    out.push_str("DLG1")
+    out.push_u32_le(number.to_u32())
+    out.push_u32_le(s.count.to_u32())
+    out.push_u32_le(std.f32.to_bits(g.h))
+    out.push_u32_le(std.f32.to_bits(s.time.to_f32()))
+    out.push_u32_le(std.f32.to_bits(sx))
+    out.push_u32_le(std.f32.to_bits(sy))
+    out.push_u32_le(std.f32.to_bits(sz))
+    for i in 0..s.count {
+        let p = 7*i
+        out.push_u16_le((cap((s.markers[p]+0.5*dx)/sx,0.0,65535.0)+0.5).to_u16())
+        out.push_u16_le((cap(s.markers[p+1]/sy,0.0,65535.0)+0.5).to_u16())
+        out.push_u16_le((cap(s.markers[p+2]/sz,0.0,65535.0)+0.5).to_u16())
+    }
+    out
+}
+
+@inline(always)
+pub fn load16(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32() | (data[pos+1].to_u32() << 8)
+}
+
+@inline(always)
+pub fn load32(data: [u8], pos: u64) -> u32 {
+    load16(data,pos) | (load16(data,pos+2) << 16)
+}
+
+pub fn unpack_frame(data: [u8]) -> Frame fails { std.Malformed } {
+    if data.len() < 32 || load32(data,0) != 0x31474c44 { fail std.Malformed { at: 0 } }
+    let n = load32(data,8).to_u64()
+    if data.len() != 32+6*n { fail std.Malformed { at: 0 } }
+    let h = std.f32.from_bits(load32(data,12))
+    let t = std.f32.from_bits(load32(data,16))
+    let sx = std.f32.from_bits(load32(data,20))
+    let sy = std.f32.from_bits(load32(data,24))
+    let sz = std.f32.from_bits(load32(data,28))
+    if !std.f32.is_finite(h+t+sx+sy+sz) || h <= 0.0 || sx <= 0.0 || sy <= 0.0 || sz <= 0.0 {
+        fail std.Malformed { at: 0 }
+    }
+    let xyz = Vec.filled<f32>(3*n,0.0)
+    for i in 0..n {
+        let p = 32+6*i
+        xyz[3*i] = (load16(data,p).to_f32()-32767.5)*sx
+        xyz[3*i+1] = load16(data,p+2).to_f32()*sy
+        xyz[3*i+2] = load16(data,p+4).to_f32()*sz
+    }
+    Frame { number: load32(data,4).to_u64(), h, time: t, xyz }
+}

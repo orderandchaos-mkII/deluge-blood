@@ -3,7 +3,6 @@
 // The normal points into the room. World and unfolded coordinates use metres.
 namespace deluge
 
-@export("deluge_contacts")
 pub fn contacts(points: [f32], previous: [f32], panels: [f32], mut touched: [u8], mut events: [f32], h: f32, rate: f32, last: f32, ceiling: f32) -> u64 {
     let n: u64 = 0
     let reach = 0.94 * h
@@ -87,7 +86,6 @@ priv fn dab(mut film: [f32], nx: u64, ny: u64, x: f32, y: f32, radius: f32, ux: 
 
 // The patch grows for several exposures. A marker's identity seeds all
 // daughter drops so the leading edge expands coherently from the impact.
-@export("deluge_spread")
 pub fn spread(events: [f32], mut film: [f32], nx: u64, ny: u64, ppm: f32, base: f32, h: f32, age: u64) {
     for i in 0..events.len() / 7 {
         let p = 7 * i
@@ -138,7 +136,6 @@ pub fn spread(events: [f32], mut film: [f32], nx: u64, ny: u64, ppm: f32, base: 
 // Finite-volume film on vertical panels. A mobile layer runs downslope;
 // adhesion leaves a stained layer behind. Lateral flow favours channels
 // already carrying liquid. Each source distributes exactly its excess flux.
-@export("deluge_drain")
 pub fn drain(mut film: [f32], mut temp: [f32], mut stain: [f32], mut pixels: [u8], nx: u64, ny: u64, step: f32) {
     for y in 1..ny {
         let b = y * nx

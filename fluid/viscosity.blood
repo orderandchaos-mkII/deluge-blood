@@ -1,0 +1,28 @@
+namespace deluge
+
+// Explicit face-centred Laplacian for low kinematic viscosities in m²/s.
+// Neumann at a missing sample, zero normal speed at an immobile solid.
+// Diffuse in a separate array so exchange between valid faces is symmetric.
+pub fn diffuse(mut v: [f32], mass: [f32], solid: [u8], nx: u64, slab: u64, nu_dt_h2: f32) {
+    assert nu_dt_h2 >= 0.0 && nu_dt_h2 <= 0.166667
+    let delta = Vec.filled<f32>(v.len(),0.0)
+    let strides = [1u64,nx,slab]
+    for i in slab..solid.len()-slab {
+        if solid[i] != 0 { continue }
+        for axis in 0..3u64 {
+            let f = 3*i + axis
+            let step = strides[axis]
+            if mass[f] < 0.000001 || solid[i-step] != 0 { continue }
+            for d in strides {
+                let j = i+d
+                let t = 3*j+axis
+                if mass[t] > 0.000001 && solid[j] == 0 && solid[j-step] == 0 {
+                    let flux = nu_dt_h2 * (v[t]-v[f])
+                    delta[f] += flux
+                    delta[t] -= flux
+                }
+            }
+        }
+    }
+    for i in 0..v.len() { v[i] += delta[i] }
+}

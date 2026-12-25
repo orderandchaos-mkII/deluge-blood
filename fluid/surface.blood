@@ -9,7 +9,6 @@ priv fn bucket(x: f32, s: f32, z: f32, row: u64, slab: u64, inv: f32) -> u64 {
 
 // Stable counting sort. Packed ranges avoid linked-list random reads while
 // retaining the source index for persistent spray, attributes and velocity.
-@export("deluge_bins")
 pub fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32], row: u64, slab: u64, inv: f32) {
     let n = points.len() / 3
     for i in 0..n {
@@ -39,7 +38,6 @@ pub fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32],
 // The weighted neighbourhood covariance follows the local flow sheet. We
 // regularize before inversion instead of diagonalizing each small matrix.
 // det(metric) = 1 preserves kernel volume under anisotropic stretching.
-@export("deluge_density")
 pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], row: u64, slab: u64, inv: f32, nx: u64, plane: u64, voxels: f32, radius: f32, mean: f32, floor_z: f32) {
     let inv2 = inv * inv
     let support = radius * voxels
@@ -158,7 +156,6 @@ pub fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut 
 
 // Smooth the velocities in a compact neighbourhood of each surface vertex.
 // Use physical coordinates in the hash, Blender axes in the result.
-@export("deluge_velocities")
 pub fn velocities(ordered: [f32], start: [u32], ids: [u32], velocity: [f32], verts: [f32], mut result: [f32], row: u64, slab: u64, inv: f32) {
     let inv2 = inv * inv
     for a in 0..verts.len() / 3 {
@@ -201,7 +198,6 @@ pub fn velocities(ordered: [f32], start: [u32], ids: [u32], velocity: [f32], ver
 
 // Integrate density through the shallow runout. In water only a few cells
 // deep, the silhouette of individual markers otherwise dominates the glints.
-@export("deluge_columns")
 pub fn columns(field: [f32], mut depth: [f32], plane: u64, bottom: u64, limit: u64, mass: f32, spacing: f32) {
     for k in bottom..limit {
         let start = k * plane
@@ -212,7 +208,6 @@ pub fn columns(field: [f32], mut depth: [f32], plane: u64, bottom: u64, limit: u
 }
 
 // A sliding box sum with zero padding. Three passes approximate a Gaussian.
-@export("deluge_filter")
 pub fn filter_depth(input: [f32], mut output: [f32], rows: u64, cols: u64, stride: u64, step: u64, radius: u64) {
     let scale = 1.0 / (2 * radius + 1).to_f32()
     for j in 0..rows {
@@ -236,7 +231,6 @@ pub fn filter_depth(input: [f32], mut output: [f32], rows: u64, cols: u64, strid
 // the props, and the breakup against the lens housing. The two wider
 // scales carry the wave and its front. A small raw contribution keeps
 // capillary-sized normal changes under the overhead reflection.
-@export("deluge_runout")
 pub fn runout(mut field: [f32], depth: [f32], mid: [f32], low: [f32], nx: u64, plane: u64, limit: u64, x0: f32, s0: f32, spacing: f32, iso: f32, strength: f32) {
     for i in 0..plane {
         let x = (i % nx).to_f32() * spacing + x0

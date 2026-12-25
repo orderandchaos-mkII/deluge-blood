@@ -1,0 +1,137 @@
+// Reusable free-surface FLIP solver. No dependencies on a renderer, room,
+// camera, operating system or file format. The client owns the boundary
+// velocities and may inject markers immediately before each step.
+namespace deluge
+
+@derive(Copy)
+pub struct Options {
+    pub gravity: f32 = 9.81
+    pub flip: f32 = 0.98
+    pub residual_advection: f32 = 0.0
+    pub compression: f32 = 0.0
+    pub viscosity: f32 = 0.0
+    pub max_iterations: u64 = 60
+    pub relative_tolerance: f32 = 0.001
+    pub absolute_tolerance: f32 = 0.000001
+    pub floor_drag: f32 = 0.0
+}
+
+pub struct Solver {
+    pub grid: Grid
+    pub config: Options
+    pub count: u64 = 0
+    pub tick: u64 = 0
+    pub time: f64 = 0.0
+    pub wet: u64 = 0
+    pub markers: Vec<f32>
+    pub inlet: Vec<f32>
+    pub solid: Vec<u8>
+    pub pressure: Vec<f32>
+    pub velocity: Vec<f32>
+    pub stats: Residual = Residual {}
+    priv original: Vec<f32>
+    priv mass: Vec<f32>
+    priv occupied: Vec<u8>
+    priv stencil: Vec<f32>
+    priv active: Vec<u32>
+    priv pcg: Projector
+}
+
+pub fn Solver.new(grid: Grid, capacity: u64, config: Options) -> Solver {
+    let n = grid.size
+    assert config.viscosity >= 0.0 && config.flip >= 0.0 && config.flip <= 1.0
+    Solver {
+        grid, config,
+        markers: Vec.filled<f32>(capacity * 7,0.0),
+        inlet: Vec.filled<f32>(grid.nx * grid.nz,0.0),
+        solid: grid.boundary(), pressure: Vec.filled<f32>(n,0.0),
+        velocity: Vec.filled<f32>(3*n,0.0), original: Vec.filled<f32>(3*n,0.0),
+        mass: Vec.filled<f32>(3*n,0.0), occupied: Vec.filled<u8>(n,0),
+        stencil: Vec.filled<f32>(2*n,0.0), active: Vec.filled<u32>(n,0),
+        pcg: Projector.new()
+    }
+}
+
+/// Metres cubed. Eight equal-volume markers in each initially full cell.
+pub fn Solver.volume(s: Solver) -> f32 {
+    let r = s.grid.h * 0.5
+    s.count.to_f32() * r*r*r
+}
+
+pub fn Solver.add(mut s: Solver,x: f32,y: f32,z: f32,vx: f32,vy: f32,vz: f32) {
+    let p = 7*s.count
+    assert p + 6 < s.markers.len()
+    assert s.solid[s.grid.cell(x,y,z)] == 0
+    s.markers[p] = x
+    s.markers[p+1] = y
+    s.markers[p+2] = z
+    s.markers[p+3] = vx
+    s.markers[p+4] = vy
+    s.markers[p+5] = vz
+    s.markers[p+6] = s.count.to_f32()
+    s.count += 1
+}
+
+pub fn Solver.fill(mut s: Solver, b: Box3, vx: f32,vy: f32,vz: f32) {
+    let g = s.grid
+    for i in 0..g.size {
+        if s.solid[i] != 0 { continue }
+        let (cx,cy,cz) = g.center(i)
+        for k in 0..8u64 {
+            let x = cx + ((k%2).to_f32()-0.5)*g.h*0.5
+            let y = cy + (((k/2)%2).to_f32()-0.5)*g.h*0.5
+            let z = cz + ((k/4).to_f32()-0.5)*g.h*0.5
+            if b.contains(x,y,z) { s.add(x,y,z,vx,vy,vz) }
+        }
+    }
+}
+
+pub fn Solver.speed(s: Solver) -> f32 {
+    let peak: f32 = 0.0
+    for i in 0..s.count {
+        let p = 7*i
+        let vx = s.markers[p+3]
+        let vy = s.markers[p+4]
+        let vz = s.markers[p+5]
+        peak = std.num.max(peak,vx*vx+vy*vy+vz*vz)
+    }
+    std.f32.sqrt(peak)
+}
+
+pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
+    let opt = s.config
+    let h = s.grid.h
+    let acceleration = std.f32.abs(opt.gravity)
+    let del = cap(cfl,0.01,0.93) * h
+    let adv = 2.0*del / std.num.max(0.00001f32,speed + std.f32.sqrt(speed*speed+4.0*del*acceleration))
+    let visc = 0.162 * h*h / std.num.max(opt.viscosity,0.0000000001f32)
+    std.num.min(adv,visc)
+}
+
+pub fn Solver.step(mut s: Solver, dt: f32) {
+    let g = s.grid
+    let cfg = s.config
+    let len = 7 * s.count
+    assert dt > 0.0 && len <= s.markers.len()
+    s.time += dt.to_f64()
+    s.tick += 1
+    if s.count == 0 { return }
+    std.slice.fill(mut s.velocity,0.0)
+    std.slice.fill(mut s.original,0.0)
+    std.slice.fill(mut s.mass,0.0)
+    std.slice.fill(mut s.occupied,0u8)
+    deposit(s.markers[..len],mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+    faces(mut s.velocity,mut s.original,s.mass,s.solid,s.inlet,g.nx,g.slab,dt,cfg.gravity)
+    complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
+    if cfg.viscosity > 0.0 {
+        diffuse(mut s.velocity,s.mass,s.solid,g.nx,g.slab,cfg.viscosity*dt/(g.h*g.h))
+    }
+    s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
+                g.nx,g.slab,cfg.compression*g.h/dt)
+    let cells = s.active[..s.wet]
+    s.stats = s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,cfg.max_iterations,
+                          cfg.relative_tolerance,cfg.absolute_tolerance)
+    project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
+    transport(mut s.markers.slice_mut(0,len),s.velocity,s.original,s.solid,g.nx,g.slab,
+              1.0/g.h,dt,cfg.flip,cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag)
+}

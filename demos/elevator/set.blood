@@ -1,0 +1,61 @@
+// Dimensions in metres. The 1152 × 648 film gate is the calibration grid.
+// The front lens protector is 6 cm from the camera's entrance pupil.
+namespace elevator
+
+pub const DISTANCE: f32 = 6.55
+pub const HEIGHT: f32 = 3.7
+pub const REACH: f32 = 7.25
+pub const RATE: u64 = 144
+pub const LEAD: u64 = 35
+pub const FRAMES: u64 = 157
+pub const CAMERA: optics.Lens = optics.Lens {
+    position: DISTANCE, height: 0.58783784, focal: 969.4, cx: 642.0, cy: 402.0
+}
+
+pub const RECESSES: [f32; 6] = [0.0,1.20,1.72,2.35,2.75,7.35]
+pub const OFFSET: [f32; 5] = [2.19,1.77,1.94,2.04,2.22]
+
+pub fn domain(h: f32) -> deluge.Grid {
+    deluge.Grid.new(4.48,REACH+h,HEIGHT+h,h)
+}
+
+priv fn furnish(mut solids: Vec<deluge.Box3>,side: f32) {
+    for j in 0..5u64 {
+        let a = RECESSES[j]
+        let b = RECESSES[j+1]
+        solids.push(deluge.bounds(side*(OFFSET[j]+0.35),(a+b)*0.5,1.97,0.70,b-a,3.98))
+    }
+    solids.push(deluge.bounds(side*1.764,1.99,0.49,0.23,0.60,0.89))
+    let table = if side < 0.0 { 1.626f32 } else { 1.697f32 }
+    solids.push(deluge.bounds(side*table,2.384,0.534,0.46,0.415,0.098))
+    solids.push(deluge.bounds(side*1.79,3.035,0.267,0.735,0.935,0.315))
+    solids.push(deluge.bounds(side*2.092,3.035,0.611,0.144,0.944,0.62))
+    for i in 0..2u64 {
+        let dy = i.to_f32()*2.0-1.0
+        solids.push(deluge.bounds(side*1.79,3.035+0.412*dy,0.535,0.735,0.128,0.279))
+        for j in 0..2u64 {
+            let dx = j.to_f32()*2.0-1.0
+            solids.push(deluge.bounds(side*(table+0.19*dx),2.384+0.173*dy,0.25,0.071,0.07,0.49))
+            solids.push(deluge.bounds(side*(1.79+0.311*dx),3.035+0.412*dy,0.074,0.073,0.078,0.15))
+        }
+    }
+}
+
+pub fn furniture() -> Vec<deluge.Box3> {
+    let objects = Vec.new<deluge.Box3>()
+    furnish(mut objects,-1.0)
+    furnish(mut objects,1.0)
+    objects.push(deluge.bounds(0.0,DISTANCE+0.21,0.53,2.36,0.54,1.19))
+    objects
+}
+
+pub fn build_set(g: deluge.Grid, mut solid: [u8]) {
+    for obj in furniture() { g.obstacle(mut solid,obj) }
+    for i in 0..g.size {
+        let (x,y,z) = g.center(i)
+        if z > 0.159 && z < 0.60 && y > g.h {
+            let r = 0.247-0.107*z
+            if (x-0.015)*(x-0.015)+(y-0.218)*(y-0.218) < r*r { solid[i] = 1 }
+        }
+    }
+}

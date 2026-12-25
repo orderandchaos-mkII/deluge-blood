@@ -1,0 +1,16 @@
+namespace optics
+
+/// A shifted pinhole camera looking along the positive longitudinal axis.
+@derive(Copy)
+pub struct Lens {
+    pub position: f32
+    pub height: f32
+    pub focal: f32
+    pub cx: f32
+    pub cy: f32
+}
+
+pub fn project(cam: Lens, x: f32, s: f32, z: f32) -> (f32,f32) {
+    let scale = cam.focal / (cam.position - s)
+    (cam.cx + x * scale, cam.cy + (cam.height - z) * scale)
+}

@@ -1,4 +1,4 @@
 Package {
     name: "deluge"
-    ffi: Ffi { symbols: ["deluge_*"] }
+    version: "0.1.0"
 }

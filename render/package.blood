@@ -1,0 +1,4 @@
+Package {
+    name: "optics"
+    deps: [Dep { name: "deluge" }]
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "elevator"
+    entry: "elevator.main"
+    deps: [
+        Dep { name: "deluge" }
+        Dep { name: "optics" }
+    ]
+}

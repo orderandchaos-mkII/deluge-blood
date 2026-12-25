@@ -1,0 +1,174 @@
+// One-way dispersed phase. All coordinates, radii and velocities are in SI.
+// Drop rows are [x, s, z, vx, vs, vz, radius, ID]. IDs stay stable during
+// compaction. No per-frame randomness is applied to an existing particle.
+namespace deluge
+
+@inline(always)
+priv fn cell_at(x: f32, s: f32, z: f32, nx: u64, slab: u64, inv: f32) -> u64 {
+    let ix = (x * inv + nx.to_f32() * 0.5).to_u64()
+    let iy = (s * inv + 2.0).to_u64()
+    let iz = (z * inv + 2.0).to_u64()
+    return ix + iy * nx + iz * slab
+}
+
+// Count markers in each MAC cell. Sparse, energetic cells at a torn
+// interface are potential sources, dense cells reabsorb incoming drops.
+pub fn packing(pts: [f32], mut cells: [u8], nx: u64, slab: u64, inv: f32) {
+    for a in 0..pts.len() / 3 {
+        let i = a * 3
+        let q = cell_at(pts[i],pts[i + 1],pts[i + 2],nx,slab,inv)
+        if cells[q] < 254 {
+            cells[q] += 1
+        }
+    }
+}
+
+// Thin rims occasionally detach a fan of satellite drops. Vary the sampled
+// marker residue each step, independently of particle rows in the inlet.
+pub fn breakup(pts: [f32], prev: [f32], cells: [u8], mut drops: [f32], n: u64, nx: u64, slab: u64, h: f32, step: u64, rate: f32, stride: u64) -> u64 {
+    let out = n
+    let inv = 1.0 / h
+    let seed = advance(1367 + 9781 * step)
+    for a in 0..prev.len() / (3 * stride) {
+        let index = a * stride + seed % stride
+        let i = 3 * index
+        let x = pts[i]
+        let s = pts[i + 1]
+        let z = pts[i + 2]
+        if s < 0.056 || z < 0.14 || z > 3.55 || s > 5.91 {
+            continue
+        }
+        let q = cell_at(x,s,z,nx,slab,inv)
+        if cells[q] > 4 {
+            continue
+        }
+        let vx = (x - prev[i]) * rate
+        let vs = (s - prev[i + 1]) * rate
+        let vz = (z - prev[i + 2]) * rate
+        let speed = std.f32.sqrt(vx * vx + vs * vs + vz * vz)
+        if speed < 2.86 {
+            continue
+        }
+        // Larger deviations where a high speed sheet is turning sharply.
+        let u = advance(31 * seed + index * 397)
+        let dv = cap(0.34 * speed,0.9,3.8)
+        let px = dv * (2.0 * uniform(u) - 1.0)
+        u = advance(u)
+        let ps = dv * (2.0 * uniform(u) - 1.0)
+        u = advance(u)
+        let pz = dv * (2.0 * uniform(u) - 0.60)
+        u = advance(u)
+        let count = 1 + (uniform(u) * 1.23).to_u64()
+        for k in 0..count {
+            if 8 * out + 7 >= drops.len() {
+                return out + 1
+            }
+            let p = 8 * out
+            u = advance(u)
+            let gain = 0.88 + 0.38 * uniform(u)
+            u = advance(u)
+            let j = uniform(u)
+            drops[p] = x
+            drops[p + 1] = s
+            drops[p + 2] = z
+            drops[p + 3] = vx + gain * px
+            drops[p + 4] = vs + gain * ps
+            drops[p + 5] = vz + gain * pz
+            drops[p + 6] = 0.00067 + 0.0037 * j * j * j
+            drops[p + 7] = (u % 16000003).to_f32()
+            out += 1
+        }
+    }
+    return out
+}
+
+// Intersect the entire segment against each finite plane. A fast particle
+// can travel through several wall texels in one step. Deposit at the first
+// intersection, including oblique hits on a return or its end face.
+pub fn flight(mut drops: [f32], panels: [f32], solid: [u8], cells: [u8], mut events: [f32], mut impacts: [u32], nx: u64, slab: u64, h: f32, dt: f32, ceiling: f32, end: f32) -> u64 {
+    let keep: u64 = 0
+    let written: u64 = 0
+    let inv = 1.0 / h
+    for i in 0..drops.len() / 8 {
+        let p = 8 * i
+        let x = drops[p]
+        let s = drops[p + 1]
+        let z = drops[p + 2]
+        let vx = drops[p + 3]
+        let vs = drops[p + 4]
+        let vz = drops[p + 5]
+        let radius = drops[p + 6]
+        let speed = std.f32.sqrt(vx * vx + vs * vs + vz * vz)
+        // Quadratic drag on a small sphere. Evaluate implicitly in speed.
+        let drag = 1.0 / (1.0 + dt * speed * 0.000204 / radius)
+        vx *= drag
+        vs *= drag
+        vz = vz * drag - 9.81 * dt
+        let dx = vx * dt
+        let ds = vs * dt
+        let dz = vz * dt
+        let fraction: f32 = 2.0
+        let hit: u64 = 0
+        let u: f32 = 0.0
+        if x < -1.52 || x > 1.52 || s < 0.21 {
+            for wall in 0..panels.len() / 8 {
+                let b = wall * 8
+                let ax = x - panels[b]
+                let az = s - panels[b + 1]
+                let ix = panels[b + 4]
+                let iy = panels[b + 5]
+                let approach = -dx * ix - ds * iy
+                let d = ax * ix + az * iy - radius
+                if approach <= 0.0 || d > approach || d < -0.70 * h {
+                    continue
+                }
+                let t = cap(d / approach,0.0,1.0)
+                let along = (ax + t * dx) * panels[b + 2] + (az + t * ds) * panels[b + 3]
+                if along >= 0.0 && along <= panels[b + 6] && t < fraction {
+                    fraction = t
+                    u = along + panels[b + 7]
+                    hit = b
+                }
+            }
+        }
+        if fraction <= 1.0 {
+            let height = z + fraction * dz
+            if height > 0.0 && height <= ceiling {
+                let b = 7 * written
+                events[b] = u
+                events[b + 1] = height
+                events[b + 2] = -vx * panels[hit + 4] - vs * panels[hit + 5]
+                events[b + 3] = vx * panels[hit + 2] + vs * panels[hit + 3]
+                events[b + 4] = vz
+                events[b + 5] = drops[p + 7]
+                events[b + 6] = (hit / 8).to_f32()
+                written += 1
+            }
+            continue
+        }
+        let a = x + dx
+        let b = s + ds
+        let c = z + dz
+        if c < radius || b < 0.0 || b > end || a < -2.22 || a > 2.22 || c >= 3.68 {
+            continue
+        }
+        let q = cell_at(a,b,c,nx,slab,inv)
+        // Stop where the incoming trajectory enters a dense part of the
+        // bath. Give the true wall plane priority over a voxelized surface.
+        if cells[q] >= 6 || (solid[q] > 0 && c < 0.96 && b > 1.70) {
+            continue
+        }
+        let r = 8 * keep
+        drops[r] = a
+        drops[r + 1] = b
+        drops[r + 2] = c
+        drops[r + 3] = vx
+        drops[r + 4] = vs
+        drops[r + 5] = vz
+        drops[r + 6] = radius
+        drops[r + 7] = drops[p + 7]
+        keep += 1
+    }
+    impacts[0] = written.to_u32()
+    return keep
+}

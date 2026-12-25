@@ -1,0 +1,38 @@
+namespace deluge
+
+@inline(always)
+pub fn cap(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fn ease(x: f32) -> f32 {
+    let a = cap(x, 0.0, 1.0)
+    return a * a * (3.0 - 2.0 * a)
+}
+
+// Fast, continuous periodic forcing. One cycle per unit.
+pub fn pulse(phase: f32) -> f32 {
+    let offset = phase + 256.0
+    let base = offset.to_u64()
+    let x = offset - base.to_f32()
+    let t = 4.0 * x - 2.0
+    if t < 0.0 {
+        return -t * (t + 2.0)
+    }
+    return t * (t - 2.0)
+}
+
+// Park-Miller stream. All products fit checked u64 arithmetic.
+pub fn advance(a: u64) -> u64 {
+    return (a * 48271) % 2147483647
+}
+
+pub fn uniform(a: u64) -> f32 {
+    return a.to_f32() * 0.0000000004656612873
+}

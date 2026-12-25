@@ -1,0 +1,152 @@
+// Matrix-free, warm-started pressure projection on a compact six-point
+// neighbourhood. Cell 0 represents Dirichlet air or a missing edge.
+// Modified incomplete Cholesky uses a unit diagonal L and explicit D^-1.
+// Reference: Bridson & Müller-Fischer, Fluid Simulation, SIGGRAPH 2007.
+namespace deluge
+
+@derive(Copy)
+pub struct Residual {
+    pub iterations: u64 = 0
+    pub initial: f32 = 0.0
+    pub final_rms: f32 = 0.0
+    pub maximum: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct Row {
+    xm: u32 = 0
+    xp: u32 = 0
+    ym: u32 = 0
+    yp: u32 = 0
+    zm: u32 = 0
+    zp: u32 = 0
+    diag: f32 = 0.0
+    inv: f32 = 0.0
+}
+
+pub struct Projector {
+    priv map: Vec<u32>
+    priv row: Vec<Row>
+    priv r: Vec<f32>
+    priv z: Vec<f32>
+    priv d: Vec<f32>
+    priv ad: Vec<f32>
+}
+
+pub fn Projector.new() -> Projector {
+    Projector {
+        map: [], row: [], r: [], z: [], d: [], ad: []
+    }
+}
+
+priv fn Projector.reserve(mut p: Projector, grid_len: u64, n: u64) {
+    if p.map.len() != grid_len { p.map = Vec.filled<u32>(grid_len,0) }
+    if p.row.len() <= n {
+        let count = n + 1 + n / 3
+        p.row = Vec.filled<Row>(count,Row {})
+        p.r = Vec.filled<f32>(count,0.0)
+        p.z = Vec.filled<f32>(count,0.0)
+        p.d = Vec.filled<f32>(count,0.0)
+        p.ad = Vec.filled<f32>(count,0.0)
+    }
+}
+
+@inline(always)
+priv fn eliminated(row: Row) -> f32 {
+    let edges: f32 = -1.0
+    if row.xp != 0 { edges += 1.0 }
+    if row.yp != 0 { edges += 1.0 }
+    if row.zp != 0 { edges += 1.0 }
+    return row.inv * (1.0 + 0.97 * edges)
+}
+
+priv fn prepare(mut p: Projector, x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64) -> f64 {
+    let n = active.len()
+    for j in 0..n { p.map[active[j].to_u64()] = (j+1).to_u32() }
+    let rr: f64 = 0.0
+    for j in 0..n {
+        let k = active[j].to_u64()
+        let diag = std.f32.round(1.0 / stencil[2*j+1])
+        let row = Row {
+            xm: p.map[k-1], xp: p.map[k+1], ym: p.map[k-nx], yp: p.map[k+nx],
+            zm: p.map[k-slab], zp: p.map[k+slab], diag
+        }
+        let d = diag - eliminated(p.row[row.xm.to_u64()]) - eliminated(p.row[row.ym.to_u64()]) - eliminated(p.row[row.zm.to_u64()])
+        if d < 0.25 * diag { d = diag }
+        row.inv = 1.0 / d
+        p.row[j+1] = row
+        let sum = x[k-1] + x[k+1] + x[k-nx] + x[k+nx] + x[k-slab] + x[k+slab]
+        let residual = stencil[2*j] + (sum - diag*x[k])
+        p.r[j+1] = residual
+        rr += (residual * residual).to_f64()
+    }
+    for k in active { p.map[k.to_u64()] = 0 }
+    rr
+}
+
+priv fn precondition(rows: [Row], r: [f32], mut z: [f32], n: u64) -> f64 {
+    for i in 1..=n {
+        let w = rows[i]
+        z[i] = (r[i] + z[w.xm.to_u64()] + z[w.ym.to_u64()] + z[w.zm.to_u64()]) * w.inv
+    }
+    let dot: f64 = 0.0
+    for j in 0..n {
+        let i = n-j
+        let w = rows[i]
+        z[i] += w.inv * (z[w.xp.to_u64()] + z[w.yp.to_u64()] + z[w.zp.to_u64()])
+        dot += (z[i]*r[i]).to_f64()
+    }
+    dot
+}
+
+priv fn multiply(rows: [Row], d: [f32], mut ad: [f32], n: u64) -> f64 {
+    let dot: f64 = 0.0
+    for i in 1..=n {
+        let w = rows[i]
+        let lo = d[w.xm.to_u64()] + d[w.ym.to_u64()] + d[w.zm.to_u64()]
+        let hi = d[w.xp.to_u64()] + d[w.yp.to_u64()] + d[w.zp.to_u64()]
+        let v = w.diag * d[i] - (lo+hi)
+        ad[i] = v
+        dot += (d[i]*v).to_f64()
+    }
+    dot
+}
+
+/// The pressure unknown has velocity units, p = dt * physical_p / (rho*h).
+/// 'active' must be sorted by cell index. The RHS builder enforces this.
+pub fn Projector.solve(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual {
+    let n = active.len()
+    if n == 0 { return Residual {} }
+    p.reserve(x.len(),n)
+    let initial = prepare(mut p,x,stencil,active,nx,slab)
+    let rr = initial
+    let target = std.num.max(initial*(rel*rel).to_f64(), n.to_f64()*(abs*abs).to_f64())
+    let iterations: u64 = 0
+    if rr > target {
+        let rho = precondition(p.row,p.r,mut p.z,n)
+        for i in 1..=n { p.d[i] = p.z[i] }
+        for step in 0..passes {
+            let dot = multiply(p.row,p.d,mut p.ad,n)
+            if dot <= 0.0 || rho <= 0.0 { break }
+            let alpha = (rho/dot).to_f32()
+            rr = 0.0
+            for j in 0..n {
+                let i = j + 1
+                x[active[j].to_u64()] += alpha*p.d[i]
+                let v = p.r[i] - alpha*p.ad[i]
+                p.r[i] = v
+                rr += (v*v).to_f64()
+            }
+            iterations = step+1
+            if rr <= target { break }
+            let next = precondition(p.row,p.r,mut p.z,n)
+            let beta = (next/rho).to_f32()
+            for i in 1..=n { p.d[i] = p.z[i] + beta*p.d[i] }
+            rho = next
+        }
+    }
+    let peak: f32 = 0.0
+    for i in 1..=n { peak = std.num.max(peak,std.f32.abs(p.r[i])) }
+    Residual { iterations, initial: std.f32.sqrt((initial/n.to_f64()).to_f32()),
+        final_rms: std.f32.sqrt((rr/n.to_f64()).to_f32()), maximum: peak }
+}

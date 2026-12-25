@@ -1,0 +1,87 @@
+// Martin & Moyce (1952), Table 2, height / length = 2. One back wall is the
+// plane of symmetry. No camera, cache, image or shot settings are required.
+namespace dam
+
+@derive(Copy)
+priv struct Measurements {
+    z: f32
+    column: f32
+    energy: f32
+    peak: f32
+    depth_front: f32
+}
+
+priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
+    let g = s.grid
+    let ymax: f32 = 0.0
+    let potential: f64 = 0.0
+    let kinetic: f64 = 0.0
+    let count: u64 = 0
+    let peak: f32 = 0.0
+    let bins = Vec.filled<u32>(g.ny,0)
+    // Integrate the smooth column over one cell behind the back wall.
+    // Record the furthest centre AND a more robust cross-section estimate.
+    for j in 0..s.count {
+        let p = 7*j
+        let x = s.markers[p]
+        let y = s.markers[p+1]
+        let z = s.markers[p+2]
+        let u = s.markers[p+3]
+        let v = s.markers[p+4]
+        let w = s.markers[p+5]
+        assert std.f32.is_finite(x+y+z+u+v+w)
+        assert s.solid[g.cell(x,y,z)] == 0
+        ymax = std.num.max(ymax,y)
+        let d = u*u+v*v+w*w
+        peak = std.num.max(peak,d)
+        potential += z.to_f64()
+        kinetic += d.to_f64()
+        if y < g.h { count += 1 }
+        bins[(y/g.h).to_u64()] += 1
+    }
+    let scaled = (g.nx-4).to_f32()*8.0
+    let column = count.to_f32()*g.h/(scaled*2.0*a)
+    let front: f32 = 0.0
+    for i in 0..bins.len() {
+        if bins[i].to_f32() >= 0.5 * scaled {
+            front = (i+1).to_f32()*g.h/a
+        }
+    }
+    let energy = (potential + 0.5*kinetic/9.81) / (s.count.to_f64()*a.to_f64())
+    Measurements { z: (ymax+g.h*0.25)/a, column, energy: energy.to_f32(), peak: std.f32.sqrt(peak),depth_front: front }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    let resolution = if args.len() > 0 { std.num.parse_u64(args[0])? } else { 24u64 }
+    let frames = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 120u64 }
+    let ratio = if args.len() > 2 { std.num.parse_f32(args[2])? } else { 0.98f32 }
+    assert resolution >= 4 && resolution <= 96 && resolution%4 == 0
+    let a = 0.05715f32
+    let h = a / resolution.to_f32()
+    // A shallow span with free slip models plane symmetry in a 3D solve.
+    let width = 8.0*h
+    let grid = deluge.Grid.new(width,5.5*a,3.0*a,h)
+    let config = deluge.Options { relative_tolerance: 0.0001, max_iterations: 140,
+                                  absolute_tolerance: 0.0000001, flip: ratio }
+    let sim = deluge.Solver.new(grid,grid.capacity(width*2.15*a*a),config)
+    sim.fill(deluge.bounds(0.0,0.5*a,a,width,a,2.0*a),0.0,0.0,0.0)
+    let watch = std.time.Timer.start()
+    let scale = std.f64.sqrt(a.to_f64()/9.81)
+    let start = sim.count
+    assert start == resolution*resolution*128
+    let initial = sim.volume()
+    std.sys.Stdio.write_out("cells_per_a,markers,steps,t_s,tau,T,Z_tip,Z_bulk,H,volume_m3,energy_ratio,max_speed_m_s,cg_iters,initial_rms,final_rms,elapsed_ms\n")?
+    for frame in 0..=frames {
+        let tau = frame.to_f64()/40.0
+        let end = tau*scale
+        while sim.time + 0.000000001 < end {
+            let dt = std.num.min((end-sim.time).to_f32(),sim.step_bound(sim.speed(),0.75))
+            sim.step(dt)
+        }
+        assert sim.count == start && sim.volume() == initial
+        let r = sim.stats
+        let m = measure(sim,a)
+        std.sys.Stdio.write_out("$resolution,$start,${sim.tick},${sim.time},$tau,${tau*std.f64.sqrt(2.0)},${m.z},${m.depth_front},${m.column},$initial,${m.energy},${m.peak},${r.iterations},${r.initial},${r.final_rms},${watch.elapsed_ms()}\n")?
+    }
+}
