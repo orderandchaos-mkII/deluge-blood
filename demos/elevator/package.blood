@@ -2,7 +2,7 @@ Package {
     name: "elevator"
     entry: "elevator.main"
     deps: [
-        Dep { name: "deluge" }
-        Dep { name: "optics" }
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
     ]
 }

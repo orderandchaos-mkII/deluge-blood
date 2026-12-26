@@ -45,8 +45,10 @@ test "Deluge Studio renders truecolor half-block canvas and responds to controls
         assert bytes2 > 0
         assert app.contains("Wine") && app.contains("Step 2")
 
-        // Reset restores step_count to 0.
+        // Toggle Play/Pause and Reset.
+        assert !state.playing
+        assert update(mut state, .TogglePlay) is .Redraw && state.playing
         assert update(mut state, .Reset) is .Redraw
-        assert state.step_count == 0
+        assert state.step_count == 0 && !state.playing
     }
 }

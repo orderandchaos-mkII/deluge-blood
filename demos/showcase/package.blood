@@ -3,7 +3,7 @@ Package {
     entry: "showcase.main"
     caps: [.Env, .Stdio, .Fs, .Clock, .Scheduler]
     deps: [
-        Dep { name: "deluge" }
-        Dep { name: "optics" }
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
     ]
 }

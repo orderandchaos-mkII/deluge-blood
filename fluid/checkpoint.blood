@@ -1,0 +1,92 @@
+// Full zstd-compressed + CRC32-checked solver checkpoints (`CKP1`).
+// Captures positions, velocities, APIC gradients, pressure warm-start, tick and clock
+// so long simulations can pause/resume or branch bit-identically.
+namespace deluge
+
+priv const CKP1_MAGIC: [u8; 4] = [67u8, 75, 80, 49]
+
+/// Serialize full solver state (positions, velocities, APIC gradients, pressure,
+/// clock and tick) into a zstd-compressed, CRC32-verified checkpoint buffer.
+pub fn Solver.save_checkpoint(s: Solver) -> Vec<u8> {
+    let raw = Vec.with_capacity<u8>(64 + s.particles.len() * 24 + s.gradients.len() * 4 + s.pressure.len() * 4)
+    raw.push_u64_le(s.tick)
+    raw.push_u64_le(std.f64.to_bits(s.time))
+    raw.push_u64_le(s.grid.nx)
+    raw.push_u64_le(s.grid.ny)
+    raw.push_u64_le(s.grid.nz)
+    raw.push_u32_le(std.f32.to_bits(s.grid.h))
+    raw.push_u64_le(s.particles.len())
+    raw.push_u64_le(s.gradients.len())
+    raw.push_u64_le(s.pressure.len())
+    for p in s.particles {
+        raw.push_u32_le(std.f32.to_bits(p.x))
+        raw.push_u32_le(std.f32.to_bits(p.y))
+        raw.push_u32_le(std.f32.to_bits(p.z))
+        raw.push_u32_le(std.f32.to_bits(p.vx))
+        raw.push_u32_le(std.f32.to_bits(p.vy))
+        raw.push_u32_le(std.f32.to_bits(p.vz))
+    }
+    for g in s.gradients { raw.push_u32_le(std.f32.to_bits(g)) }
+    for p in s.pressure { raw.push_u32_le(std.f32.to_bits(p)) }
+    let crc = std.hash.crc32(raw)
+    let packed = std.compress.zstd.compress(raw)
+    let out = Vec.with_capacity<u8>(12 + packed.len())
+    out.push_bytes(CKP1_MAGIC)
+    out.push_u32_le(crc)
+    out.push_u32_le(raw.len().to_u32())
+    out.push_bytes(packed)
+    out
+}
+
+/// Restore full solver state from a `CKP1` checkpoint into an identically sized `Solver`.
+pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
+    if data.len() < 12 || data[0] != CKP1_MAGIC[0] || data[1] != CKP1_MAGIC[1] ||
+       data[2] != CKP1_MAGIC[2] || data[3] != CKP1_MAGIC[3] {
+        fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "bad CKP1 header" }
+    }
+    let want_crc = std.bytes.load_u32_le(data, 4)
+    let raw_len = std.bytes.load_u32_le(data, 8).to_u64()
+    if raw_len < 68 || raw_len > 536_870_912 {
+        fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "unreasonable payload length" }
+    }
+    let raw_opt: Option<Vec<u8>> = try std.compress.zstd.decompress(data[12..], raw_len)
+    let .Some(raw) = raw_opt else {
+        fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "zstd decompression failed" }
+    }
+    if std.hash.crc32(raw) != want_crc || raw.len() != raw_len {
+        fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "CRC32 mismatch or truncated payload" }
+    }
+    let r = std.bytes.Reader.new(raw)
+    let tick = r.u64_le() ?? 0
+    let time = std.f64.from_bits(r.u64_le() ?? 0)
+    let nx = r.u64_le() ?? 0
+    let ny = r.u64_le() ?? 0
+    let nz = r.u64_le() ?? 0
+    let h = std.f32.from_bits(r.u32_le() ?? 0)
+    if nx != s.grid.nx || ny != s.grid.ny || nz != s.grid.nz || std.f32.abs(h - s.grid.h) > 1.0e-7 {
+        fail Error { kind: .InvalidGrid, field: "checkpoint.grid", detail: "grid dimensions do not match solver" }
+    }
+    let np = r.u64_le() ?? 0
+    let ng = r.u64_le() ?? 0
+    let npr = r.u64_le() ?? 0
+    if npr != s.pressure.len() || raw.len() != 68 + np * 24 + ng * 4 + npr * 4 {
+        fail Error { kind: .InvalidOptions, field: "checkpoint.len", detail: "payload length mismatch" }
+    }
+    s.tick = tick
+    s.time = time
+    s.particles.clear()
+    if s.particles.cap() < np { s.particles.reserve(np - s.particles.cap()) }
+    for _ in 0..np {
+        let x = std.f32.from_bits(r.u32_le() ?? 0)
+        let y = std.f32.from_bits(r.u32_le() ?? 0)
+        let z = std.f32.from_bits(r.u32_le() ?? 0)
+        let vx = std.f32.from_bits(r.u32_le() ?? 0)
+        let vy = std.f32.from_bits(r.u32_le() ?? 0)
+        let vz = std.f32.from_bits(r.u32_le() ?? 0)
+        s.particles.push(Particle { x, y, z, vx, vy, vz })
+    }
+    s.gradients.clear()
+    if s.gradients.cap() < ng { s.gradients.reserve(ng - s.gradients.cap()) }
+    for _ in 0..ng { s.gradients.push(std.f32.from_bits(r.u32_le() ?? 0)) }
+    for i in 0..npr { s.pressure[i] = std.f32.from_bits(r.u32_le() ?? 0) }
+}

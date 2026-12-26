@@ -10,9 +10,17 @@ pub enum ErrorKind {
     InvalidImage
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Error {
     pub kind: ErrorKind
+    pub field: str = ""
+    pub detail: str = ""
+}
+
+pub fn Error.summary(e: Error) -> str {
+    if e.field.is_empty() { "${e.kind}" }
+    else if e.detail.is_empty() { "${e.kind} (${e.field})" }
+    else { "${e.kind} (${e.field}): ${e.detail}" }
 }
 
 /// Impossible-state-free ray sampling policy.
@@ -31,31 +39,41 @@ pub fn Exposure.with_sampling(ex: Exposure, mode: Sampling) -> Exposure {
 
 pub fn Lens.from_look_at(eye: V3, target: V3, up: V3, focal: f32, cx: f32, cy: f32) -> Lens fails { Error } {
     let delta = target.sub(eye)
-    if !(focal > 0.0 && std.f32.is_finite(focal) && delta.dot(delta) > 0.0) {
-        fail Error { kind: .InvalidLens }
+    if !(focal > 0.0 && std.f32.is_finite(focal)) {
+        fail Error { kind: .InvalidLens, field: "focal", detail: "must be finite and > 0" }
+    }
+    if !(delta.dot(delta) > 0.0) {
+        fail Error { kind: .InvalidLens, field: "target", detail: "target must differ from eye" }
     }
     let forward = delta.unit()
     let horizontal = forward.cross(up)
     if !(horizontal.dot(horizontal) > 0.000000000001) {
-        fail Error { kind: .InvalidLens }
+        fail Error { kind: .InvalidLens, field: "up", detail: "up vector cannot be collinear with view direction" }
     }
     let right = horizontal.unit()
     Lens { eye, forward, right, up: right.cross(forward).unit(), focal, cx, cy }
 }
 
 pub fn Liquid.from_linear_transmission(rgb: V3, depth: f32) -> Liquid fails { Error } {
-    if !(depth > 0.0 && std.f32.is_finite(depth)) { fail Error { kind: .InvalidLiquid } }
+    if !(depth > 0.0 && std.f32.is_finite(depth)) {
+        fail Error { kind: .InvalidLiquid, field: "depth", detail: "must be finite and > 0" }
+    }
     if !(rgb.x >= 0.0 && rgb.y >= 0.0 && rgb.z >= 0.0 && rgb.max() <= 1.0 && std.f32.is_finite(rgb.x + rgb.y + rgb.z)) {
-        fail Error { kind: .InvalidLiquid }
+        fail Error { kind: .InvalidLiquid, field: "rgb", detail: "channels must be finite and in [0, 1]" }
     }
     Liquid.from_transmission(rgb, depth)
 }
 
 pub fn Exposure.validate(ex: Exposure) fails { Error } {
-    if !(ex.samples > 0 && ex.width > 0 && ex.height > 0 && ex.focus > 0.0 &&
-        ex.shutter >= 0.0 && ex.aperture_radius >= 0.0 && ex.pixel_filter >= 0.0 &&
-        ex.gain >= 0.0 && ex.noise_limit >= 0.0 && ex.min_samples > 0) {
-        fail Error { kind: .InvalidExposure }
+    if !(ex.samples > 0 && ex.min_samples > 0) {
+        fail Error { kind: .InvalidExposure, field: "samples", detail: "samples and min_samples must be > 0" }
+    }
+    if !(ex.width > 0 && ex.height > 0) {
+        fail Error { kind: .InvalidExposure, field: "dimensions", detail: "width and height must be > 0" }
+    }
+    if !(ex.focus > 0.0 && ex.shutter >= 0.0 && ex.aperture_radius >= 0.0 && ex.pixel_filter >= 0.0 &&
+        ex.gain >= 0.0 && ex.noise_limit >= 0.0) {
+        fail Error { kind: .InvalidExposure, field: "optics", detail: "focus must be > 0 and shutter/aperture/filter/gain/noise_limit >= 0" }
     }
 }
 
@@ -63,15 +81,20 @@ pub fn View.validate(viewer: View) fails { Error } {
     let p = viewer.scene.projection
     let liquid = viewer.liquid
     let t = viewer.transport
-    if !(viewer.scene.far_clip > 0.0 && std.f32.is_finite(viewer.scene.far_clip) &&
-        p.frame_width > 0.0 && p.frame_height > 0.0 && p.lens.focal > 0.0 &&
-        liquid.ior > 0.0 && liquid.extinction.min() >= 0.0 &&
-        liquid.roughness >= 0.0 && liquid.roughness <= 1.0 && t.interfaces > 0 &&
-        t.cutoff >= 0.0 && t.cutoff < 1.0 && t.scatter_distance >= 0.0 &&
+    if !(viewer.scene.far_clip > 0.0 && std.f32.is_finite(viewer.scene.far_clip)) {
+        fail Error { kind: .InvalidView, field: "scene.far_clip", detail: "must be finite and > 0" }
+    }
+    if !(p.frame_width > 0.0 && p.frame_height > 0.0 && p.lens.focal > 0.0) {
+        fail Error { kind: .InvalidView, field: "scene.projection", detail: "frame dimensions and focal must be > 0" }
+    }
+    if !(liquid.ior > 0.0 && liquid.extinction.min() >= 0.0 && liquid.roughness >= 0.0 && liquid.roughness <= 1.0) {
+        fail Error { kind: .InvalidView, field: "liquid", detail: "ior > 0, extinction >= 0, roughness in [0, 1]" }
+    }
+    if !(t.interfaces > 0 && t.cutoff >= 0.0 && t.cutoff < 1.0 && t.scatter_distance >= 0.0 &&
         t.reflection_distance >= 0.0 && t.receiver_distance >= 0.0 &&
         t.shadow_floor >= 0.0 && t.shadow_floor <= 1.0 &&
         t.reflection_occlusion >= 0.0 && t.reflection_occlusion <= 1.0) {
-        fail Error { kind: .InvalidView }
+        fail Error { kind: .InvalidView, field: "transport", detail: "invalid interface/cutoff/distance/shadow bounds" }
     }
 }
 

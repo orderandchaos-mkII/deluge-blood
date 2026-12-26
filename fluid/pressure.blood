@@ -271,6 +271,58 @@ pub fn Projector.solve_mg(mut p: Projector, mut mg: Multigrid, g: Grid, solid: [
         final_rms: std.f32.sqrt((rr / n.to_f64()).to_f32()), maximum: peak }
 }
 
+/// Parallel MGPCG using parallel Red-Black V-cycle smoothing and parallel SpMV.
+/// Bit-identical to `Projector.solve_mg`.
+@overflow(wrap)
+pub fn Projector.solve_mg_parallel(mut p: Projector, mut mg: Multigrid, g: Grid, solid: [u8], occupied: [u8], mut x: [f32], stencil: [f32], active: [u32], passes: u64, rel: f32, abs: f32) -> Residual needs { std.tasks.Tasks } {
+    let n = active.len()
+    if n == 0 { return Residual {} }
+    if n < 8192 || std.tasks.Tasks.width() < 2 {
+        return p.solve_mg(mut mg, g, solid, occupied, mut x, stencil, active, passes, rel, abs)
+    }
+    p.reserve(x.len(), n)
+    let initial = prepare(mut p, x, stencil, active, g.nx, g.slab)
+    let (sealed_regions, flux_mismatch) = fix_gauges(mut p, mut x, stencil, active, g.nx, g.slab)
+    if sealed_regions > 0 {
+        initial = 0.0
+        for i in 1..=n { initial += (p.r[i] * p.r[i]).to_f64() }
+    }
+    mg_setup(mut mg, g, solid, occupied)
+    let rr = initial
+    let target = std.num.max(initial * (rel * rel).to_f64(), n.to_f64() * (abs * abs).to_f64())
+    let iterations: u64 = 0
+    if rr > target {
+        let rho = mg_vcycle_parallel(mut mg, g, active, p.r, mut p.z)
+        if rho <= 0.0 {
+            rho = precondition(p.row, p.r, mut p.z, n)
+        }
+        for i in 1..=n { p.d[i] = p.z[i] }
+        for step in 0..passes {
+            let dot = multiply_parallel(p.row, p.d, mut p.ad.slice_mut(1, n + 1), n)
+            if dot <= 0.0 || rho <= 0.0 { break }
+            let alpha = (rho / dot).to_f32()
+            rr = 0.0
+            for j in 0..n {
+                let i = j + 1
+                x[active[j].to_u64()] += alpha * p.d[i]
+                let v = p.r[i] - alpha * p.ad[i]
+                p.r[i] = v
+                rr += (v * v).to_f64()
+            }
+            iterations = step + 1
+            if rr <= target { break }
+            let next = mg_vcycle_parallel(mut mg, g, active, p.r, mut p.z)
+            if next <= 0.0 { break }
+            let beta = (next / rho).to_f32()
+            simd_comb_1(mut p.d, p.z, beta, n)
+            rho = next
+        }
+    }
+    let peak = simd_max_abs_1(p.r, n)
+    Residual { iterations, sealed_regions, flux_mismatch, initial: std.f32.sqrt((initial / n.to_f64()).to_f32()),
+        final_rms: std.f32.sqrt((rr / n.to_f64()).to_f32()), maximum: peak }
+}
+
 /// The pressure unknown has velocity units, p = dt * physical_p / (rho*h).
 /// 'active' must be sorted by cell index. The RHS builder enforces this.
 pub fn Projector.solve(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual {

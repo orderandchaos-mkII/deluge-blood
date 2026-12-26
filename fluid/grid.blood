@@ -49,6 +49,114 @@ priv fn deposit(pts: [Particle], mut g: [f32], mut mass: [f32], mut occupied: [u
     }
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn scatter_zband(mut g: [f32], mut mass: [f32], b: u64, row: u64, slab: u64, z0: u64, z1: u64, u: f32, x: f32, y: f32, z: f32) {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let iz = z.to_u64()
+    let dx = x - ix.to_f32()
+    let dy = y - iy.to_f32()
+    let dz = z - iz.to_f32()
+    let wz = 1.0 - dz
+    for k in 0..2u64 {
+        let kz = iz + k
+        if kz >= z0 && kz < z1 {
+            let wy = 1.0 - dy
+            let base = ix * 3 + iy * row + (kz - z0) * slab + b
+            for j in 0..2u64 {
+                let q = base + row * j
+                let w = wz * wy
+                let r = w * dx
+                let l = w - r
+                mass[q] += l
+                mass[q + 3] += r
+                g[q] += l * u
+                g[q + 3] += r * u
+                wy = dy
+            }
+        }
+        wz = dz
+    }
+}
+
+priv struct DepositBand {
+    z0: u64
+    z1: u64
+    g: Vec<f32>
+    mass: Vec<f32>
+    occ: Vec<u8>
+}
+
+/// Parallel Z-slab particle deposition for large marker counts. Deterministic
+/// and bit-identical to serial `deposit` in every cell.
+@overflow(wrap)
+priv fn deposit_parallel(pts: [Particle], mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, nz: u64, slab: u64, inv: f32) needs { std.tasks.Tasks } {
+    let n = pts.len()
+    if n < 65536 || nz < 12 || std.tasks.Tasks.width() < 2 {
+        deposit(pts, mut g, mut mass, mut occupied, nx, slab, inv)
+        return
+    }
+    let counts = Vec.filled<u32>(nz + 1, 0u32)
+    for i in 0..n {
+        let iz = (pts[i].z * inv + 2.0).to_u64()
+        let bin = if iz < nz { iz } else { nz - 1 }
+        counts[bin + 1] += 1
+    }
+    for k in 0..nz { counts[k + 1] += counts[k] }
+    let cursor = counts.clone()
+    let order = Vec.filled<u32>(n, 0u32)
+    for i in 0..n {
+        let iz = (pts[i].z * inv + 2.0).to_u64()
+        let bin = if iz < nz { iz } else { nz - 1 }
+        let slot = cursor[bin].to_u64()
+        order[slot] = i.to_u32()
+        cursor[bin] += 1
+    }
+    let workers = std.num.min(std.tasks.Tasks.width() * 2, nz / 3)
+    let ranges = Vec.with_capacity<(u64, u64)>(workers)
+    for w in 0..workers {
+        let z0 = (w * nz) / workers
+        let z1 = ((w + 1) * nz) / workers
+        if z1 > z0 { ranges.push((z0, z1)) }
+    }
+    let row3 = 3 * nx
+    let slab3 = 3 * slab
+    let half = nx.to_f32() * 0.5
+    let bands = std.tasks.par_map_dynamic(ranges, 1) { rng =>
+        let (z0, z1) = rng
+        let depth = z1 - z0
+        let bg = Vec.filled<f32>(depth * slab3, 0.0)
+        let bmass = Vec.filled<f32>(depth * slab3, 0.0)
+        let bocc = Vec.filled<u8>(depth * slab, 0u8)
+        let k_lo = if z0 > 0 { z0 - 1 } else { 0u64 }
+        let k_hi = if z1 + 1 < nz { z1 + 2 } else { nz }
+        let p_lo = counts[k_lo].to_u64()
+        let p_hi = counts[k_hi].to_u64()
+        for t in p_lo..p_hi {
+            let p = order[t].to_u64()
+            let x = pts[p].x * inv + half
+            let y = pts[p].y * inv + 2.0
+            let z = pts[p].z * inv + 2.0
+            let iz = z.to_u64()
+            if iz >= z0 && iz < z1 {
+                bocc[x.to_u64() + nx * y.to_u64() + (iz - z0) * slab] = 1u8
+            }
+            scatter_zband(mut bg, mut bmass, 0, row3, slab3, z0, z1, pts[p].vx, x, y - 0.5, z - 0.5)
+            scatter_zband(mut bg, mut bmass, 1, row3, slab3, z0, z1, pts[p].vy, x - 0.5, y, z - 0.5)
+            scatter_zband(mut bg, mut bmass, 2, row3, slab3, z0, z1, pts[p].vz, x - 0.5, y - 0.5, z)
+        }
+        DepositBand { z0, z1, g: bg, mass: bmass, occ: bocc }
+    }
+    for b in bands {
+        let off = b.z0 * slab
+        let len = (b.z1 - b.z0) * slab
+        std.slice.copy_from(mut g[3 * off..3 * (off + len)], b.g)
+        std.slice.copy_from(mut mass[3 * off..3 * (off + len)], b.mass)
+        std.slice.copy_from(mut occupied[off..off + len], b.occ)
+    }
+}
+
 // Keep the unprojected field for FLIP differences. For faces at a solid,
 // substitute the normal speed of that solid (or prescribed boundary flux).
 @overflow(wrap)

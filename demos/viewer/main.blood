@@ -6,10 +6,12 @@ namespace viewer
 @derive(Copy, Eq)
 pub enum Msg {
     Step
+    TogglePlay
     CycleMaterial
     CycleToneMap
     OrbitLeft
     OrbitRight
+    ExportFrame
     Reset
     Quit
 }
@@ -98,6 +100,9 @@ pub struct Studio {
     pub tonemap: optics.ToneMap
     pub azimuth_deg: i32
     pub step_count: u64
+    pub playing: bool
+    pub status_msg: str
+    pub linear: Vec<f32>
     pub frame: optics.Image
     pub frame_w: u64
     pub frame_h: u64
@@ -128,6 +133,9 @@ pub fn Studio.new() -> Studio {
         tonemap: .AgX,
         azimuth_deg: -35,
         step_count: 0,
+        playing: false,
+        status_msg: "",
+        linear: [],
         frame: empty,
         frame_w: 0,
         frame_h: 0,
@@ -177,30 +185,55 @@ pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.t
     let .Ok(view) = try settings.prepare(xyz, s.sim.grid.h, s.preset.liquid(), env, []) else { return }
     let linear = view.expose(settings.exposure)
     s.frame = optics.develop_with_parallel(linear, width, height, s.tonemap)
+    s.linear = linear
     s.frame_w = width
     s.frame_h = height
     s.dirty_render = false
+}
+
+pub fn Studio.export_snapshot(mut s: Studio, dir: str) needs { std.sys.Fs } {
+    let ok = true
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { ok = false }
+    if ok && s.frame.pixels.len() > 0 {
+        if (try std.sys.Fs.write_atomic("$dir/viewer-step-${s.step_count}.png", s.frame.png())) is .Err(_) { ok = false }
+    }
+    if ok && s.linear.len() == s.frame_w * s.frame_h * 3 && s.frame_w > 0 && s.frame_h > 0 {
+        if (try std.sys.Fs.write_atomic("$dir/viewer-step-${s.step_count}.pfm", optics.encode_pfm(s.linear, s.frame_w, s.frame_h))) is .Err(_) { ok = false }
+    }
+    if ok {
+        let xyz = Vec.new<f32>()
+        s.sim.positions(mut xyz)
+        let opt = deluge.SurfaceOptions { samples_per_cell: 1.0 }
+        if (try deluge.reconstruct(xyz, s.sim.grid.h, opt)) is .Ok(field) {
+            let mesh = deluge.extract_mesh(field)
+            if (try std.sys.Fs.write_atomic("$dir/viewer-step-${s.step_count}.obj", mesh.to_obj())) is .Err(_) { ok = false }
+        }
+    }
+    s.status_msg = if ok { "Saved #${s.step_count}" } else { "Export err" }
 }
 
 pub fn draw(s: Studio, mut v: tui.View<Msg>) {
     v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
         v.row(tui.Box { width: .Fill, padding: .xy(1, 0), gap: 2 }) { mut v =>
             v.text("DELUGE STUDIO", .{ bold: true })
+            v.badge(if s.playing { "PLAY" } else { "PAUSE" })
             v.badge(s.preset.name())
             v.badge(tonemap_name(s.tonemap))
-            v.text("Step ${s.step_count} | ${s.sim.particles.len()} pts | Az ${s.azimuth_deg} deg")
+            v.text("Step ${s.step_count} | ${s.sim.particles.len()} pts | Az ${s.azimuth_deg} deg ${s.status_msg}")
         }
         v.divider()
         v.canvas("viewport", .{ width: .Fill, height: .Fill, tag: 1u32 })
         v.divider()
         v.row(tui.Box { width: .Fill, padding: .xy(1, 0), gap: 1 }) { mut v =>
-            v.button("step", "Step [Spc]", .Step)
-            v.button("mat", "Mat [m]", .CycleMaterial)
-            v.button("tm", "Tone [t]", .CycleToneMap)
-            v.button("left", "Orb- [a]", .OrbitLeft)
-            v.button("right", "Orb+ [d]", .OrbitRight)
-            v.button("reset", "Reset [r]", .Reset)
-            v.button("quit", "Quit [q]", .Quit)
+            v.button("play", "Play[p]", .TogglePlay)
+            v.button("step", "Stp[Spc]", .Step)
+            v.button("mat", "Mat[m]", .CycleMaterial)
+            v.button("tm", "Tone[t]", .CycleToneMap)
+            v.button("left", "Orb-[a]", .OrbitLeft)
+            v.button("right", "Orb+[d]", .OrbitRight)
+            v.button("exp", "Exp[e]", .ExportFrame)
+            v.button("reset", "Rst[r]", .Reset)
+            v.button("quit", "Quit[q]", .Quit)
         }
     }
 }
@@ -209,6 +242,10 @@ pub fn update(mut s: Studio, msg: Msg) -> tui.Action needs { std.tasks.Tasks } {
     match msg {
         .Step => {
             s.advance(2)
+            .Redraw
+        }
+        .TogglePlay => {
+            s.playing = !s.playing
             .Redraw
         }
         .CycleMaterial => {
@@ -232,9 +269,15 @@ pub fn update(mut s: Studio, msg: Msg) -> tui.Action needs { std.tasks.Tasks } {
             s.dirty_render = true
             .Redraw
         }
+        .ExportFrame => {
+            s.status_msg = "Export #${s.step_count}"
+            .Redraw
+        }
         .Reset => {
             s.sim = build_solver(s.preset)
             s.step_count = 0
+            s.playing = false
+            s.status_msg = ""
             s.dirty_render = true
             .Redraw
         }
@@ -244,11 +287,13 @@ pub fn update(mut s: Studio, msg: Msg) -> tui.Action needs { std.tasks.Tasks } {
 
 pub fn key_to_msg(ev: terminal.Event) -> Option<Msg> {
     if tui.matches_chord(tui.chord('q', 0), ev) { return .Some(.Quit) }
+    if tui.matches_chord(tui.chord('p', 0), ev) { return .Some(.TogglePlay) }
     if tui.matches_chord(tui.chord(' ', 0), ev) { return .Some(.Step) }
     if tui.matches_chord(tui.chord('m', 0), ev) { return .Some(.CycleMaterial) }
     if tui.matches_chord(tui.chord('t', 0), ev) { return .Some(.CycleToneMap) }
     if tui.matches_chord(tui.chord('a', 0), ev) { return .Some(.OrbitLeft) }
     if tui.matches_chord(tui.chord('d', 0), ev) { return .Some(.OrbitRight) }
+    if tui.matches_chord(tui.chord('e', 0), ev) { return .Some(.ExportFrame) }
     if tui.matches_chord(tui.chord('r', 0), ev) { return .Some(.Reset) }
     .None
 }
@@ -321,22 +366,30 @@ pub fn main() -> u8 {
                 )
                 if !rt.flush(mut h) { break }
             }
-            let dl = rt.keys.wait_deadline(0u64)
+            let tick_dl = if state.playing { h.now() + 50_000_000u64 } else { 0u64 }
+            let dl = rt.keys.wait_deadline(tick_dl)
             rt.compact_rx()
             let ready = rt.poll_host(mut h, wch, dl, mut scratch)
             if ready < 0 { break }
             events.clear()
             rt.step_bytes(b"", h.now(), mut events)
+            if state.playing && events.is_empty() {
+                state.advance(1)
+                rt.mark_dirty()
+            }
             for ev in events {
                 if ev is .Resize { cols: nc, rows: nr } {
                     rt.resize(nc.to_u16(), nr.to_u16())
                     rt.mark_dirty()
                 } else if rt.route_event(ev) is .Some(mi) {
-                    let act = update(mut state, rt.view.msgs[mi.to_u64()])
+                    let msg = rt.view.msgs[mi.to_u64()]
+                    let act = update(mut state, msg)
+                    if msg is .ExportFrame { state.export_snapshot(".work/viewer-exports") }
                     if act is .Quit { quit = true; break }
                     if act is .Redraw { rt.mark_dirty() }
                 } else if key_to_msg(ev) is .Some(msg) {
                     let act = update(mut state, msg)
+                    if msg is .ExportFrame { state.export_snapshot(".work/viewer-exports") }
                     if act is .Quit { quit = true; break }
                     if act is .Redraw { rt.mark_dirty() }
                 }

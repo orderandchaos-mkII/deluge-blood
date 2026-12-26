@@ -1,5 +1,5 @@
 Package {
     name: "dam"
     entry: "dam.main"
-    deps: [ Dep { name: "deluge" } ]
+    deps: [ Dep { name: "deluge", caps: [.Scheduler] } ]
 }

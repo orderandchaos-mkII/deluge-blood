@@ -1,11 +1,11 @@
 Package {
     name: "viewer"
     entry: "viewer.main"
-    caps: [.Env, .Scheduler]
+    caps: [.Env, .Scheduler, .Fs]
     ffi: Ffi {}
     deps: [
-        Dep { name: "deluge" }
-        Dep { name: "optics" }
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
     ]
 }

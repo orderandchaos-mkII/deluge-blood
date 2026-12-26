@@ -331,3 +331,134 @@ priv fn mg_vcycle(mut mg: Multigrid, g: Grid, active: [u32], r: [f32], mut z: [f
     }
     dot
 }
+
+/// Parallel Red-Black Gauss-Seidel sweep across Z-slabs. Reuses `lvl.res` as a
+/// zero-allocation snapshot of opposite-parity neighbors so output is bit-identical
+/// to serial `smooth_rb`.
+@overflow(wrap)
+priv fn smooth_rb_parallel(mut lvl: MgLevel, parity: u64) needs { std.tasks.Tasks } {
+    if lvl.nz < 18 || lvl.slab * lvl.nz < 16384 || std.tasks.Tasks.width() < 2 {
+        smooth_rb(mut lvl, parity)
+        return
+    }
+    let nx = lvl.nx
+    let ny = lvl.ny
+    let nz = lvl.nz
+    let slab = lvl.slab
+    std.slice.copy_from(mut lvl.res, lvl.x)
+    let src = lvl.res.view_of()
+    let diag = lvl.diag.view_of()
+    let rhs = lvl.rhs.view_of()
+    let interior = lvl.x.slice_mut(slab, (nz - 1) * slab)
+    std.tasks.par_for_chunks_mut(mut interior, slab) { k_off, mut dst =>
+        let k = k_off + 1
+        let base_k = k * slab
+        for j in 1..ny - 1 {
+            let local_row = j * nx
+            let global_row = base_k + local_row
+            let i = 1 + ((k + j + parity) & 1)
+            while i < nx - 1 {
+                let idx = global_row + i
+                let d = diag[idx]
+                if d > 0.0 {
+                    let sum = src[idx - 1] + src[idx + 1] +
+                              src[idx - nx] + src[idx + nx] +
+                              src[idx - slab] + src[idx + slab]
+                    dst[local_row + i] = (rhs[idx] + sum) / d
+                }
+                i += 2
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn compute_residual_parallel(mut lvl: MgLevel) needs { std.tasks.Tasks } {
+    if lvl.nz < 18 || lvl.slab * lvl.nz < 16384 || std.tasks.Tasks.width() < 2 {
+        compute_residual(mut lvl)
+        return
+    }
+    let nx = lvl.nx
+    let ny = lvl.ny
+    let nz = lvl.nz
+    let slab = lvl.slab
+    std.slice.fill(mut lvl.res, 0.0)
+    let x = lvl.x.view_of()
+    let diag = lvl.diag.view_of()
+    let rhs = lvl.rhs.view_of()
+    let interior = lvl.res.slice_mut(slab, (nz - 1) * slab)
+    std.tasks.par_for_chunks_mut(mut interior, slab) { k_off, mut dst =>
+        let base_k = (k_off + 1) * slab
+        for j in 1..ny - 1 {
+            let local_row = j * nx
+            let global_row = base_k + local_row
+            for i in 1..nx - 1 {
+                let idx = global_row + i
+                let d = diag[idx]
+                if d > 0.0 {
+                    let sum = x[idx - 1] + x[idx + 1] +
+                              x[idx - nx] + x[idx + nx] +
+                              x[idx - slab] + x[idx + slab]
+                    dst[local_row + i] = rhs[idx] + sum - d * x[idx]
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn mg_vcycle_parallel(mut mg: Multigrid, g: Grid, active: [u32], r: [f32], mut z: [f32]) -> f64 needs { std.tasks.Tasks } {
+    let n = active.len()
+    let fnx = mg.levels[0].nx
+    let fslab = mg.levels[0].slab
+    std.slice.fill(mut mg.levels[0].rhs, 0.0)
+    std.slice.fill(mut mg.levels[0].x, 0.0)
+    for j in 0..n {
+        let cell = active[j].to_u64()
+        let i = cell % g.nx - 2
+        let y = (cell / g.nx) % g.ny - 2
+        let k = cell / g.slab - 2
+        mg.levels[0].rhs[(i + 1) + (y + 1) * fnx + (k + 1) * fslab] = r[j + 1]
+    }
+    let depth = mg.levels.len()
+    for l in 0..depth - 1 {
+        smooth_rb_parallel(mut mg.levels[l], 0)
+        smooth_rb_parallel(mut mg.levels[l], 1)
+        smooth_rb_parallel(mut mg.levels[l], 0)
+        smooth_rb_parallel(mut mg.levels[l], 1)
+        compute_residual_parallel(mut mg.levels[l])
+        let fine = std.Vec.replace(mut mg.levels, l, empty_level()) ?? empty_level()
+        restrict_res(fine, mut mg.levels[l + 1])
+        let _ = std.Vec.replace(mut mg.levels, l, move fine) ?? empty_level()
+    }
+    let last = depth - 1
+    for _ in 0..8u64 {
+        smooth_rb(mut mg.levels[last], 0)
+        smooth_rb(mut mg.levels[last], 1)
+    }
+    for _ in 0..8u64 {
+        smooth_rb(mut mg.levels[last], 1)
+        smooth_rb(mut mg.levels[last], 0)
+    }
+    for step in 0..depth - 1 {
+        let l = depth - 2 - step
+        let coarse = std.Vec.replace(mut mg.levels, l + 1, empty_level()) ?? empty_level()
+        prolong_add(coarse, mut mg.levels[l])
+        let _ = std.Vec.replace(mut mg.levels, l + 1, move coarse) ?? empty_level()
+        smooth_rb_parallel(mut mg.levels[l], 1)
+        smooth_rb_parallel(mut mg.levels[l], 0)
+        smooth_rb_parallel(mut mg.levels[l], 1)
+        smooth_rb_parallel(mut mg.levels[l], 0)
+    }
+    let dot = 0.0f64
+    for j in 0..n {
+        let cell = active[j].to_u64()
+        let i = cell % g.nx - 2
+        let y = (cell / g.nx) % g.ny - 2
+        let k = cell / g.slab - 2
+        let val = mg.levels[0].x[(i + 1) + (y + 1) * fnx + (k + 1) * fslab]
+        z[j + 1] = val
+        dot += (val * r[j + 1]).to_f64()
+    }
+    dot
+}

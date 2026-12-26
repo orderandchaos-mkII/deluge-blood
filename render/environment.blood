@@ -71,6 +71,8 @@ pub struct Object {
     pub project: bool = true
     pub receiver: bool = false
     pub reflection: f32 = 0.0
+    pub transmission: f32 = 0.0
+    pub ior: f32 = 1.5
     pub pattern: u64 = 0
 }
 
@@ -123,6 +125,205 @@ pub fn SkyMap.sample(sky: SkyMap, dir: V3) -> V3 {
     sky.pixels[r0 + x0].mix(sky.pixels[r0 + x1], fx).mix(sky.pixels[r1 + x0].mix(sky.pixels[r1 + x1], fx), fy)
 }
 
+/// Curated procedural HDR SkyMap presets.
+pub fn SkyMap.sunset() -> SkyMap {
+    let w = 128u64; let h = 64u64
+    let pixels = Vec.filled<V3>(w * h, ZERO)
+    let sun_dir = v3(-0.62, 0.72, 0.31).unit()
+    for y in 0..h {
+        let theta = ((y.to_f32() + 0.5) / h.to_f32()) * std.f32.PI
+        let (st, ct) = std.f32.sin_cos(theta)
+        for x in 0..w {
+            let phi = ((x.to_f32() + 0.5) / w.to_f32()) * std.f32.TAU - std.f32.PI
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let dir = v3(st * cp, st * sp, ct)
+            let base = if dir.z >= 0.0 {
+                let hor = std.f32.pow(1.0 - deluge.cap(dir.z, 0.0, 1.0), 3.2)
+                v3(0.035, 0.11, 0.32).mix(v3(0.28, 0.36, 0.52), std.f32.sqrt(hor)).mix(v3(2.2, 0.82, 0.28), hor * hor)
+            } else {
+                v3(0.45, 0.22, 0.12).mix(v3(0.02, 0.04, 0.08), deluge.cap(-dir.z * 2.5, 0.0, 1.0))
+            }
+            let sd = std.num.max(0.0f32, dir.dot(sun_dir))
+            let halo = std.f32.pow(sd, 14.0) * 1.6 + std.f32.pow(sd, 96.0) * 5.0
+            let disc = if sd > 0.9965 { 22.0f32 } else { 0.0f32 }
+            pixels[y * w + x] = base.mad(v3(1.0, 0.62, 0.28), halo).mad(v3(1.0, 0.85, 0.55), disc)
+        }
+    }
+    SkyMap { width: w, height: h, pixels }
+}
+
+pub fn SkyMap.studio() -> SkyMap {
+    let w = 128u64; let h = 64u64
+    let pixels = Vec.filled<V3>(w * h, ZERO)
+    let key_dir = v3(-0.55, 0.55, 0.63).unit()
+    let rim_dir = v3(0.68, 0.58, 0.44).unit()
+    for y in 0..h {
+        let theta = ((y.to_f32() + 0.5) / h.to_f32()) * std.f32.PI
+        let (st, ct) = std.f32.sin_cos(theta)
+        for x in 0..w {
+            let phi = ((x.to_f32() + 0.5) / w.to_f32()) * std.f32.TAU - std.f32.PI
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let dir = v3(st * cp, st * sp, ct)
+            let elev = deluge.cap(dir.z * 0.5 + 0.5, 0.0, 1.0)
+            let base = v3(0.015, 0.022, 0.036).mix(v3(0.06, 0.095, 0.16), elev)
+            let k = std.num.max(0.0f32, dir.dot(key_dir))
+            let r = std.num.max(0.0f32, dir.dot(rim_dir))
+            let kp = if k > 0.88 { 5.0 * deluge.ease((k - 0.88) / 0.06) } else { 0.0 }
+            let rp = if r > 0.90 { 4.2 * deluge.ease((r - 0.90) / 0.05) } else { 0.0 }
+            pixels[y * w + x] = base.mad(v3(1.0, 0.95, 0.88), kp).mad(v3(0.68, 0.86, 1.0), rp)
+        }
+    }
+    SkyMap { width: w, height: h, pixels }
+}
+
+pub fn SkyMap.overcast() -> SkyMap {
+    let w = 64u64; let h = 32u64
+    let pixels = Vec.filled<V3>(w * h, ZERO)
+    for y in 0..h {
+        let theta = ((y.to_f32() + 0.5) / h.to_f32()) * std.f32.PI
+        let ct = std.f32.cos(theta)
+        let col = if ct >= 0.0 {
+            v3(0.55, 0.62, 0.70).mix(v3(1.15, 1.22, 1.32), deluge.cap(ct, 0.0, 1.0))
+        } else {
+            v3(0.22, 0.24, 0.27).scale(1.0 - 0.5 * deluge.cap(-ct, 0.0, 1.0))
+        }
+        for x in 0..w { pixels[y * w + x] = col }
+    }
+    SkyMap { width: w, height: h, pixels }
+}
+
+priv fn find_nl(data: [u8], start: u64) -> Option<u64> {
+    for i in start..data.len() { if data[i] == 10u8 { return .Some(i) } }
+    .None
+}
+
+/// Decode a color Portable FloatMap (`PF`, little-endian) into a `SkyMap`.
+pub fn SkyMap.from_pfm(data: [u8]) -> SkyMap fails { Error } {
+    if data.len() < 12 || data[0] != 80u8 || data[1] != 70u8 {
+        fail Error { kind: .InvalidImage, field: "pfm.magic", detail: "expected color PF header" }
+    }
+    let .Some(nl1) = find_nl(data, 0) else { fail Error { kind: .InvalidImage, field: "pfm", detail: "truncated header" } }
+    let .Some(nl2) = find_nl(data, nl1 + 1) else { fail Error { kind: .InvalidImage, field: "pfm", detail: "missing dimensions line" } }
+    let .Some(nl3) = find_nl(data, nl2 + 1) else { fail Error { kind: .InvalidImage, field: "pfm", detail: "missing scale line" } }
+    let dim_line = std.text.from_utf8_lossy(data[nl1 + 1..nl2])
+    let sp = 0u64
+    for i in nl1 + 1..nl2 { if data[i] == 32u8 { sp = i; break } }
+    if sp == 0 { fail Error { kind: .InvalidImage, field: "pfm.dims", detail: "expected 'width height'" } }
+    let wo: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(data[nl1 + 1..sp]))
+    let ho: Option<u64> = try std.num.parse_u64(std.text.from_utf8_lossy(data[sp + 1..nl2]))
+    let .Some(w) = wo else { fail Error { kind: .InvalidImage, field: "pfm.width", detail: "invalid width" } }
+    let .Some(h) = ho else { fail Error { kind: .InvalidImage, field: "pfm.height", detail: "invalid height" } }
+    let _ = dim_line
+    let pay = nl3 + 1
+    if w == 0 || h == 0 || data.len() < pay + w * h * 12 {
+        fail Error { kind: .InvalidImage, field: "pfm.data", detail: "truncated float payload" }
+    }
+    let pixels = Vec.filled<V3>(w * h, ZERO)
+    for row in 0..h {
+        // PFM rows are stored bottom-to-top.
+        let dst_y = h - 1 - row
+        for x in 0..w {
+            let off = pay + (row * w + x) * 12
+            let r = std.f32.from_bits(std.bytes.load_u32_le(data, off))
+            let g = std.f32.from_bits(std.bytes.load_u32_le(data, off + 4))
+            let b = std.f32.from_bits(std.bytes.load_u32_le(data, off + 8))
+            pixels[dst_y * w + x] = v3(r, g, b)
+        }
+    }
+    SkyMap { width: w, height: h, pixels }
+}
+
+@inline(always)
+priv fn rgbe_to_v3(r: u8, g: u8, b: u8, e: u8) -> V3 {
+    if e == 0u8 { return ZERO }
+    let scale = std.f32.pow(2.0, e.to_i32().to_f32() - 136.0)
+    v3((r.to_f32() + 0.5) * scale, (g.to_f32() + 0.5) * scale, (b.to_f32() + 0.5) * scale)
+}
+
+/// Decode a Radiance `.hdr` (RGBE, uncompressed or adaptive RLE) into a `SkyMap`.
+pub fn SkyMap.from_hdr(data: [u8]) -> SkyMap fails { Error } {
+    if data.len() < 16 || data[0] != 35u8 || data[1] != 63u8 {
+        fail Error { kind: .InvalidImage, field: "hdr.magic", detail: "expected Radiance '#?' header" }
+    }
+    // Scan past blank line separating header from `-Y <H> +X <W>`.
+    let pos = 0u64
+    let found_blank = false
+    while pos < data.len() {
+        let .Some(nl) = find_nl(data, pos) else { break }
+        if nl == pos || (nl == pos + 1 && data[pos] == 13u8) {
+            pos = nl + 1
+            found_blank = true
+            break
+        }
+        pos = nl + 1
+    }
+    if !found_blank { fail Error { kind: .InvalidImage, field: "hdr.header", detail: "missing empty separator line" } }
+    let .Some(res_nl) = find_nl(data, pos) else {
+        fail Error { kind: .InvalidImage, field: "hdr.res", detail: "missing resolution line" }
+    }
+    // Parse `-Y <h> +X <w>`.
+    let toks = Vec.new<str>()
+    let k = pos
+    while k < res_nl {
+        while k < res_nl && (data[k] == 32u8 || data[k] == 9u8 || data[k] == 13u8) { k += 1 }
+        let s0 = k
+        while k < res_nl && data[k] != 32u8 && data[k] != 9u8 && data[k] != 13u8 { k += 1 }
+        if k > s0 { toks.push(std.text.from_utf8_lossy(data[s0..k])) }
+    }
+    if toks.len() < 4 { fail Error { kind: .InvalidImage, field: "hdr.res", detail: "expected '-Y H +X W'" } }
+    let ho: Option<u64> = try std.num.parse_u64(toks[1])
+    let wo: Option<u64> = try std.num.parse_u64(toks[3])
+    let .Some(h) = ho else { fail Error { kind: .InvalidImage, field: "hdr.height", detail: "invalid height" } }
+    let .Some(w) = wo else { fail Error { kind: .InvalidImage, field: "hdr.width", detail: "invalid width" } }
+    if w == 0 || h == 0 || w > 16384 || h > 8192 {
+        fail Error { kind: .InvalidImage, field: "hdr.dims", detail: "dimensions out of bounds" }
+    }
+    let pixels = Vec.filled<V3>(w * h, ZERO)
+    let cur = res_nl + 1
+    let scan = Vec.filled<u8>(w * 4, 0u8)
+    for y in 0..h {
+        let rle = cur + 4 <= data.len() && data[cur] == 2u8 && data[cur + 1] == 2u8 && (data[cur + 2] & 0x80u8) == 0u8 &&
+                  (((data[cur + 2].to_u64() << 8) | data[cur + 3].to_u64()) == w)
+        if rle {
+            cur += 4
+            for ch in 0..4u64 {
+                let x = 0u64
+                while x < w {
+                    if cur >= data.len() { fail Error { kind: .InvalidImage, field: "hdr.rle", detail: "truncated RLE stream" } }
+                    let code = data[cur].to_u64()
+                    cur += 1
+                    if code > 128 {
+                        let run = code - 128
+                        if cur >= data.len() || x + run > w { fail Error { kind: .InvalidImage, field: "hdr.rle", detail: "invalid RLE run" } }
+                        let val = data[cur]
+                        cur += 1
+                        for r in 0..run { scan[(x + r) * 4 + ch] = val }
+                        x += run
+                    } else {
+                        if code == 0 || cur + code > data.len() || x + code > w {
+                            fail Error { kind: .InvalidImage, field: "hdr.rle", detail: "invalid RLE literal" }
+                        }
+                        for r in 0..code { scan[(x + r) * 4 + ch] = data[cur + r] }
+                        cur += code
+                        x += code
+                    }
+                }
+            }
+            for x in 0..w {
+                pixels[y * w + x] = rgbe_to_v3(scan[4 * x], scan[4 * x + 1], scan[4 * x + 2], scan[4 * x + 3])
+            }
+        } else {
+            if cur + w * 4 > data.len() { fail Error { kind: .InvalidImage, field: "hdr.raw", detail: "truncated raw scanline" } }
+            for x in 0..w {
+                let o = cur + 4 * x
+                pixels[y * w + x] = rgbe_to_v3(data[o], data[o + 1], data[o + 2], data[o + 3])
+            }
+            cur += w * 4
+        }
+    }
+    SkyMap { width: w, height: h, pixels }
+}
+
 pub struct Environment {
     /// Maximum distance per ray segment in metres.
     pub far_clip: f32 = 100.0
@@ -132,6 +333,7 @@ pub struct Environment {
     pub objects: Vec<Object> = []
     pub cards: Vec<Card> = []
     pub instances: Vec<Instance> = []
+    pub meshes: Vec<TriMesh> = []
     pub paint: Paint = Paint {}
     pub bvh: Bvh = Bvh {}
     /// When true, matte objects also accumulate diffuse illumination from cards.
@@ -149,6 +351,8 @@ pub struct Background {
     pub id: u64 = 0
     pub color: V3 = ZERO
     pub reflectivity: f32 = 0.0
+    pub transmission: f32 = 0.0
+    pub ior: f32 = 1.5
     pub normal: V3 = ZERO
 }
 
@@ -187,6 +391,8 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
     }
     let c = if env.sky_map is .Some(map) { map.sample(r.direction) } else { env.sky }
     let strength: f32 = 0.0
+    let trans: f32 = 0.0
+    let obj_ior: f32 = 1.5
     if id != 0 {
         let obj = env.objects[id-1]
         let pos = r.at(t)
@@ -207,6 +413,8 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
         }
         let p = env.projection
         strength = obj.reflection
+        trans = obj.transmission
+        obj_ior = obj.ior
         let camera = if p.capture is .Some(original) { original } else { p.lens }
         if obj.project && p.width > 0 && p.height > 0 && camera.depth(pos) > 0.0 {
             let (u,v) = project(camera,pos.x,pos.y,pos.z)
@@ -224,6 +432,19 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
             c = hit.color
             normal = hit.normal
             strength = 0.0
+            trans = 0.0
+        }
+    }
+    for i in 0..env.meshes.len() {
+        let hit = env.meshes[i].closest(r, t)
+        if hit.id != 0 {
+            t = hit.t
+            id = env.objects.len() + env.instances.len() + i + 1
+            c = hit.color
+            normal = hit.normal
+            strength = hit.reflectivity
+            trans = hit.transmission
+            obj_ior = hit.ior
         }
     }
     if !primary {
@@ -241,5 +462,5 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
             }
         }
     }
-    Background { t,id,color:c,reflectivity:strength,normal }
+    Background { t,id,color:c,reflectivity:strength,transmission:trans,ior:obj_ior,normal }
 }

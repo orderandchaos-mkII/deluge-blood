@@ -1,0 +1,100 @@
+namespace deluge
+
+test "rich Error carries field and detail diagnostics and presets validate cleanly" {
+    let bad = Options { viscosity: -1.0 }
+    let r = try bad.validate()
+    if r is .Err(e) {
+        assert e.kind == .InvalidOptions && e.field == "viscosity" && !e.detail.is_empty()
+        assert e.summary().contains("viscosity")
+    } else {
+        assert false
+    }
+    for opt in [Options.water(), Options.honey(), Options.oil(), Options.gel_carreau(), Options.paste_bingham()] {
+        assert (try opt.validate()) is .Ok(_)
+    }
+    assert (try Grid.from_bounds(bounds(0.0, 0.25, 0.25, 0.5, 0.5, 0.5), 0.1)) is .Ok(_)
+}
+
+test "Solver.advance, open outflow drains, and vorticity confinement work cleanly" {
+    let g = Grid.new(0.6, 0.6, 0.4, 0.06)
+    let sim = Solver.new(g, 0, Options { transfer: .Apic, vorticity: 1.5 })
+    sim.fill(bounds(0.0, 0.3, 0.2, 0.36, 0.36, 0.2), 1.5, 0.0, 0.0)
+    let start_n = sim.particles.len()
+    sim.add_outflow(.MaxX)
+    let steps = try sim.advance(0.12, 0.75)
+    assert steps is .Ok(k) && k > 0
+    assert sim.particles.len() < start_n && std.f32.is_finite(sim.speed())
+    sim.clear_outflows()
+}
+
+test "multi-body place_rigids and built-in tank containment keep 6-DOF bodies bounded" {
+    let g = Grid.new(1.0, 1.0, 0.8, 0.1)
+    let sim = Solver.new(g, 0, Options { transfer: .Apic })
+    sim.fill(bounds(0.0, 0.5, 0.15, 0.9, 0.9, 0.25), 0.0, 0.0, 0.0)
+    let b1 = RigidBody.new([-0.2, 0.5, 0.5], 1.0, [0.1, 0.1, 0.1])
+    b1.pieces.push(bounds(0.0, 0.0, 0.0, 0.18, 0.18, 0.18))
+    b1.contain = true
+    b1.velocity = [0.0, 0.0, -5.0]
+    let b2 = RigidBody.new([0.2, 0.5, 0.5], 1.0, [0.1, 0.1, 0.1])
+    b2.pieces.push(bounds(0.0, 0.0, 0.0, 0.18, 0.18, 0.18))
+    b2.contain = true
+    let bodies = [b1, b2]
+    for _ in 0..8u64 {
+        place_rigids(mut bodies, mut sim)
+        sim.step(0.02)
+        for b in mut bodies { b.advance(sim, 0.02) }
+    }
+    assert bodies[0].position[2] >= 0.08 && bodies[1].position[2] >= 0.08
+}
+
+test "OBJ parse, mesh voxelization, binary PLY export, and CKP1 checkpoints round-trip" {
+    // Unit cube centered at (0, 0.5, 0.3) with half-extent 0.15.
+    let obj = "v -0.15 0.35 0.15\nv 0.15 0.35 0.15\nv 0.15 0.65 0.15\nv -0.15 0.65 0.15\nv -0.15 0.35 0.45\nv 0.15 0.35 0.45\nv 0.15 0.65 0.45\nv -0.15 0.65 0.45\nf 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n"
+    let .Ok(mesh) = try parse_obj(obj) else { assert false; return }
+    assert mesh.vertex_count() == 8 && mesh.triangle_count() == 12
+    let ply = mesh.to_ply()
+    assert ply.len() > 100 && ply[0] == 112u8 && ply[1] == 108u8 && ply[2] == 121u8
+    let g = Grid.new(1.0, 1.0, 0.8, 0.1)
+    let solid = g.boundary()
+    g.voxelize_mesh(mut solid, mesh)
+    assert solid[g.cell(0.0, 0.5, 0.3)] == 1 && solid[g.cell(0.4, 0.5, 0.3)] == 0
+
+    // CKP1 checkpoint bit-identical continuation test.
+    let s1 = Solver.new(g, 0, Options { transfer: .Apic })
+    s1.fill(bounds(0.0, 0.4, 0.3, 0.3, 0.3, 0.3), 0.2, -0.1, 0.0)
+    s1.step(0.01)
+    let ckp = s1.save_checkpoint()
+    let s2 = Solver.new(g, 0, Options { transfer: .Apic })
+    assert (try s2.load_checkpoint(ckp)) is .Ok(_)
+    s1.step(0.01)
+    s2.step(0.01)
+    assert s1.particles.len() == s2.particles.len() && s1.tick == s2.tick
+    for i in 0..s1.particles.len() {
+        assert s1.particles[i].x == s2.particles[i].x && s1.particles[i].vx == s2.particles[i].vx
+    }
+    // Corrupted checkpoint is rejected cleanly.
+    let bad = ckp.clone()
+    bad[bad.len() - 1] ^= 0xffu8
+    assert (try s2.load_checkpoint(bad)) is .Err(_)
+}
+
+test "parallel Multigrid and parallel Z-slab deposit match serial step bit-identically" {
+    let g = Grid.new(0.8, 0.8, 0.6, 0.03)
+    let opt = Options { transfer: .Flip { fraction: 0.96 }, preconditioner: .Multigrid }
+    let a = Solver.new(g, 0, opt.clone())
+    let b = Solver.new(g, 0, opt)
+    let box = bounds(0.0, 0.35, 0.25, 0.60, 0.60, 0.35)
+    a.fill(box, 0.2, -0.1, 0.0)
+    b.fill(box, 0.2, -0.1, 0.0)
+    assert a.particles.len() > 20000
+    a.step(0.005)
+    provide { std.tasks.PoolTasks } {
+        b.step_parallel(0.005)
+    }
+    assert a.particles.len() == b.particles.len()
+    assert a.stats.iterations == b.stats.iterations
+    for i in 0..a.particles.len() {
+        assert a.particles[i].x == b.particles[i].x && a.particles[i].z == b.particles[i].z
+        assert a.particles[i].vx == b.particles[i].vx && a.particles[i].vz == b.particles[i].vz
+    }
+}

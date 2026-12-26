@@ -44,6 +44,8 @@ pub struct Options {
     pub preconditioner: Preconditioner = .Mic
     pub residual_advection: f32 = 0.0
     pub compression: f32 = 0.0
+    /// Vorticity confinement strength (0 disables; 0.5-3.0 preserves turbulent curl).
+    pub vorticity: f32 = 0.0
     /// Kinematic surface tension gamma/rho in m³/s² (e.g. 0.0000728 for water).
     pub surface_tension: f32 = 0.0
     /// Ghost-fluid free-surface diagonal tightening from local fill fraction.
@@ -69,6 +71,7 @@ pub struct Solver {
     pub particles: Vec<Particle>
     priv imposed: Vec<Flux> = []
     priv flux_slots: Vec<u32> = []
+    priv outflows: Vec<Face> = []
     pub solid: Vec<u8>
     pub moving: Vec<MovingFace> = []
     pub pressure: Vec<f32>
@@ -179,6 +182,121 @@ pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
     2.0*del / std.num.max(0.00001f32,speed + std.f32.sqrt(speed*speed+4.0*del*acceleration))
 }
 
+/// Register an open drain face: particles reaching this exterior face despawn cleanly.
+pub fn Solver.add_outflow(mut s: Solver, face: Face) {
+    for f in s.outflows { if f == face { return } }
+    s.outflows.push(face)
+}
+
+/// Remove all registered open outflow faces.
+pub fn Solver.clear_outflows(mut s: Solver) {
+    s.outflows.clear()
+}
+
+/// Despawn markers within `0.4 * h` of any open outflow boundary face.
+priv fn drain_outflows(mut s: Solver) {
+    if s.outflows.is_empty() || s.particles.is_empty() { return }
+    let g = s.grid
+    let h = g.h
+    let half_x = (g.nx - 4).to_f32() * h * 0.5
+    let max_y = (g.ny - 4).to_f32() * h
+    let max_z = (g.nz - 4).to_f32() * h
+    let eps = 1.05 * h
+    let write = 0u64
+    for i in 0..s.particles.len() {
+        let p = s.particles[i]
+        let drop = for f in s.outflows {
+            let hit = match f {
+                .MinX => p.x <= -half_x + eps,
+                .MaxX => p.x >= half_x - eps,
+                .MinY => p.y <= eps,
+                .MaxY => p.y >= max_y - eps,
+                .MinZ => p.z <= eps,
+                .MaxZ => p.z >= max_z - eps,
+            }
+            if hit { break true }
+        } else { false }
+        if !drop {
+            s.particles[write] = p
+            write += 1
+        }
+    }
+    if write < s.particles.len() {
+        s.particles.truncate(write)
+        s.reset_affine()
+    }
+}
+
+/// Apply Fedkiw-Stam-Jensen vorticity confinement on occupied interior cells.
+@overflow(wrap)
+priv fn apply_vorticity(mut v: [f32], occupied: [u8], solid: [u8], g: Grid, eps: f32, dt: f32) {
+    let nx = g.nx
+    let ny = g.ny
+    let nz = g.nz
+    let slab = g.slab
+    let inv2h = 0.5 / g.h
+    let wx = Vec.filled<f32>(g.size, 0.0)
+    let wy = Vec.filled<f32>(g.size, 0.0)
+    let wz = Vec.filled<f32>(g.size, 0.0)
+    let mag = Vec.filled<f32>(g.size, 0.0)
+    for k in 2..nz - 2 {
+        for j in 2..ny - 2 {
+            let row = k * slab + j * nx
+            for i in 2..nx - 2 {
+                let q = row + i
+                if occupied[q] == 0 || solid[q] != 0 { continue }
+                let u_py = 0.5 * (v[3 * (q + nx)] + v[3 * (q + nx + 1)])
+                let u_my = 0.5 * (v[3 * (q - nx)] + v[3 * (q - nx + 1)])
+                let u_pz = 0.5 * (v[3 * (q + slab)] + v[3 * (q + slab + 1)])
+                let u_mz = 0.5 * (v[3 * (q - slab)] + v[3 * (q - slab + 1)])
+                let v_px = 0.5 * (v[3 * (q + 1) + 1] + v[3 * (q + 1 + nx) + 1])
+                let v_mx = 0.5 * (v[3 * (q - 1) + 1] + v[3 * (q - 1 + nx) + 1])
+                let v_pz = 0.5 * (v[3 * (q + slab) + 1] + v[3 * (q + slab + nx) + 1])
+                let v_mz = 0.5 * (v[3 * (q - slab) + 1] + v[3 * (q - slab + nx) + 1])
+                let w_px = 0.5 * (v[3 * (q + 1) + 2] + v[3 * (q + 1 + slab) + 2])
+                let w_mx = 0.5 * (v[3 * (q - 1) + 2] + v[3 * (q - 1 + slab) + 2])
+                let w_py = 0.5 * (v[3 * (q + nx) + 2] + v[3 * (q + nx + slab) + 2])
+                let w_my = 0.5 * (v[3 * (q - nx) + 2] + v[3 * (q - nx + slab) + 2])
+                let cx = ((w_py - w_my) - (v_pz - v_mz)) * inv2h
+                let cy = ((u_pz - u_mz) - (w_px - w_mx)) * inv2h
+                let cz = ((v_px - v_mx) - (u_py - u_my)) * inv2h
+                wx[q] = cx
+                wy[q] = cy
+                wz[q] = cz
+                mag[q] = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+            }
+        }
+    }
+    let gain = eps * g.h * dt
+    for k in 3..nz - 3 {
+        for j in 3..ny - 3 {
+            let row = k * slab + j * nx
+            for i in 3..nx - 3 {
+                let q = row + i
+                if occupied[q] == 0 || solid[q] != 0 { continue }
+                let gx = (mag[q + 1] - mag[q - 1]) * inv2h
+                let gy = (mag[q + nx] - mag[q - nx]) * inv2h
+                let gz = (mag[q + slab] - mag[q - slab]) * inv2h
+                let glen = std.f32.sqrt(gx * gx + gy * gy + gz * gz)
+                if glen < 1.0e-6 { continue }
+                let invg = gain / glen
+                let nx_ = gx * invg
+                let ny_ = gy * invg
+                let nz_ = gz * invg
+                let fx = ny_ * wz[q] - nz_ * wy[q]
+                let fy = nz_ * wx[q] - nx_ * wz[q]
+                let fz = nx_ * wy[q] - ny_ * wx[q]
+                if solid[q - 1] == 0 { v[3 * q] += 0.5 * fx }
+                if solid[q + 1] == 0 { v[3 * (q + 1)] += 0.5 * fx }
+                if solid[q - nx] == 0 { v[3 * q + 1] += 0.5 * fy }
+                if solid[q + nx] == 0 { v[3 * (q + nx) + 1] += 0.5 * fy }
+                if solid[q - slab] == 0 { v[3 * q + 2] += 0.5 * fz }
+                if solid[q + slab] == 0 { v[3 * (q + slab) + 2] += 0.5 * fz }
+            }
+        }
+    }
+}
+
 priv fn solve_grid(mut s: Solver, dt: f32) {
     let g = s.grid
     assert dt > 0.0 && std.f32.is_finite(dt)
@@ -221,6 +339,7 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     // the same units as the velocities deposited by the markers.
     for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
+    if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,s.occupied,s.solid,g,s.config.vorticity,dt) }
     if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) { apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt) }
     s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
                 g.nx,g.slab,s.config.compression*g.h/dt)
@@ -308,6 +427,7 @@ pub fn Solver.step(mut s: Solver, dt: f32) {
     if s.particles.is_empty() { return }
     if s.config.transfer.is_affine() { affine_gradients(s.particles,s.velocity,mut s.gradients,s.grid) }
     gather(mut s.particles,s.velocity,s.original,s.solid,s.grid,s.config,dt)
+    drain_outflows(mut s)
 }
 
 /// A task owns only the particles it advances. All tasks read the same
@@ -358,7 +478,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
         while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
         deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
     } else {
-        deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+        deposit_parallel(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.nz,g.slab,1.0/g.h)
     }
 
     if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
@@ -369,6 +489,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     for flux in s.imposed { s.velocity[flux.dof] = flux.speed }
     for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
+    if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,s.occupied,s.solid,g,s.config.vorticity,dt) }
     if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) { apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt) }
     s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
                 g.nx,g.slab,s.config.compression*g.h/dt)
@@ -377,8 +498,8 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     }
     let cells = s.active[..s.wet]
     s.stats = if s.config.preconditioner is .Multigrid {
-        s.pcg.solve_mg(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
-                       s.config.relative_tolerance,s.config.absolute_tolerance)
+        s.pcg.solve_mg_parallel(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
+                                s.config.relative_tolerance,s.config.absolute_tolerance)
     } else {
         s.pcg.solve_parallel(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
                              s.config.relative_tolerance,s.config.absolute_tolerance)
@@ -401,4 +522,5 @@ pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
         gradients_parallel(s.particles,s.velocity,mut s.gradients.slice_mut(0,9*s.particles.len()),s.grid)
     }
     gather_parallel(mut s.particles,s.velocity,s.original,s.solid,s.grid,s.config,dt)
+    drain_outflows(mut s)
 }

@@ -37,5 +37,7 @@ cache/
 hello/
 install.sh
 .blood/
+__pycache__/
+*.pyc
 
 .DS_Store

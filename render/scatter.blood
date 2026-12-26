@@ -59,6 +59,40 @@ pub fn Irradiance.new(f: deluge.Field, lights: ScatterLights) -> Irradiance {
     Irradiance { data:cells,lo,inv:0.5/f.dx,nx,ny,nz,lights }
 }
 
+@overflow(wrap)
+priv fn compute_irradiance_band(f: deluge.Field, lights: ScatterLights, ny: u64, nz: u64, x0: u64, x1: u64, scale: f32, norm: f32) -> Vec<f32> {
+    let span = x1 - x0
+    let out = Vec.filled<f32>(span * ny * nz, 0.0)
+    let overhead = Vec.filled<f32>(span * ny, 0.0)
+    let rear = Vec.filled<f32>(span, 0.0)
+    let d_arr = f.density.view_of()
+    let fnx = f.nx
+    let fplane = f.plane
+    for level in 0..nz {
+        let z = nz - 1 - level
+        std.slice.fill(mut rear, 0.0)
+        for y in 0..ny {
+            let base = 2 * (z * fplane + y * fnx)
+            let dst_row = (z * ny + y) * span
+            let ov_row = y * span
+            for dx in 0..span {
+                let x = x0 + dx
+                let i = base + 2 * x
+                let j = i + fplane
+                let d = d_arr[i] + d_arr[i + 1] + d_arr[i + fnx] + d_arr[i + fnx + 1] +
+                        d_arr[j] + d_arr[j + 1] + d_arr[j + fnx] + d_arr[j + fnx + 1]
+                let tau = scale * deluge.ease((d * norm - 0.42) / 1.16)
+                let sky = std.f32.exp(-overhead[ov_row + dx] - 0.5 * tau)
+                let wall = std.f32.exp(-rear[dx] - 0.5 * tau)
+                out[dst_row + dx] = lights.ambient + lights.top * sky + lights.rear * wall
+                rear[dx] += tau
+                overhead[ov_row + dx] += tau
+            }
+        }
+    }
+    out
+}
+
 /// Parallel irradiance build partitioning independent x-column bands across workers.
 /// Bit-identical to Irradiance.new.
 @overflow(wrap)
@@ -82,34 +116,7 @@ pub fn Irradiance.new_parallel(f: deluge.Field, lights: ScatterLights) -> Irradi
         if x1 > x0 { bands.push((x0,x1)) }
     }
     let strips = std.tasks.par_map_dynamic(bands,1) { band =>
-        let (x0,x1) = band
-        let span = x1-x0
-        let out = Vec.filled<f32>(span*ny*nz,0.0)
-        let overhead = Vec.filled<f32>(span*ny,0.0)
-        let rear = Vec.filled<f32>(span,0.0)
-        for level in 0..nz {
-            let z = nz-1-level
-            std.slice.fill(mut rear,0.0)
-            for y in 0..ny {
-                let base = 2*(z*f.plane+y*f.nx)
-                let dst_row = (z*ny+y)*span
-                let ov_row = y*span
-                for dx in 0..span {
-                    let x = x0+dx
-                    let i = base+2*x
-                    let j = i+f.plane
-                    let d = f.density[i]+f.density[i+1]+f.density[i+f.nx]+f.density[i+f.nx+1]+
-                            f.density[j]+f.density[j+1]+f.density[j+f.nx]+f.density[j+f.nx+1]
-                    let tau = scale*deluge.ease((d*norm-0.42)/1.16)
-                    let sky = std.f32.exp(-overhead[ov_row+dx]-0.5*tau)
-                    let wall = std.f32.exp(-rear[dx]-0.5*tau)
-                    out[dst_row+dx] = lights.ambient+lights.top*sky+lights.rear*wall
-                    rear[dx] += tau
-                    overhead[ov_row+dx] += tau
-                }
-            }
-        }
-        out
+        compute_irradiance_band(f, lights, ny, nz, band.0, band.1, scale, norm)
     }
     let cells = Vec.filled<f32>(plane*nz,0.0)
     for b in 0..bands.len() {
@@ -128,7 +135,6 @@ pub fn Irradiance.new_parallel(f: deluge.Field, lights: ScatterLights) -> Irradi
     Irradiance { data:cells,lo,inv:0.5/f.dx,nx,ny,nz,lights }
 }
 
-@overflow(wrap)
 /// Generalized directional optical-depth grid for arbitrary 3D light directions.
 /// Each entry in `sources` is `(unit_direction_toward_light, intensity)`.
 @overflow(wrap)

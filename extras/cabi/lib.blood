@@ -34,6 +34,20 @@ pub struct LiquidC {
 
 @repr(C)
 @derive(abi.C, Copy)
+pub struct BoxC {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub width: f32
+    pub depth: f32
+    pub height: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+}
+
+@repr(C)
+@derive(abi.C, Copy)
 pub struct RenderConfigC {
     pub width: u32
     pub height: u32
@@ -42,12 +56,17 @@ pub struct RenderConfigC {
     pub tonemap: u32
     pub samples_per_cell: f32
     pub cell_h: f32
+    /// 0 = flat sky, 1 = sunset HDR SkyMap, 2 = studio HDR SkyMap, 3 = overcast HDR SkyMap
+    pub sky_preset: u32
+    /// 0..=4 A-Trous denoising passes in linear HDR before tonemapping
+    pub denoise_passes: u32
 }
 
 /// Emit the C11 struct declarations with static size/offset assertions.
 pub fn c_types_header() -> str {
     abi.c_header("DELUGE_CABI_TYPES_H", [
         abi.C.c_decl(Option<SimConfigC>.None),
+        abi.C.c_decl(Option<BoxC>.None),
         abi.C.c_decl(Option<LiquidC>.None),
         abi.C.c_decl(Option<RenderConfigC>.None),
     ])
@@ -55,7 +74,78 @@ pub fn c_types_header() -> str {
 
 @export("deluge_abi_version")
 pub fn deluge_abi_version() -> u32 {
-    0x0002_0000u32
+    0x0004_0000u32
+}
+
+priv fn make_options_c(cfg: SimConfigC) -> deluge.Options {
+    let transfer: deluge.Transfer = if cfg.transfer_mode == 0 {
+        .Pic
+    } else if cfg.transfer_mode == 2 {
+        .Apic
+    } else {
+        .Flip { fraction: 0.98 }
+    }
+    deluge.Options { transfer, viscosity: cfg.viscosity, advection: .Midpoint, preconditioner: .Multigrid }
+}
+
+/// Create a stateful solver checkpoint (`CKP1`, zstd-compressed) seeded with `box`.
+/// Writes bytes into `out_ckp` and returns byte count (> 0), or negative on error
+/// (`-4` if `out_ckp` is too small).
+@export("deluge_checkpoint_create")
+pub fn deluge_checkpoint_create(cfg: SimConfigC, b: BoxC, mut out_ckp: [u8]) -> i32 {
+    let .Ok(grid) = try deluge.Grid.from_dimensions(cfg.width, cfg.depth, cfg.height, cfg.cell_h) else { return -1 }
+    if !(cfg.viscosity >= 0.0 && std.f32.is_finite(cfg.viscosity)) { return -2 }
+    let .Ok(sim) = try deluge.Solver.from_options(grid, grid.capacity(b.width * b.depth * b.height), make_options_c(cfg)) else {
+        return -3
+    }
+    sim.fill(deluge.bounds(b.x, b.y, b.z, b.width, b.depth, b.height), b.vx, b.vy, b.vz)
+    let ckp = sim.save_checkpoint()
+    if ckp.len() > out_ckp.len() { return -4 }
+    std.slice.copy_from(mut out_ckp[..ckp.len()], ckp)
+    ckp.len().to_i32()
+}
+
+/// Advance a `CKP1` solver checkpoint by `cfg.steps` substeps, writing the new
+/// checkpoint into `out_ckp` (length stored in `out_ckp_len[0]`) and marker
+/// `(x, y, z)` positions into `out_xyz`. Returns particle count, or negative on error.
+@export("deluge_checkpoint_step")
+pub fn deluge_checkpoint_step(in_ckp: [u8], cfg: SimConfigC, mut out_ckp: [u8], mut out_ckp_len: [u32], mut out_xyz: [f32]) -> i32 {
+    if out_ckp_len.is_empty() { return -1 }
+    let .Ok(grid) = try deluge.Grid.from_dimensions(cfg.width, cfg.depth, cfg.height, cfg.cell_h) else { return -1 }
+    if !(cfg.dt > 0.0 && std.f32.is_finite(cfg.dt) && cfg.viscosity >= 0.0 && std.f32.is_finite(cfg.viscosity)) { return -2 }
+    let .Ok(sim) = try deluge.Solver.from_options(grid, 0, make_options_c(cfg)) else { return -3 }
+    let .Ok(_) = try sim.load_checkpoint(in_ckp) else { return -5 }
+    for _ in 0..cfg.steps.to_u64() {
+        let bound = sim.step_bound(sim.speed(), 0.75)
+        sim.step(std.num.min(cfg.dt, bound))
+    }
+    let next = sim.save_checkpoint()
+    if next.len() > out_ckp.len() { return -4 }
+    std.slice.copy_from(mut out_ckp[..next.len()], next)
+    out_ckp_len[0] = next.len().to_u32()
+    let max_pts = out_xyz.len() / 3
+    let count = std.num.min(sim.particles.len(), max_pts)
+    for i in 0..count {
+        let p = sim.particles[i]
+        out_xyz[3 * i] = p.x
+        out_xyz[3 * i + 1] = p.y
+        out_xyz[3 * i + 2] = p.z
+    }
+    count.to_i32()
+}
+
+/// Reconstruct an isosurface from `xyz` and write a binary little-endian PLY mesh
+/// into `out_ply`. Returns PLY byte count, or negative on error (`-4` if buffer too small).
+@export("deluge_extract_ply")
+pub fn deluge_extract_ply(xyz: [f32], cell_h: f32, samples_per_cell: f32, mut out_ply: [u8]) -> i32 {
+    if xyz.len() < 3 || cell_h <= 0.0 { return -1 }
+    let opt = deluge.SurfaceOptions { samples_per_cell: deluge.cap(samples_per_cell, 1.0, 4.0) }
+    let .Ok(field) = try deluge.reconstruct(xyz, cell_h, opt) else { return -2 }
+    let mesh = deluge.extract_mesh(field)
+    let ply = mesh.to_ply()
+    if ply.len() > out_ply.len() { return -4 }
+    std.slice.copy_from(mut out_ply[..ply.len()], ply)
+    ply.len().to_i32()
 }
 
 /// Run a dam-break column simulation and write up to `out_xyz.len()/3` marker
@@ -69,15 +159,7 @@ pub fn deluge_simulate_column_xyz(cfg: SimConfigC, mut out_xyz: [f32]) -> i32 {
     if !(cfg.dt > 0.0 && std.f32.is_finite(cfg.dt) && cfg.viscosity >= 0.0 && std.f32.is_finite(cfg.viscosity)) {
         return -2
     }
-    let transfer: deluge.Transfer = if cfg.transfer_mode == 0 {
-        .Pic
-    } else if cfg.transfer_mode == 2 {
-        .Apic
-    } else {
-        .Flip { fraction: 0.98 }
-    }
-    let opt = deluge.Options { transfer, viscosity: cfg.viscosity }
-    let .Ok(sim) = try deluge.Solver.from_options(grid, grid.capacity(cfg.width * cfg.depth * cfg.height * 0.25), opt) else {
+    let .Ok(sim) = try deluge.Solver.from_options(grid, grid.capacity(cfg.width * cfg.depth * cfg.height * 0.25), make_options_c(cfg)) else {
         return -3
     }
     let col = deluge.bounds(0.0, cfg.depth * 0.25, cfg.height * 0.35, cfg.width * 0.6, cfg.depth * 0.4, cfg.height * 0.6)
@@ -112,7 +194,11 @@ pub fn deluge_render_rgb8(xyz: [f32], cfg: RenderConfigC, liq: LiquidC, mut out_
         (w.to_f32() * 1.4), w.to_f32() * 0.5, h.to_f32() * 0.5
     ) else { return -2 }
     let projection = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
-    let scene = optics.Environment { projection, sky: optics.rgb8(50, 80, 115) }
+    let sky_map: Option<optics.SkyMap> = if cfg.sky_preset == 1 { .Some(optics.SkyMap.sunset()) }
+        else if cfg.sky_preset == 2 { .Some(optics.SkyMap.studio()) }
+        else if cfg.sky_preset == 3 { .Some(optics.SkyMap.overcast()) }
+        else { .None }
+    let scene = optics.Environment { projection, sky: optics.rgb8(50, 80, 115), sky_map }
     scene.objects.push(optics.block(deluge.bounds(0.0, 0.3, -0.02, 6.0, 6.0, 0.04), optics.rgb8(200, 210, 220)))
     let liquid = optics.Liquid {
         ior: liq.ior, roughness: liq.roughness,
@@ -125,6 +211,11 @@ pub fn deluge_render_rgb8(xyz: [f32], cfg: RenderConfigC, liq: LiquidC, mut out_
     let .Ok(linear) = try view.expose_serial_checked(settings.exposure) else {
         return -4
     }
+    let filtered = if cfg.denoise_passes > 0 {
+        optics.denoise_atrous(linear, w, h, std.num.min(cfg.denoise_passes.to_u64(), 4u64), 0.30)
+    } else {
+        linear
+    }
     let mode: optics.ToneMap = if cfg.tonemap == 1 {
         .Reinhard
     } else if cfg.tonemap == 2 {
@@ -134,7 +225,7 @@ pub fn deluge_render_rgb8(xyz: [f32], cfg: RenderConfigC, liq: LiquidC, mut out_
     } else {
         .Clamp
     }
-    let img = optics.develop_with(linear, w, h, mode)
+    let img = optics.develop_with(filtered, w, h, mode)
     std.slice.copy_from(mut out_rgb[..w * h * 3], img.pixels)
     0
 }

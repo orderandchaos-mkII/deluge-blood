@@ -1,5 +1,7 @@
 # Deluge
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 Deluge is a native 3D fluid simulation and rendering library for [Blood](https://blood-lang.org/). Simulate a free surface with PIC, FLIP or APIC, reconstruct it from particles, and trace light through the liquid. The solver and renderer are separate packages.
 
 | Clear water | Amber liquid | Thick black oil |
@@ -9,7 +11,7 @@ Deluge is a native 3D fluid simulation and rendering library for [Blood](https:/
 
 Each image shows the same initial drop and pool after **146 ms**. Kinematic viscosity controls the motion. Absorption, scattering, refraction and roughness control the appearance. These are illustrative settings.
 
-[Getting started](#getting-started) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Quality settings](#control-cost-and-appearance) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work)
+[Getting started](#getting-started) · [API Guide](API.md) · [Path to v1.0](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Quality settings](#control-cost-and-appearance) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work) · [License](#license)
 
 <details>
 <summary>Showcase contact sheet: 6-DOF rigid splash, non-Newtonian rheology, surface tension and HDR SkyMap / AgX tonemapping</summary>
@@ -27,12 +29,30 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 
 ## Getting started
 
-Download the library archive from [Releases](https://github.com/orderandchaos-mkII/deluge-blood/releases) or clone the repository. Use [Blood 0.0.22](https://github.com/anomalyco/blood) and Clang. Run the checks from the extracted directory or repository root.
+Add `deluge` (and optionally `optics`) directly from GitHub with `blood pkg add`, download the standalone library archive from [Releases](https://github.com/orderandchaos-mkII/deluge-blood/releases), or clone the repository. Use [Blood 0.0.22](https://github.com/anomalyco/blood) and Clang. See [API.md](API.md) for the recommended v1-track API and [ROADMAP.md](ROADMAP.md) for the path to `v1.0.0`.
+
+```sh
+blood pkg add github:orderandchaos-mkII/deluge-blood@v0.4.0 --name deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v0.4.0 --name optics --path=render --caps=Scheduler
+blood pkg lock
+```
+
+Or declare them directly in `package.blood`:
+
+```blood
+deps: [
+    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v0.4.0", path: "fluid" }, caps: [.Scheduler] }
+    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v0.4.0", path: "render" }, caps: [.Scheduler] }
+]
+```
+
+Run the workspace verification gate from the repository root:
 
 ```sh
 tools/blood check
 tools/blood lint
 tools/blood test --engine native
+tools/verify-release.sh
 ```
 
 The [launcher](tools/blood) selects the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes the Darwin stack probe in a temporary LLVM module to resolve the `_inline-asm` link error. It leaves the installed toolchain intact.
@@ -43,9 +63,9 @@ The [standalone demos and run instructions](demos/README.md) come with the full 
 
 | Package | Provides | Dependencies |
 | --- | --- | --- |
-| [`deluge`](fluid/) | PIC/FLIP/APIC transfer, MIC(0)/Multigrid pressure projection, Newtonian & non-Newtonian strain viscosity, surface tension, 1-DOF `Pivot` & 6-DOF `RigidBody` coupling, spray, wall films, SIMD surface reconstruction, Marching Tetrahedra OBJ export, `DLG2`/`WET2` zstd codecs and typed errors/effects | Blood standard library (`verify` test-only) |
-| [`optics`](render/) | Exact hierarchical integer DDA volume traversal, AABB BVH, dielectric transport, equirectangular `SkyMap`, direct card lighting, work-stealing tiled camera sampling, `Clamp`/`Reinhard`/`Aces`/`AgX` tonemapping, 8/16-bit PNG & HDR PFM export | `deluge` and the Blood standard library (`verify` test-only) |
-| [`deluge.cabi`](extras/cabi/) | C11 (`--emit cdylib --emit-header`) and Wasm32 SIMD128 ABI surface | `deluge`, `optics`, `abi` |
+| [`deluge`](fluid/) | PIC/FLIP/APIC transfer, parallel Z-slab deposition & Red-Black Multigrid/MIC(0) projection, Newtonian & non-Newtonian strain viscosity, surface tension, vorticity confinement, open outflows, 1-DOF `Pivot` & multi-body 6-DOF `RigidBody` coupling, OBJ voxelization, binary PLY/OBJ mesh export, `DLG2`/`WET2`/`CKP1` zstd codecs and typed field-level errors/effects | Blood standard library (`verify` test-only) |
+| [`optics`](render/) | Exact hierarchical integer DDA volume traversal, AABB & `TriMesh` BVH, dielectric liquid & glass transport, `.pfm`/`.hdr` equirectangular `SkyMap`, direct card lighting, reusable `RenderWorkspace`, work-stealing tiled camera sampling, edge-stopping A-Trous denoiser, `Clamp`/`Reinhard`/`Aces`/`AgX` tonemapping, 8/16-bit PNG & HDR PFM export | `deluge` and the Blood standard library (`verify` test-only) |
+| [`deluge.cabi`](extras/cabi/) | Stateful checkpoint-backed C11 (`--emit cdylib --emit-header`) and Wasm32 SIMD128 ABI surface + zero-dep Python `ctypes` wrapper (`deluge.py`) | `deluge`, `optics`, `abi` |
 | [`deluge.gpu`](extras/gpu/) | Single-source Metal/WGSL/HLSL GPU buffer layouts (`@derive(abi.*)`) and linear-handle `gpu.Gpu` compute dispatch | `deluge`, `abi`, `gpu` |
 
 Deluge models a single incompressible liquid on a uniform Cartesian grid with optional ghost free-surface tightening, capillary surface tension (`surface_tension`), RK2 midpoint advection (`Advection.Midpoint`), geometric V-cycle multigrid preconditioning (`Preconditioner.Multigrid`), and Newtonian or non-Newtonian (`PowerLaw`, `Carreau`, `Bingham`) rheology in the coupled strain solver. Set rheology and viscosity independently of colour or opacity. A liquid with a known dynamic viscosity μ and density ρ has kinematic viscosity ν = μ/ρ. This release does not model mixing between immiscible liquids.
@@ -60,7 +80,7 @@ Copy `fluid/` into a Blood workspace next to a client directory named `tank/`. A
 Package {
     name: "tank"
     entry: "tank.main"
-    deps: [Dep { name: "deluge" }]
+    deps: [Dep { name: "deluge", caps: [.Scheduler] }]
 }
 ```
 
@@ -129,7 +149,7 @@ Use `solver.seed` for custom marker regions with spatially varying velocities an
 
 ### Render a particle cloud
 
-Copy `render/` alongside `fluid/`. Set the workspace members to `["fluid", "render", "tank"]` and the dependencies in `tank/package.blood` to `[Dep { name: "deluge" }, Dep { name: "optics" }]`. Keep `simulate` and replace only `main` with the function below. Run the same command to write `tank.png`.
+Copy `render/` alongside `fluid/`. Set the workspace members to `["fluid", "render", "tank"]` and the dependencies in `tank/package.blood` to `[Dep { name: "deluge", caps: [.Scheduler] }, Dep { name: "optics", caps: [.Scheduler] }]`. Keep `simulate` and replace only `main` with the function below. Run the same command to write `tank.png`.
 
 ```blood
 pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, deluge.SurfaceError } {
@@ -260,7 +280,7 @@ The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a 
 
 ## 4. Performance and related work
 
-Blood’s tagged transfer modes keep incompatible parameters out of the same value. `Particle` and pressure `Row` use `@derive(std.SoA)`, hot reconstruction and linear-algebra kernels use `std.simd.f32x4` (`u8x16` in PNG Sub filtering), and work-stealing `std.tasks.par_map_dynamic` drives 16×16 tiled camera exposure, parallel irradiance and Z-slab grid projection with cooperative cancellation. The [regression](fluid/concurrency_tests.blood), [workspace](fluid/workspace_tests.blood) and [`verify`](fluid/verify_tests.blood) suites check zero-allocation `@budget` bounds on warmed solver steps, surface workspaces and PNG encoding alongside randomized property, differential and exhaustive state-space model tests (`118` native tests total). On Apple Silicon (`tools/blood bench --samples 7`, `-O3`), the SIMD/SoA and trap-elimination pass lowered `deluge.bench_apic` from `4.33 ms` to `3.07 ms` (**−29%**) and `deluge.bench_flip` from `3.65 ms` to `2.46 ms` (**−33%**) while raising hot-kernel loop-proof coverage from `45.9%` to `67.8%`.
+Blood’s tagged transfer modes keep incompatible parameters out of the same value. `Particle` and pressure `Row` use `@derive(std.SoA)`, hot reconstruction and linear-algebra kernels use `std.simd.f32x4` (`u8x16` in PNG Sub filtering), and work-stealing `std.tasks.par_map_dynamic` drives 16×16 tiled camera exposure, parallel irradiance and Z-slab grid projection with cooperative cancellation. The [regression](fluid/concurrency_tests.blood), [workspace](fluid/workspace_tests.blood) and [`verify`](fluid/verify_tests.blood) suites check zero-allocation `@budget` bounds on warmed solver steps, surface workspaces and PNG encoding alongside randomized property, differential and exhaustive state-space model tests (`127` native tests total). On Apple Silicon (`tools/blood bench --samples 7`, `-O3`), the SIMD/SoA and trap-elimination pass lowered `deluge.bench_apic` from `4.33 ms` to `3.07 ms` (**−29%**) and `deluge.bench_flip` from `3.65 ms` to `2.46 ms` (**−33%**) while raising hot-kernel loop-proof coverage from `45.9%` to `67.8%`.
 
 ### 4.1 Parallel execution
 
@@ -298,3 +318,7 @@ The [measurement client](demos/README.md#materials) keeps the camera and liquid 
 | [Braun et al., ST-FLIP, 2026](https://www.vci.rwth-aachen.de/publication/05101/) | Spatiotemporal transfer can reduce the number of pressure solves. Deluge uses displacement-limited substeps and spatial transfers. |
 | [Wretborn, Stomakhin and Batty, 2026](https://alexey.stomakhin.com/research/unifluids.html) | A unified treatment of bulk and dispersed phases supplies a comparison for the separate spray model and its missing feedback. |
 | [Li et al., projected specular manifolds, 2026](https://doi.org/10.1145/3842514) | Differentiable specular transport could support inverse fitting of optical parameters. The present tracer evaluates forward paths only. |
+
+## License
+
+Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, source-available). Free to use, copy, modify, merge, publish, distribute, sublicense and sell for all non-Excluded parties; see [LICENSE](LICENSE) for full terms.

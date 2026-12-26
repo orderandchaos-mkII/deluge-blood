@@ -46,6 +46,12 @@ pub struct RigidBody {
     pub angular_damping: f32 = 0.0
     /// Stabilizes light/buoyant bodies against explicit added-mass oscillation.
     pub added_mass_factor: f32 = 0.5
+    /// When true, `advance` automatically bounces the body against the tank floor & walls.
+    pub contain: bool = false
+    /// Rebound fraction against tank boundaries when `contain` is true.
+    pub restitution: f32 = 0.30
+    /// Angular speed cap (rad/s) when `contain` is true.
+    pub max_omega: f32 = 12.0
     /// Local-space boxes relative to the body's centre of mass.
     pub pieces: Vec<Box3> = []
     pub last_impulse: [f32; 3] = [0.0, 0.0, 0.0]
@@ -163,11 +169,8 @@ priv fn evacuate_rigid(mut p: Particle, g: Grid, solid: [u8], q: u64, b: RigidBo
     }
 }
 
-/// Place a 6-DOF rigid body into the solver before stepping.
-pub fn RigidBody.place(mut b: RigidBody, mut sim: Solver) {
+priv fn append_rigid_faces(mut b: RigidBody, mut sim: Solver) {
     let g = sim.grid
-    b.raster(g, mut sim.solid)
-    sim.moving.clear()
     b.first_face = sim.moving.len()
     let v = b.velocity
     let w = b.omega
@@ -203,6 +206,23 @@ pub fn RigidBody.place(mut b: RigidBody, mut sim: Solver) {
         let q = g.cell(p.x, p.y, p.z)
         if sim.solid[q] != 0 { evacuate_rigid(mut p, g, sim.solid, q, b) }
     }
+}
+
+/// Place a single 6-DOF rigid body into the solver before stepping.
+pub fn RigidBody.place(mut b: RigidBody, mut sim: Solver) {
+    b.raster(sim.grid, mut sim.solid)
+    sim.moving.clear()
+    append_rigid_faces(mut b, mut sim)
+}
+
+/// Place several independent 6-DOF rigid bodies into one pressure solve.
+/// Clears all prior footprints before rasterizing so bodies can enter cells
+/// vacated by another body. Advance each body after stepping.
+pub fn place_rigids(mut bodies: [RigidBody], mut sim: Solver) {
+    sim.moving.clear()
+    for b in mut bodies { clear_rigid_mask(mut b, mut sim.solid) }
+    for b in mut bodies { b.raster(sim.grid, mut sim.solid) }
+    for b in mut bodies { append_rigid_faces(mut b, mut sim) }
 }
 
 /// Integrate fluid pressure impulse + torque, gravity, damping, and added-mass
@@ -266,4 +286,44 @@ pub fn RigidBody.advance(mut b: RigidBody, sim: Solver, dt: f32) {
         y: q.y + half_dt * (q.w * wy + q.z * wx - q.x * wz),
         z: q.z + half_dt * (q.w * wz + q.x * wy - q.y * wx),
     }.normalize()
+    if b.contain { contain_rigid(mut b, g) }
+}
+
+priv fn contain_rigid(mut b: RigidBody, g: Grid) {
+    let q = b.orientation
+    let lo = [0.0f32, 0.0, 0.0]
+    let hi = [0.0f32, 0.0, 0.0]
+    for piece in b.pieces {
+        let cx = [-0.5 * piece.width, 0.5 * piece.width]
+        let cy = [-0.5 * piece.depth, 0.5 * piece.depth]
+        let cz = [-0.5 * piece.height, 0.5 * piece.height]
+        for dx in cx {
+            for dy in cy {
+                for dz in cz {
+                    let w = q.rotate([piece.x + dx, piece.y + dy, piece.z + dz])
+                    for a in 0..3u64 {
+                        lo[a] = std.num.min(lo[a], w[a])
+                        hi[a] = std.num.max(hi[a], w[a])
+                    }
+                }
+            }
+        }
+    }
+    let half_x = (g.nx - 4).to_f32() * g.h * 0.5
+    let max_y = (g.ny - 4).to_f32() * g.h
+    let max_z = (g.nz - 4).to_f32() * g.h
+    let rest = cap(b.restitution, 0.0, 1.0)
+    let min_px = -half_x - lo[0]
+    let max_px = half_x - hi[0]
+    let min_py = -lo[1]
+    let max_py = max_y - hi[1]
+    let min_pz = -lo[2]
+    let max_pz = max_z - hi[2]
+    if b.position[0] < min_px { b.position[0] = min_px; if b.velocity[0] < 0.0 { b.velocity[0] *= -rest } }
+    if b.position[0] > max_px { b.position[0] = max_px; if b.velocity[0] > 0.0 { b.velocity[0] *= -rest } }
+    if b.position[1] < min_py { b.position[1] = min_py; if b.velocity[1] < 0.0 { b.velocity[1] *= -rest } }
+    if b.position[1] > max_py { b.position[1] = max_py; if b.velocity[1] > 0.0 { b.velocity[1] *= -rest } }
+    if b.position[2] < min_pz { b.position[2] = min_pz; if b.velocity[2] < 0.0 { b.velocity[2] *= -rest } }
+    if b.position[2] > max_pz { b.position[2] = max_pz; if b.velocity[2] > 0.0 { b.velocity[2] *= -rest } }
+    for a in 0..3u64 { b.omega[a] = cap(b.omega[a], -b.max_omega, b.max_omega) }
 }

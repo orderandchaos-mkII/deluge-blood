@@ -13,9 +13,58 @@ pub enum ErrorKind {
     InvalidInflow
 }
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Error {
     pub kind: ErrorKind
+    pub field: str = ""
+    pub detail: str = ""
+}
+
+pub fn Error.summary(e: Error) -> str {
+    if e.field.is_empty() { "${e.kind}" }
+    else if e.detail.is_empty() { "${e.kind} (${e.field})" }
+    else { "${e.kind} (${e.field}): ${e.detail}" }
+}
+
+/// Curated solver presets for common liquids.
+pub fn Options.water() -> Options {
+    Options {
+        transfer: .Apic, advection: .Midpoint, preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 42, jitter: 0.72 },
+        ghost_surface: true, viscosity: 0.000001, surface_tension: 0.0000728,
+    }
+}
+
+pub fn Options.honey() -> Options {
+    Options {
+        transfer: .Flip { fraction: 0.96 }, advection: .Midpoint, preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 42, jitter: 0.72 },
+        viscosity: 0.007, viscosity_model: .Strain, wall_friction: 0.9,
+    }
+}
+
+pub fn Options.oil() -> Options {
+    Options {
+        transfer: .Flip { fraction: 0.96 }, advection: .Midpoint, preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 42, jitter: 0.72 },
+        viscosity: 0.087, viscosity_model: .Strain, wall_friction: 1.0,
+    }
+}
+
+pub fn Options.gel_carreau() -> Options {
+    Options {
+        transfer: .Flip { fraction: 0.96 }, advection: .Midpoint, preconditioner: .Multigrid,
+        viscosity: 0.002, viscosity_model: .Strain, wall_friction: 0.75,
+        rheology: .Carreau { zero_nu: 0.055, inf_nu: 0.0008, lambda: 0.45, index: 0.35 },
+    }
+}
+
+pub fn Options.paste_bingham() -> Options {
+    Options {
+        transfer: .Flip { fraction: 0.96 }, advection: .Midpoint, preconditioner: .Multigrid,
+        viscosity: 0.002, viscosity_model: .Strain, wall_friction: 0.95,
+        rheology: .Bingham { plastic_nu: 0.012, yield_stress: 1.2, max_nu: 0.32 },
+    }
 }
 
 /// Impossible-state-free viscosity configuration: wall_friction only exists
@@ -46,6 +95,7 @@ priv struct OptionsWire {
     preconditioner: Preconditioner = .Mic
     residual_advection: f32 = 0.0
     compression: f32 = 0.0
+    vorticity: f32 = 0.0
     surface_tension: f32 = 0.0
     ghost_surface: bool = false
     viscosity: f32 = 0.0
@@ -66,6 +116,7 @@ pub fn Options.to_json(opt: Options) -> str {
         seeding: opt.seeding, transfer: opt.transfer,
         advection: opt.advection, preconditioner: opt.preconditioner,
         residual_advection: opt.residual_advection, compression: opt.compression,
+        vorticity: opt.vorticity,
         surface_tension: opt.surface_tension, ghost_surface: opt.ghost_surface,
         viscosity: opt.viscosity, viscosity_model: opt.viscosity_model, rheology: opt.rheology,
         wall_friction: opt.wall_friction, max_iterations: opt.max_iterations,
@@ -79,15 +130,16 @@ pub fn Options.from_json(src: str) -> Options fails { std.json.Bad, Error } {
     let w = std.json.decode<OptionsWire>(src)?
     let acc = if w.acceleration.len() == 3 { [w.acceleration[0], w.acceleration[1], w.acceleration[2]] }
               else if w.acceleration.is_empty() { [0.0f32, 0.0, 0.0] }
-              else { fail Error { kind: .InvalidOptions } }
+              else { fail Error { kind: .InvalidOptions, field: "acceleration", detail: "expected 3 floats" } }
     let rest = if w.restitution.len() == 3 { [w.restitution[0], w.restitution[1], w.restitution[2]] }
                else if w.restitution.is_empty() { [0.0f32, 0.0, 0.0] }
-               else { fail Error { kind: .InvalidOptions } }
+               else { fail Error { kind: .InvalidOptions, field: "restitution", detail: "expected 3 floats" } }
     let opt = Options {
         gravity: w.gravity, acceleration: acc, restitution: rest,
         seeding: w.seeding, transfer: w.transfer,
         advection: w.advection, preconditioner: w.preconditioner,
         residual_advection: w.residual_advection, compression: w.compression,
+        vorticity: w.vorticity,
         surface_tension: w.surface_tension, ghost_surface: w.ghost_surface,
         viscosity: w.viscosity, viscosity_model: w.viscosity_model, rheology: w.rheology,
         wall_friction: w.wall_friction, max_iterations: w.max_iterations,
@@ -100,40 +152,104 @@ pub fn Options.from_json(src: str) -> Options fails { std.json.Bad, Error } {
 
 pub fn Options.validate(opt: Options) fails { Error } {
     if !(opt.viscosity >= 0.0 && std.f32.is_finite(opt.viscosity)) {
-        fail Error { kind: .InvalidOptions }
+        fail Error { kind: .InvalidOptions, field: "viscosity", detail: "must be finite and >= 0" }
     }
     if !(opt.wall_friction >= 0.0 && opt.wall_friction <= 1.0) {
-        fail Error { kind: .InvalidOptions }
+        fail Error { kind: .InvalidOptions, field: "wall_friction", detail: "must be in [0, 1]" }
     }
     for b in opt.restitution {
-        if !(b >= 0.0 && b <= 1.0) { fail Error { kind: .InvalidOptions } }
+        if !(b >= 0.0 && b <= 1.0) {
+            fail Error { kind: .InvalidOptions, field: "restitution", detail: "each axis must be in [0, 1]" }
+        }
     }
     let blend = opt.transfer.blend()
     if !(blend >= 0.0 && blend <= 1.0) {
-        fail Error { kind: .InvalidOptions }
+        fail Error { kind: .InvalidOptions, field: "transfer", detail: "FLIP fraction must be in [0, 1]" }
     }
     if opt.seeding is .Stratified { jitter, .. } {
-        if !(jitter >= 0.0 && jitter <= 1.0) { fail Error { kind: .InvalidOptions } }
+        if !(jitter >= 0.0 && jitter <= 1.0) {
+            fail Error { kind: .InvalidOptions, field: "seeding.jitter", detail: "must be in [0, 1]" }
+        }
     }
-    if !(opt.relative_tolerance >= 0.0 && opt.absolute_tolerance >= 0.0 && std.f32.is_finite(opt.gravity)) {
-        fail Error { kind: .InvalidOptions }
+    if !(opt.surface_tension >= 0.0 && std.f32.is_finite(opt.surface_tension)) {
+        fail Error { kind: .InvalidOptions, field: "surface_tension", detail: "must be finite and >= 0" }
+    }
+    if !(opt.vorticity >= 0.0 && std.f32.is_finite(opt.vorticity)) {
+        fail Error { kind: .InvalidOptions, field: "vorticity", detail: "must be finite and >= 0" }
+    }
+    if !(opt.compression >= 0.0 && std.f32.is_finite(opt.compression)) {
+        fail Error { kind: .InvalidOptions, field: "compression", detail: "must be finite and >= 0" }
+    }
+    if !(opt.relative_tolerance >= 0.0 && opt.absolute_tolerance >= 0.0) {
+        fail Error { kind: .InvalidOptions, field: "tolerance", detail: "relative and absolute tolerances must be >= 0" }
+    }
+    if !std.f32.is_finite(opt.gravity) {
+        fail Error { kind: .InvalidOptions, field: "gravity", detail: "must be finite" }
     }
 }
 
 pub fn Grid.from_dimensions(width: f32, depth: f32, height: f32, h: f32) -> Grid fails { Error } {
-    if !(h > 0.0 && std.f32.is_finite(h) && std.f32.is_finite(width) && std.f32.is_finite(depth) && std.f32.is_finite(height)) {
-        fail Error { kind: .InvalidGrid }
+    if !(h > 0.0 && std.f32.is_finite(h)) {
+        fail Error { kind: .InvalidGrid, field: "h", detail: "cell spacing must be finite and > 0" }
+    }
+    if !(std.f32.is_finite(width) && std.f32.is_finite(depth) && std.f32.is_finite(height)) {
+        fail Error { kind: .InvalidGrid, field: "dimensions", detail: "width, depth and height must be finite" }
     }
     if !(width >= 2.0*h && depth >= 2.0*h && height >= 2.0*h) {
-        fail Error { kind: .InvalidGrid }
+        fail Error { kind: .InvalidGrid, field: "dimensions", detail: "each extent must be at least 2*h" }
     }
     let nx = 2 * std.f32.ceil(0.5*width/h).to_u64() + 4
     let ny = std.f32.ceil(depth/h).to_u64() + 4
     let nz = std.f32.ceil(height/h).to_u64() + 4
     let slab = nx * ny
     let size = slab * nz
-    if size >= 4_294_967_295 { fail Error { kind: .InvalidGrid } }
+    if size >= 4_294_967_295 {
+        fail Error { kind: .InvalidGrid, field: "size", detail: "voxel count exceeds u32 index limit" }
+    }
     Grid { h, nx, ny, nz, slab, size }
+}
+
+/// Construct a validated grid from a `Box3` extent specification.
+pub fn Grid.from_bounds(box: Box3, h: f32) -> Grid fails { Error } {
+    Grid.from_dimensions(box.width, box.depth, box.height, h)?
+}
+
+/// Advance the solver by `dt_frame` seconds using automatic CFL-bounded serial substeps.
+/// Returns the number of substeps executed.
+pub fn Solver.advance(mut s: Solver, dt_frame: f64, cfl: f32) -> u64 fails { Error } {
+    if !(dt_frame > 0.0 && std.f64.is_finite(dt_frame)) {
+        fail Error { kind: .InvalidStep, field: "dt_frame", detail: "must be finite and > 0" }
+    }
+    let target = s.time + dt_frame
+    let steps = 0u64
+    while s.time + 1.0e-7 < target {
+        let rem = (target - s.time).to_f32()
+        let bound = s.step_bound(s.speed(), cfl)
+        let dt = std.num.min(rem, bound)
+        if dt <= 1.0e-7 { break }
+        s.step(dt)
+        steps += 1
+    }
+    steps
+}
+
+/// Advance the solver by `dt_frame` seconds using automatic CFL-bounded parallel substeps.
+/// Returns the number of substeps executed.
+pub fn Solver.advance_parallel(mut s: Solver, dt_frame: f64, cfl: f32) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if !(dt_frame > 0.0 && std.f64.is_finite(dt_frame)) {
+        fail Error { kind: .InvalidStep, field: "dt_frame", detail: "must be finite and > 0" }
+    }
+    let target = s.time + dt_frame
+    let steps = 0u64
+    while s.time + 1.0e-7 < target {
+        let rem = (target - s.time).to_f32()
+        let bound = s.step_bound(s.speed(), cfl)
+        let dt = std.num.min(rem, bound)
+        if dt <= 1.0e-7 { break }
+        s.step_parallel(dt)
+        steps += 1
+    }
+    steps
 }
 
 pub fn Solver.from_options(grid: Grid, capacity: u64, move config: Options) -> Solver fails { Error } {
@@ -159,8 +275,11 @@ pub fn Solver.try_add(mut s: Solver, x: f32, y: f32, z: f32, vx: f32, vy: f32, v
 }
 
 pub fn Pivot.from_inertia(x: f32, y: f32, inertia: f32) -> Pivot fails { Error } {
-    if !(inertia > 0.0 && std.f32.is_finite(inertia) && std.f32.is_finite(x) && std.f32.is_finite(y)) {
-        fail Error { kind: .InvalidBody }
+    if !(inertia > 0.0 && std.f32.is_finite(inertia)) {
+        fail Error { kind: .InvalidBody, field: "inertia", detail: "must be finite and > 0" }
+    }
+    if !(std.f32.is_finite(x) && std.f32.is_finite(y)) {
+        fail Error { kind: .InvalidBody, field: "position", detail: "x and y must be finite" }
     }
     Pivot { x, y, inertia }
 }
@@ -186,7 +305,9 @@ pub layer Observer.Null: Observer {
 }
 
 pub fn Solver.step_observed(mut s: Solver, dt: f32) needs { Observer } fails { Error } {
-    if !(dt > 0.0 && std.f32.is_finite(dt)) { fail Error { kind: .InvalidStep } }
+    if !(dt > 0.0 && std.f32.is_finite(dt)) {
+        fail Error { kind: .InvalidStep, field: "dt", detail: "must be finite and > 0" }
+    }
     s.step(dt)
     Observer.on_step(StepEvent {
         tick: s.tick, time: s.time, particles: s.particles.len(),

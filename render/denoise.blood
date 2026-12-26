@@ -1,0 +1,79 @@
+// Edge-stopping A-Trous wavelet denoiser operating in linear HDR space
+// before tonemapping. Smooths Monte Carlo ray noise while preserving crisp
+// silhouettes and specular glints.
+namespace optics
+
+priv const ATROUS_W: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+
+@overflow(wrap)
+priv fn atrous_pass(src: [f32], mut dst: [f32], width: u64, height: u64, step: i64, inv_sigma2: f32) {
+    let wi = width.to_i64()
+    let hi = height.to_i64()
+    for y in 0..height {
+        let yi = y.to_i64()
+        let row = y * width * 3
+        for x in 0..width {
+            let xi = x.to_i64()
+            let p = row + 3 * x
+            let cr = src[p]
+            let cg = src[p + 1]
+            let cb = src[p + 2]
+            // Log-compressed luminance stabilizes edge stopping across HDR dynamic range.
+            let cl = std.f32.ln(1.0 + 0.2126 * cr + 0.7152 * cg + 0.0722 * cb)
+            let sr = 0.0f32
+            let sg = 0.0f32
+            let sb = 0.0f32
+            let sw = 0.0f32
+            for ky in 0..5u64 {
+                let sy = yi + (ky.to_i64() - 2) * step
+                if sy < 0 || sy >= hi { continue }
+                let wy = ATROUS_W[ky]
+                let srow = sy.to_u64() * width * 3
+                for kx in 0..5u64 {
+                    let sx = xi + (kx.to_i64() - 2) * step
+                    if sx < 0 || sx >= wi { continue }
+                    let q = srow + 3 * sx.to_u64()
+                    let nr = src[q]
+                    let ng = src[q + 1]
+                    let nb = src[q + 2]
+                    let nl = std.f32.ln(1.0 + 0.2126 * nr + 0.7152 * ng + 0.0722 * nb)
+                    let dl = cl - nl
+                    let dr = cr - nr; let dg = cg - ng; let db = cb - nb
+                    let dist2 = dl * dl + 0.15 * (dr * dr + dg * dg + db * db) / (1.0 + cl * cl)
+                    let w = wy * ATROUS_W[kx] * std.f32.exp(-dist2 * inv_sigma2)
+                    sr += w * nr
+                    sg += w * ng
+                    sb += w * nb
+                    sw += w
+                }
+            }
+            let inv = if sw > 1.0e-12 { 1.0 / sw } else { 1.0 }
+            dst[p] = sr * inv
+            dst[p + 1] = sg * inv
+            dst[p + 2] = sb * inv
+        }
+    }
+}
+
+/// Apply `passes` (1..=4 recommended) of edge-stopping A-Trous denoising in linear HDR.
+/// `sigma_color` controls edge sensitivity (0.20..0.45 typical; smaller preserves sharper glints).
+pub fn denoise_atrous(linear: [f32], width: u64, height: u64, passes: u64, sigma_color: f32) -> Vec<f32> {
+    assert linear.len() == width * height * 3
+    let a = Vec.with_capacity<f32>(linear.len())
+    for v in linear { a.push(v) }
+    if passes == 0 || width < 3 || height < 3 || sigma_color <= 0.0 { return a }
+    let b = Vec.filled<f32>(linear.len(), 0.0)
+    let step = 1i64
+    let sig = sigma_color
+    for pass in 0..passes {
+        let inv_s2 = 1.0 / std.num.max(1.0e-6f32, sig * sig)
+        if pass % 2 == 0 {
+            atrous_pass(a, mut b, width, height, step, inv_s2)
+        } else {
+            atrous_pass(b, mut a, width, height, step, inv_s2)
+        }
+        step *= 2
+        sig *= 0.75
+    }
+    if passes % 2 == 1 { b } else { a }
+}

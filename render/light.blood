@@ -22,6 +22,43 @@ pub fn Liquid.from_transmission(rgb: V3,depth: f32) -> Liquid {
     Liquid { extinction:e.scale(1.0/depth) }
 }
 
+/// Curated physically plausible optical presets for common liquids.
+pub fn Liquid.water() -> Liquid {
+    Liquid { ior: 1.333, roughness: 0.028, extinction: v3(1.45, 0.30, 0.14), return_color: v3(0.010, 0.048, 0.065) }
+}
+
+pub fn Liquid.wine() -> Liquid {
+    let l = Liquid.from_transmission(v3(0.84, 0.07, 0.10), 0.04)
+    l.ior = 1.345
+    l.roughness = 0.038
+    l.return_color = v3(0.14, 0.010, 0.014)
+    l
+}
+
+pub fn Liquid.honey() -> Liquid {
+    let l = Liquid.from_transmission(v3(0.92, 0.44, 0.05), 0.04)
+    l.ior = 1.48
+    l.roughness = 0.065
+    l.return_color = v3(0.16, 0.060, 0.005)
+    l
+}
+
+pub fn Liquid.oil() -> Liquid {
+    let l = Liquid.from_transmission(v3(0.015, 0.009, 0.008), 0.035)
+    l.ior = 1.48
+    l.roughness = 0.075
+    l.return_color = v3(0.0018, 0.0015, 0.0014)
+    l
+}
+
+pub fn Liquid.milk() -> Liquid {
+    Liquid { ior: 1.35, roughness: 0.12, extinction: v3(18.0, 20.0, 24.0), return_color: v3(0.76, 0.74, 0.69) }
+}
+
+pub fn Liquid.emerald() -> Liquid {
+    Liquid { ior: 1.40, roughness: 0.024, extinction: v3(3.2, 0.26, 0.48), return_color: v3(0.008, 0.065, 0.050) }
+}
+
 /// Optical path budget and approximations, independent of the liquid.
 @derive(Copy, std.Json)
 pub struct Transport {
@@ -137,6 +174,31 @@ priv fn radiance<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, mut
             if throughput.max() < settings.cutoff { return light }
         }
         let .Some(h) = hit else {
+            if bg.id > 0 && bg.transmission > 0.0 {
+                // Dielectric glass / transparent container refraction & reflection.
+                let gp = r.at(bg.t)
+                let gd = r.direction
+                let gn = bg.normal
+                let entering = gn.dot(gd) < 0.0
+                if !entering { gn = gn.scale(-1.0) }
+                let ci = saturate(-gn.dot(gd))
+                let eta = if entering { 1.0 / bg.ior } else { bg.ior }
+                let (spec, ct) = fresnel(ci, eta)
+                let refl_dir = gd.mad(gn, 2.0 * ci).unit()
+                if ct < 0.0 {
+                    r = ray(gp.mad(gn, 0.0005), refl_dir)
+                    throughput = throughput.hadamard(bg.color)
+                    if throughput.max() < settings.cutoff { return light }
+                    continue
+                }
+                let refl_col = scene.look_with(ray(gp.mad(gn, 0.0005), refl_dir), false, shader).color
+                light = light.add(throughput.hadamard(refl_col.scale(spec)))
+                let refr_dir = gd.scale(eta).mad(gn, eta * ci - ct).unit()
+                throughput = throughput.hadamard(bg.color).scale((1.0 - spec) * bg.transmission)
+                if throughput.max() < settings.cutoff { return light }
+                r = ray(gp.mad(gn, -0.0005), refr_dir)
+                continue
+            }
             let color = bg.color
             if bounce == 0 && bg.id > 0 && viewer.light.nx > 0 {
                 let point = r.at(bg.t)

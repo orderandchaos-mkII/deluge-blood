@@ -1,9 +1,9 @@
 Package {
     name: "deluge.cabi"
-    version: "0.3.0"
+    version: "0.4.0"
     deps: [
-        Dep { name: "deluge" }
-        Dep { name: "optics" }
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
         Dep { name: "abi", source: .Blood }
     ]
     ffi: Ffi { symbols: ["deluge_*"] }

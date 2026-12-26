@@ -1,0 +1,30 @@
+// Reusable multi-frame render workspace combining surface reconstruction
+// buffers and PNG encoding scratch into a single caller-owned handle.
+namespace optics
+
+pub struct RenderWorkspace {
+    pub surface: deluge.SurfaceWorkspace
+    pub png_scratch: PngScratch
+    pub png_bytes: Vec<u8>
+}
+
+pub fn RenderWorkspace.new() -> RenderWorkspace {
+    RenderWorkspace {
+        surface: deluge.SurfaceWorkspace.new(),
+        png_scratch: PngScratch.new(),
+        png_bytes: Vec.new<u8>(),
+    }
+}
+
+/// Prepare a `View` reusing the surface workspace inside `rws` across animation frames.
+pub fn RenderSettings.prepare_with_workspace(settings: RenderSettings, mut rws: RenderWorkspace,
+                                             xyz: [f32], spacing: f32, liquid: Liquid,
+                                             move scene: Environment, move drops: Vec<deluge.Droplet>) -> View
+                                             needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    settings.prepare_into(mut rws.surface, xyz, spacing, liquid, move scene, move drops)?
+}
+
+/// Encode an `Image` into `rws.png_bytes` reusing `rws.png_scratch` (zero heap allocs once warm).
+pub fn RenderWorkspace.encode_png(mut rws: RenderWorkspace, img: Image) {
+    png_encode_into(img.pixels, img.width, img.height, img.channels, mut rws.png_scratch, mut rws.png_bytes)
+}

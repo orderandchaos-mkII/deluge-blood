@@ -1,0 +1,103 @@
+namespace optics
+
+test "optics rich Error reports exact field and detail on invalid inputs" {
+    let r = try Lens.from_look_at(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), -10.0, 16.0, 16.0)
+    if r is .Err(e) {
+        assert e.kind == .InvalidLens && e.field == "focal" && e.summary().contains("focal")
+    } else { assert false }
+    let r2 = try Liquid.from_linear_transmission(v3(2.0, 0.5, 0.5), 0.1)
+    if r2 is .Err(e) {
+        assert e.kind == .InvalidLiquid && e.field == "rgb"
+    } else { assert false }
+}
+
+test "Liquid presets, SkyMap presets, PFM and Radiance HDR RGBE loaders round-trip" {
+    for liq in [Liquid.water(), Liquid.wine(), Liquid.honey(), Liquid.oil(), Liquid.milk(), Liquid.emerald()] {
+        assert liq.ior > 1.0 && liq.roughness >= 0.0 && liq.roughness <= 1.0
+    }
+    let s1 = SkyMap.sunset()
+    let s2 = SkyMap.studio()
+    let s3 = SkyMap.overcast()
+    assert s1.sample(v3(-0.62, 0.72, 0.31)).x > 5.0
+    assert s2.sample(v3(-0.55, 0.55, 0.63)).x > 1.0
+    assert s3.sample(v3(0.0, 0.0, 1.0)).z > s3.sample(v3(0.0, 0.0, -1.0)).z
+
+    // PFM export -> SkyMap.from_pfm lossless round-trip.
+    let hdr = [0.25f32, 0.5, 1.5, 4.0, 2.0, 0.125, 0.1, 0.2, 0.3, 0.9, 0.8, 0.7]
+    let pfm = encode_pfm(hdr, 2, 2)
+    let .Ok(decoded) = try SkyMap.from_pfm(pfm) else { assert false; return }
+    assert decoded.width == 2 && decoded.height == 2
+    assert std.f32.abs(decoded.pixels[1].x - 4.0) < 0.0001 && std.f32.abs(decoded.pixels[3].z - 0.7) < 0.0001
+
+    // Minimal raw Radiance .hdr decode test.
+    let hdr_bytes = Vec.new<u8>()
+    hdr_bytes.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n")
+    // Pixel 0: (128, 64, 32, 129) -> scale 2^(129-136) = 2^-7 = 1/128 -> ~(1.0, 0.5, 0.25)
+    hdr_bytes.push_bytes([128u8, 64u8, 32u8, 129u8, 0u8, 0u8, 0u8, 0u8])
+    let .Ok(rad) = try SkyMap.from_hdr(hdr_bytes) else { assert false; return }
+    assert rad.width == 2 && rad.height == 1
+    assert rad.pixels[0].x > 0.95 && rad.pixels[0].x < 1.05 && rad.pixels[1].x == 0.0
+}
+
+test "TriMesh BVH raytracing and dielectric glass objects trace accurately" {
+    let obj = "v -0.2 0.4 0.0\nv 0.2 0.4 0.0\nv 0.0 0.4 0.4\nf 1 2 3\n"
+    let .Ok(mesh) = try deluge.parse_obj(obj) else { assert false; return }
+    let tm = TriMesh.from_mesh(mesh, v3(0.9, 0.2, 0.1))
+    let lens = Lens.look_at(v3(0.0, -1.0, 0.15), v3(0.0, 0.4, 0.15), v3(0.0, 0.0, 1.0), 60.0, 8.0, 8.0)
+    let env = Environment {
+        projection: Projection { lens, frame_width: 16.0, frame_height: 16.0 },
+        sky: v3(0.1, 0.2, 0.4),
+    }
+    env.meshes.push(tm)
+    let hit = env.look(ray(v3(0.0, -1.0, 0.15), v3(0.0, 1.0, 0.0)), true)
+    assert hit.id != 0 && hit.t > 1.35 && hit.t < 1.45 && hit.color.x > hit.color.z
+
+    // Glass pane placed in front of a bright background lets light refract through.
+    let glass = block(deluge.bounds(0.0, 0.0, 0.15, 0.6, 0.04, 0.6), v3(0.95, 0.98, 1.0))
+    glass.transmission = 0.95
+    glass.ior = 1.5
+    let env2 = Environment {
+        projection: Projection { lens, frame_width: 16.0, frame_height: 16.0 },
+        sky: v3(0.8, 0.5, 0.2),
+    }
+    env2.objects.push(glass)
+    env2.build_bvh()
+    let f = deluge.Field { nx: 4, ny: 4, nz: 4, plane: 16, dx: 0.1, x0: 5.0, y0: 5.0, z0: 5.0, iso: 0.5, density: Vec.filled<f32>(64, 0.0), support: [] }
+    let view = View { volume: Volume.new(f), liquid: Liquid.water(), scene: env2 }
+    let img = view.expose_serial(Exposure { width: 8, height: 8, samples: 1 })
+    assert img[0] > 0.4 && img[0] > img[2]
+}
+
+test "A-Trous denoiser reduces flat-region noise while preserving sharp edges and RenderWorkspace reuses buffers" {
+    let w = 16u64; let h = 16u64
+    let noisy = Vec.filled<f32>(w * h * 3, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 3
+            let base = if x < 8 { 0.2f32 } else { 2.0f32 }
+            let jitter = if (x + y) % 2 == 0 { 0.06f32 } else { -0.06f32 }
+            noisy[p] = base + jitter
+            noisy[p + 1] = base + jitter
+            noisy[p + 2] = base + jitter
+        }
+    }
+    let clean = denoise_atrous(noisy, w, h, 2, 0.30)
+    // Noise on flat left side drops sharply while step edge at x=7..8 stays steep.
+    let diff_before = std.f32.abs(noisy[(8 * w + 3) * 3] - noisy[(8 * w + 4) * 3])
+    let diff_after = std.f32.abs(clean[(8 * w + 3) * 3] - clean[(8 * w + 4) * 3])
+    assert diff_after < diff_before * 0.4
+    assert clean[(8 * w + 12) * 3] > 1.7 && clean[(8 * w + 3) * 3] < 0.3
+
+    provide { std.tasks.PoolTasks } {
+        let rws = RenderWorkspace.new()
+        let settings = RenderSettings.new(.Preview, 16, 12)
+        let lens = Lens.look_at(v3(0.5, -0.5, 0.4), v3(0.0, 0.2, 0.1), v3(0.0, 0.0, 1.0), 20.0, 8.0, 6.0)
+        let scene = Environment { projection: Projection { lens, frame_width: 16.0, frame_height: 12.0 } }
+        let pts = [0.0f32, 0.2, 0.1, 0.05, 0.2, 0.1]
+        let .Ok(v) = try settings.prepare_with_workspace(mut rws, pts, 0.08, Liquid.water(), move scene, []) else { assert false; return }
+        let lin = v.expose(settings.exposure)
+        let im = develop_with_parallel(lin, 16, 12, .AgX)
+        rws.encode_png(im)
+        assert rws.png_bytes.len() > 40 && rws.png_bytes[0] == 137u8
+    }
+}

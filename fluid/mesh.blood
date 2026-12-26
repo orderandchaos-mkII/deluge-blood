@@ -216,3 +216,224 @@ pub fn Mesh.to_obj(m: Mesh) -> Vec<u8> {
     }
     out
 }
+
+/// Export the mesh as a compact binary little-endian PLY (positions + normals + triangles).
+pub fn Mesh.to_ply(m: Mesh) -> Vec<u8> {
+    let nv = m.vertex_count()
+    let nt = m.triangle_count()
+    let out = Vec.with_capacity<u8>(256 + nv * 24 + nt * 13)
+    out.push_str("ply\nformat binary_little_endian 1.0\nelement vertex $nv\nproperty float x\nproperty float y\nproperty float z\nproperty float nx\nproperty float ny\nproperty float nz\nelement face $nt\nproperty list uchar uint vertex_indices\nend_header\n")
+    for i in 0..nv {
+        let p = 3 * i
+        out.push_u32_le(std.f32.to_bits(m.positions[p]))
+        out.push_u32_le(std.f32.to_bits(m.positions[p + 1]))
+        out.push_u32_le(std.f32.to_bits(m.positions[p + 2]))
+        let nx = if p + 2 < m.normals.len() { m.normals[p] } else { 0.0f32 }
+        let ny = if p + 2 < m.normals.len() { m.normals[p + 1] } else { 0.0f32 }
+        let nz = if p + 2 < m.normals.len() { m.normals[p + 2] } else { 1.0f32 }
+        out.push_u32_le(std.f32.to_bits(nx))
+        out.push_u32_le(std.f32.to_bits(ny))
+        out.push_u32_le(std.f32.to_bits(nz))
+    }
+    for i in 0..nt {
+        out.push(3u8)
+        out.push_u32_le(m.indices[3 * i])
+        out.push_u32_le(m.indices[3 * i + 1])
+        out.push_u32_le(m.indices[3 * i + 2])
+    }
+    out
+}
+
+priv fn find_byte_slice(b: [u8], target: u8) -> Option<u64> {
+    for i in 0..b.len() {
+        if b[i] == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn trim_bytes(b: [u8]) -> [u8] {
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 13u8) { lo += 1 }
+    while hi > lo && (b[hi - 1] == 32u8 || b[hi - 1] == 9u8 || b[hi - 1] == 13u8) { hi -= 1 }
+    b[lo..hi]
+}
+
+priv fn split_ws_bytes(b: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i += 1 }
+        let start = i
+        while i < n && b[i] != 32u8 && b[i] != 9u8 && b[i] != 13u8 { i += 1 }
+        if i > start { out.push(std.text.from_utf8_lossy(b[start..i])) }
+    }
+    out
+}
+
+priv fn parse_obj_index(tok: str, count: u64) -> Option<u32> {
+    let tb = Vec.with_capacity<u8>(tok.len())
+    tb.push_str(tok)
+    let slash = find_byte_slice(tb, 47u8)
+    let head = if slash is .Some(pos) { std.text.from_utf8_lossy(tb[..pos]) } else { tok.clone() }
+    if head.is_empty() { return .None }
+    let parsed: Option<i64> = try std.num.parse_i64(head)
+    if parsed is .Some(raw) {
+        if raw > 0 && raw.to_u64() <= count { return .Some((raw - 1).to_u32()) }
+        if raw < 0 {
+            let off = (-raw).to_u64()
+            if off <= count { return .Some((count - off).to_u32()) }
+        }
+    }
+    .None
+}
+
+/// Parse a Wavefront OBJ string into a triangle `Mesh` (triangulating quads/n-gons
+/// and computing smooth area-weighted vertex normals if absent).
+pub fn parse_obj(src: str) -> Mesh fails { Error } {
+    let m = Mesh {}
+    let buf = Vec.with_capacity<u8>(src.len())
+    buf.push_str(src)
+    let line_start = 0u64
+    let n = buf.len()
+    while line_start < n {
+        let nl = find_byte_slice(buf[line_start..], 10u8)
+        let line_end = if nl is .Some(off) { line_start + off } else { n }
+        let line = trim_bytes(buf[line_start..line_end])
+        line_start = line_end + 1
+        if line.len() < 3 || line[0] == 35u8 { continue }
+        if line[0] == 118u8 && line[1] == 32u8 {
+            // Vertex position: `v x y z`
+            let parts = split_ws_bytes(line[2..])
+            if parts.len() < 3 {
+                fail Error { kind: .InvalidBody, field: "obj.v", detail: "vertex requires 3 coordinates" }
+            }
+            let x: Option<f32> = try std.num.parse_f32(parts[0])
+            let y: Option<f32> = try std.num.parse_f32(parts[1])
+            let z: Option<f32> = try std.num.parse_f32(parts[2])
+            if x is .Some(vx) && y is .Some(vy) && z is .Some(vz) {
+                m.positions.push(vx)
+                m.positions.push(vy)
+                m.positions.push(vz)
+            } else {
+                fail Error { kind: .InvalidBody, field: "obj.v", detail: "invalid float coordinate" }
+            }
+        } else if line[0] == 102u8 && line[1] == 32u8 {
+            // Face: `f a b c [d ...]` -> fan triangulate.
+            let parts = split_ws_bytes(line[2..])
+            if parts.len() < 3 { continue }
+            let nv = m.positions.len() / 3
+            let .Some(i0) = parse_obj_index(parts[0], nv) else {
+                fail Error { kind: .InvalidBody, field: "obj.f", detail: "face vertex index out of bounds" }
+            }
+            for k in 1..parts.len() - 1 {
+                let .Some(i1) = parse_obj_index(parts[k], nv) else {
+                    fail Error { kind: .InvalidBody, field: "obj.f", detail: "face vertex index out of bounds" }
+                }
+                let .Some(i2) = parse_obj_index(parts[k + 1], nv) else {
+                    fail Error { kind: .InvalidBody, field: "obj.f", detail: "face vertex index out of bounds" }
+                }
+                m.indices.push(i0)
+                m.indices.push(i1)
+                m.indices.push(i2)
+            }
+        }
+    }
+    // Compute smooth area-weighted vertex normals.
+    m.normals = Vec.filled<f32>(m.positions.len(), 0.0)
+    let nt = m.triangle_count()
+    for t in 0..nt {
+        let i0 = m.indices[3 * t].to_u64() * 3
+        let i1 = m.indices[3 * t + 1].to_u64() * 3
+        let i2 = m.indices[3 * t + 2].to_u64() * 3
+        let ax = m.positions[i1] - m.positions[i0]
+        let ay = m.positions[i1 + 1] - m.positions[i0 + 1]
+        let az = m.positions[i1 + 2] - m.positions[i0 + 2]
+        let bx = m.positions[i2] - m.positions[i0]
+        let by = m.positions[i2 + 1] - m.positions[i0 + 1]
+        let bz = m.positions[i2 + 2] - m.positions[i0 + 2]
+        let cx = ay * bz - az * by
+        let cy = az * bx - ax * bz
+        let cz = ax * by - ay * bx
+        for idx in [i0, i1, i2] {
+            m.normals[idx] += cx
+            m.normals[idx + 1] += cy
+            m.normals[idx + 2] += cz
+        }
+    }
+    let nv = m.vertex_count()
+    for i in 0..nv {
+        let p = 3 * i
+        let nx = m.normals[p]
+        let ny = m.normals[p + 1]
+        let nz = m.normals[p + 2]
+        let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        if len > 1.0e-12 {
+            m.normals[p] = nx / len
+            m.normals[p + 1] = ny / len
+            m.normals[p + 2] = nz / len
+        } else {
+            m.normals[p + 2] = 1.0
+        }
+    }
+    m
+}
+
+/// Voxelize a closed triangle `Mesh` into `solid` using +X ray-triangle parity.
+@overflow(wrap)
+pub fn Grid.voxelize_mesh(g: Grid, mut solid: [u8], m: Mesh) {
+    assert solid.len() == g.size
+    let nt = m.triangle_count()
+    if nt == 0 || m.positions.is_empty() { return }
+    let lo = [1.0e9f32, 1.0e9, 1.0e9]
+    let hi = [-1.0e9f32, -1.0e9, -1.0e9]
+    let nv = m.vertex_count()
+    for i in 0..nv {
+        let p = 3 * i
+        lo[0] = std.num.min(lo[0], m.positions[p])
+        hi[0] = std.num.max(hi[0], m.positions[p])
+        lo[1] = std.num.min(lo[1], m.positions[p + 1])
+        hi[1] = std.num.max(hi[1], m.positions[p + 1])
+        lo[2] = std.num.min(lo[2], m.positions[p + 2])
+        hi[2] = std.num.max(hi[2], m.positions[p + 2])
+    }
+    let half = g.nx.to_f32() * 0.5
+    let (x0, x1) = clipped(half + lo[0] / g.h, half + hi[0] / g.h, g.nx)
+    let (y0, y1) = clipped(2.0 + lo[1] / g.h, 2.0 + hi[1] / g.h, g.ny)
+    let (z0, z1) = clipped(2.0 + lo[2] / g.h, 2.0 + hi[2] / g.h, g.nz)
+    for k in z0..z1 {
+        // Tiny deterministic offset avoids hitting triangle edges/vertices exactly.
+        let pz = (k.to_f32() - 1.5) * g.h + 1.37e-5
+        for j in y0..y1 {
+            let py = (j.to_f32() - 1.5) * g.h + 2.11e-5
+            for i in x0..x1 {
+                let px = (i.to_f32() + 0.5 - half) * g.h
+                let hits = 0u64
+                for t in 0..nt {
+                    let i0 = m.indices[3 * t].to_u64() * 3
+                    let i1 = m.indices[3 * t + 1].to_u64() * 3
+                    let i2 = m.indices[3 * t + 2].to_u64() * 3
+                    let v0x = m.positions[i0]; let v0y = m.positions[i0 + 1]; let v0z = m.positions[i0 + 2]
+                    let e1x = m.positions[i1] - v0x; let e1y = m.positions[i1 + 1] - v0y; let e1z = m.positions[i1 + 2] - v0z
+                    let e2x = m.positions[i2] - v0x; let e2y = m.positions[i2 + 1] - v0y; let e2z = m.positions[i2 + 2] - v0z
+                    // Ray dir = (1, 0, 0) -> P = D x E2 = (0, -e2z, e2y)
+                    let det = -e1y * e2z + e1z * e2y
+                    if std.f32.abs(det) < 1.0e-10 { continue }
+                    let inv = 1.0 / det
+                    let tx = px - v0x; let ty = py - v0y; let tz = pz - v0z
+                    let u = (-ty * e2z + tz * e2y) * inv
+                    if u < 0.0 || u > 1.0 { continue }
+                    let qx = ty * e1z - tz * e1y
+                    let qy = tz * e1x - tx * e1z
+                    let qz = tx * e1y - ty * e1x
+                    let v = qx * inv
+                    if v < 0.0 || u + v > 1.0 { continue }
+                    let dist = (e2x * qx + e2y * qy + e2z * qz) * inv
+                    if dist > 0.0 { hits += 1 }
+                }
+                if hits % 2 == 1 { solid[g.slab * k + g.nx * j + i] = 1 }
+            }
+        }
+    }
+}
