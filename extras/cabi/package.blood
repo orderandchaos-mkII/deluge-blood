@@ -1,6 +1,6 @@
 Package {
     name: "deluge.cabi"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [
         Dep { name: "deluge" }
         Dep { name: "optics" }
