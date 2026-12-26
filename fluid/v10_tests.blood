@@ -2,7 +2,7 @@
 namespace deluge
 
 test "v1.0.0 SemVer constants, wire-format compatibility, and integrated multi-feature pipeline" {
-    assert VERSION == "1.0.0"
+    assert VERSION == "1.0.1"
     assert FRAME_FORMAT == "DLG2" && WET_FORMAT == "WET2" && CHECKPOINT_FORMAT == "CKP2"
 
     let g = Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
@@ -36,4 +36,8 @@ test "v1.0.0 SemVer constants, wire-format compatibility, and integrated multi-f
     let restored = Solver.from_options(g, g.capacity(0.1), opt)?
     restored.load_checkpoint(ckp)?
     assert restored.particles.len() == sim.particles.len() && restored.phases.len() == 2
+
+    // Verify public Inflow.new constructor works across package boundaries.
+    let inlet = Inflow.new(.MinX, 0, 0, 2, 2)
+    assert inlet.width == 2 && inlet.height == 2
 }

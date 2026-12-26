@@ -7,9 +7,9 @@ Deluge is a native 3D fluid simulation and raytracing library for [Blood](https:
 
 ### v1.0.0 Showreel
 
-[![Deluge + Optics v1.0.0 Showreel — click to download/watch Deluge-v1.0-Showreel.mp4 (960x540 @ 24fps, 30.5s)](docs/v1-showreel-contact.jpg)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.0/Deluge-v1.0-Showreel.mp4)
+[![Deluge + Optics v1.0.0 Showreel — click to download/watch Deluge-v1.0-Showreel.mp4 (960x540 @ 24fps, 30.5s)](docs/v1-showreel-contact.jpg)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.1/Deluge-v1.0-Showreel.mp4)
 
-**[Download / Watch `Deluge-v1.0-Showreel.mp4` (30.5 s, 960×540 @ 24 fps, H.264 BT.709)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.0/Deluge-v1.0-Showreel.mp4)** — every frame simulated by `deluge` and raytraced + SVGF-denoised + `AgX`/`ACES`-tonemapped natively by `optics`.
+**[Download / Watch `Deluge-v1.0-Showreel.mp4` (30.5 s, 960×540 @ 24 fps, H.264 BT.709)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.1/Deluge-v1.0-Showreel.mp4)** — every frame simulated by `deluge` and raytraced + SVGF-denoised + `AgX`/`ACES`-tonemapped natively by `optics`.
 
 | Clear water | Amber liquid | Thick black oil |
 | :---: | :---: | :---: |
@@ -46,8 +46,8 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 Add `deluge` (and optionally `optics`) directly from GitHub with `blood pkg add`, download the standalone library archive from [Releases](https://github.com/orderandchaos-mkII/deluge-blood/releases), or clone the repository. Use [Blood 0.0.22](https://github.com/anomalyco/blood) and Clang. See [API.md](API.md) for the recommended v1-track API and [ROADMAP.md](ROADMAP.md) for the path to `v1.0.0`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.0 --name deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.0 --name optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -55,8 +55,8 @@ Or declare them directly in `package.blood`:
 
 ```blood
 deps: [
-    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.0.0", path: "fluid" }, caps: [.Scheduler] }
-    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.0.0", path: "render" }, caps: [.Scheduler] }
+    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.0.1", path: "fluid" }, caps: [.Scheduler] }
+    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.0.1", path: "render" }, caps: [.Scheduler] }
 ]
 ```
 

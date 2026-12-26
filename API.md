@@ -20,8 +20,8 @@ Starting at **`v1.0.0`** (`deluge.VERSION == "1.0.0"`, `optics.VERSION == "1.0.0
 Blood installs tagged Git repositories directly (no central registry):
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.0 --name deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.0 --name optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -37,7 +37,7 @@ Package {
             name: "deluge"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.0.0"
+                tag: "v1.0.1"
                 path: "fluid"
             }
             caps: [.Scheduler]
@@ -46,7 +46,7 @@ Package {
             name: "optics"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.0.0"
+                tag: "v1.0.1"
                 path: "render"
             }
             caps: [.Scheduler]

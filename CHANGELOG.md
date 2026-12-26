@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.1 (2026-12-26)
+- **Double-sided dielectric glass refraction (`render/bvh.blood`, `render/environment.blood`)**: Fixed ray-box intersection for transmissive solids (`Object.transmission > 0`) to return the exit face (`t1`) when rays originate inside a glass slab, enabling physically accurate front+back Snell refraction across both BVH and linear paths.
+- **Energy-conserving volumetric whitewater & wall-safe crest detection (`render/foam.blood`, `fluid/whitewater.blood`)**: Replaced `d_tau * exp(-tau)` with exact Beer–Lambert segment integration `(1 - exp(-d_tau)) * exp(-tau)` and excluded solid boundary cells from whitewater air-fraction crest scoring (`air_neighbors_27`).
+- **Ergonomics & AOV shading (`render/aov.blood`, `fluid/boundary.blood`)**: Added `View.expose_aov_with` and `View.expose_aov_serial_with` so custom `optics.Texture` shaders run in AOV/SVGF passes, plus public `deluge.Inflow.new(...)` constructor for cross-package callers.
+- **v1.0 Showreel & documentation (`demos/showcase/`, `README.md`)**: Added the 4-scene v1.0 showreel pipeline (`caustics`, `whitewater`, `multiphase`, `aov`), `encode_v1.sh`, contact sheets, and `Deluge-v1.0-Showreel.mp4` release video.
+
 ## v1.0.0 (2026-12-26)
 - **Frozen SemVer API & wire-format contract**: Audited and froze the `1.0.0` public surface across `deluge` (`fluid/`), `optics` (`render/`), `deluge.cabi` (`extras/cabi/`), and `deluge.gpu` (`extras/gpu/`); added `deluge.VERSION`, `optics.VERSION`, `FRAME_FORMAT`, `WET_FORMAT`, `CHECKPOINT_FORMAT`, and checked `View.expose_aov_checked` / `expose_aov_serial_checked`.
 - **Frozen C11 ABI (`0x0100_0000`)**: Locked `deluge_abi_version() == 0x0100_0000` with C11/C++11 static-asserted header (`deluge.h`) and Python `ctypes` SDK (`extras/cabi/deluge.py`).

@@ -2,7 +2,7 @@
 namespace optics
 
 test "v1.0.0 optics full pipeline: checked AOVs, caustics, foam, SVGF, AgX 16-bit PNG & HDR PFM" {
-    assert VERSION == "1.0.0"
+    assert VERSION == "1.0.1"
 
     let g = deluge.Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
     let sim = deluge.Solver.from_options(g, g.capacity(0.08), deluge.Options.water())?
@@ -26,6 +26,8 @@ test "v1.0.0 optics full pipeline: checked AOVs, caustics, foam, SVGF, AgX 16-bi
             life: 1.0, max_life: 1.0, radius: 0.02, kind: .Foam,
         })
         let aovs = view.expose_aov_checked(cfg.exposure)?
+        let aovs_tex = view.expose_aov_with(cfg.exposure, SolidColour {})
+        assert aovs.beauty.len() == aovs_tex.beauty.len()
         let denoised = denoise_atrous_svgf(aovs, cfg.denoise_passes, cfg.denoise_sigma, 32.0, 0.20)
         let img8 = develop_with_parallel(denoised, 32, 24, .AgX)
         let img16 = develop_16(denoised, 32, 24, .AgX)
@@ -33,4 +35,17 @@ test "v1.0.0 optics full pipeline: checked AOVs, caustics, foam, SVGF, AgX 16-bi
         rws.encode_png(img8)
         assert rws.png_bytes.len() > 64 && img16.png().len() > 64 && pfm.len() > 32 * 24 * 12
     }
+
+    // Verify double-sided dielectric glass slab exit-face intersection in both BVH and linear paths.
+    let g_proj = Projection { lens, frame_width: 32.0, frame_height: 24.0 }
+    let g_scene = Environment { projection: g_proj }
+    let pane = block(deluge.bounds(0.0, 0.0, 0.0, 1.0, 0.02, 1.0), v3(0.95, 0.99, 0.97))
+    pane.transmission = 0.96
+    pane.ior = 1.5
+    g_scene.objects.push(pane)
+    let inside_ray = ray(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0))
+    let lin_hit = g_scene.look(inside_ray, false)
+    g_scene.build_bvh()
+    let bvh_hit = g_scene.look(inside_ray, false)
+    assert lin_hit.id == 1 && bvh_hit.id == 1 && std.f32.abs(lin_hit.t - 0.01) < 1.0e-4 && std.f32.abs(bvh_hit.t - 0.01) < 1.0e-4
 }
