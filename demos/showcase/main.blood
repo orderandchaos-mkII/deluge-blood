@@ -570,7 +570,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     fails { std.sys.IoError, std.Malformed, deluge.SurfaceError } {
     let args = std.os.args()
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: showcase <rigid|rheology|tension|hdr|hero> <out_dir> [frames] [width] [height] [samples]")
+        std.sys.Stdio.eprintln("Usage: showcase <rigid|rheology|tension|hdr|caustics|whitewater|multiphase|aov|hero|hero_v1> <out_dir> [frames] [width] [height] [samples]")
         fail std.Malformed { at: 0 }
     }
     let scene = args[0]
@@ -585,6 +585,11 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
             run_rheology(out_dir, frames, w, h, samples, true)?
             run_tension(out_dir, frames, w, h, samples, true)?
             run_hdr(out_dir, frames, w, h, samples, true)?
+        } else if scene == "hero_v1" {
+            run_caustics(out_dir, frames, w, h, samples, true)?
+            run_whitewater(out_dir, frames, w, h, samples, true)?
+            run_multiphase(out_dir, frames, w, h, samples, true)?
+            run_aov(out_dir, frames, w, h, samples, true)?
         } else if scene == "rigid" {
             run_rigid(out_dir, frames, w, h, samples, false)?
         } else if scene == "rheology" {
@@ -593,6 +598,14 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
             run_tension(out_dir, frames, w, h, samples, false)?
         } else if scene == "hdr" {
             run_hdr(out_dir, frames, w, h, samples, false)?
+        } else if scene == "caustics" {
+            run_caustics(out_dir, frames, w, h, samples, false)?
+        } else if scene == "whitewater" {
+            run_whitewater(out_dir, frames, w, h, samples, false)?
+        } else if scene == "multiphase" {
+            run_multiphase(out_dir, frames, w, h, samples, false)?
+        } else if scene == "aov" {
+            run_aov(out_dir, frames, w, h, samples, false)?
         } else {
             fail std.Malformed { at: 0 }
         }

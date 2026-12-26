@@ -120,7 +120,8 @@ priv fn trace_foam(fi: FoamIndex, foam: [deluge.WhitewaterParticle], r: Ray, nea
                 .Bubble => foam_color.scale(0.82),
                 .Spray => foam_color.scale(1.05),
             }
-            let contrib = tint.hadamard(lit).scale(d_tau * std.f32.exp(-tau))
+            let alpha = 1.0 - std.f32.exp(-d_tau)
+            let contrib = tint.hadamard(lit).scale(alpha * std.f32.exp(-tau))
             accum = accum.add(contrib)
             tau += d_tau
             if tau >= 5.0 { break }

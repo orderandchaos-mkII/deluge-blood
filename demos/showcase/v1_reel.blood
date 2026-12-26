@@ -1,0 +1,679 @@
+// Deluge + Optics v1.0.0 Showreel Scenes:
+//   caustics   - Refractive floor caustics + dielectric glass aquarium + SVGF AgX
+//   whitewater - Plunging 6-DOF SDF sphere + unified Whitewater foam/bubbles/spray + adaptive APIC
+//   multiphase - Two-phase variable-density buoyancy + adaptive reseeding + faceted TriMesh monolith
+//   aov        - Open-outflow architectural waterfall + live 4-pass AOV & SVGF breakdown wipe
+namespace showcase
+
+/// Procedural UV-sphere triangle mesh transformed into world space for smooth
+/// Phong-shaded rendering of a 6-DOF SDF sphere rigid body.
+priv fn make_sphere_mesh(center: [f32; 3], q: deluge.Quat, radius: f32, rings: u64, sectors: u64) -> deluge.Mesh {
+    let positions = Vec.new<f32>()
+    let normals = Vec.new<f32>()
+    let indices = Vec.new<u32>()
+    for r in 0..=rings {
+        let theta = (r.to_f32() / rings.to_f32()) * std.f32.PI
+        let (st, ct) = std.f32.sin_cos(theta)
+        for s in 0..=sectors {
+            let phi = (s.to_f32() / sectors.to_f32()) * std.f32.TAU
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let lx = st * cp; let ly = st * sp; let lz = ct
+            let wn = q.rotate([lx, ly, lz])
+            positions.push(center[0] + radius * wn[0])
+            positions.push(center[1] + radius * wn[1])
+            positions.push(center[2] + radius * wn[2])
+            normals.push(wn[0]); normals.push(wn[1]); normals.push(wn[2])
+        }
+    }
+    let stride = sectors + 1
+    for r in 0..rings {
+        for s in 0..sectors {
+            let a = (r * stride + s).to_u32()
+            let b = ((r + 1) * stride + s).to_u32()
+            let c = ((r + 1) * stride + s + 1).to_u32()
+            let d = (r * stride + s + 1).to_u32()
+            indices.push(a); indices.push(b); indices.push(c)
+            indices.push(a); indices.push(c); indices.push(d)
+        }
+    }
+    deluge.Mesh { positions, normals, indices }
+}
+
+/// Faceted diamond-prism monolith mesh centered at `(cx, cy, z0..z1)` for
+/// both `Grid.voxelize_mesh` collision and `optics.TriMesh` raytracing.
+priv fn make_monolith_mesh(cx: f32, cy: f32, z0: f32, z1: f32, rx: f32, ry: f32) -> deluge.Mesh {
+    let zm = 0.36 * (z0 + z1)
+    let pts: [[f32; 3]; 8] = [
+        [cx, cy, z0],                                 // 0 bottom apex
+        [cx, cy, z1],                                 // 1 top apex
+        [cx + rx, cy, zm - 0.03],                     // 2
+        [cx + 0.56 * rx, cy + 0.82 * ry, zm + 0.03],  // 3
+        [cx - 0.56 * rx, cy + 0.82 * ry, zm - 0.02],  // 4
+        [cx - rx, cy, zm + 0.04],                     // 5
+        [cx - 0.56 * rx, cy - 0.82 * ry, zm - 0.02],  // 6
+        [cx + 0.56 * rx, cy - 0.82 * ry, zm + 0.02],  // 7
+    ]
+    let tris: [[u64; 3]; 12] = [
+        [1, 2, 3], [1, 3, 4], [1, 4, 5], [1, 5, 6], [1, 6, 7], [1, 7, 2],
+        [0, 3, 2], [0, 4, 3], [0, 5, 4], [0, 6, 5], [0, 7, 6], [0, 2, 7],
+    ]
+    // Flat-shaded vertices per triangle so facets catch crisp specular highlights.
+    let positions = Vec.new<f32>()
+    let normals = Vec.new<f32>()
+    let indices = Vec.new<u32>()
+    for ti in 0..12u64 {
+        let a = pts[tris[ti][0]]
+        let b = pts[tris[ti][1]]
+        let c = pts[tris[ti][2]]
+        let e1 = optics.v3(b[0] - a[0], b[1] - a[1], b[2] - a[2])
+        let e2 = optics.v3(c[0] - a[0], c[1] - a[1], c[2] - a[2])
+        let n = e1.cross(e2).unit()
+        let base = (ti * 3).to_u32()
+        for v in [a, b, c] {
+            positions.push(v[0]); positions.push(v[1]); positions.push(v[2])
+            normals.push(n.x); normals.push(n.y); normals.push(n.z)
+        }
+        indices.push(base); indices.push(base + 1); indices.push(base + 2)
+    }
+    deluge.Mesh { positions, normals, indices }
+}
+
+/// Composite two equal-sized RGB8 images with a clean vertical wipe at `split_x`.
+priv fn wipe_images(left: optics.Image, right: optics.Image, split_x: u64) -> optics.Image {
+    let w = left.width
+    let h = left.height
+    let pixels = Vec.filled<u8>(w * h * 3, 0u8)
+    for y in 0..h {
+        let row = y * w * 3
+        for x in 0..w {
+            let p = row + 3 * x
+            if split_x > 0 && split_x < w && (x == split_x || x + 1 == split_x) {
+                pixels[p] = 242u8; pixels[p + 1] = 246u8; pixels[p + 2] = 250u8
+            } else if x < split_x {
+                pixels[p] = left.pixels[p]; pixels[p + 1] = left.pixels[p + 1]; pixels[p + 2] = left.pixels[p + 2]
+            } else {
+                pixels[p] = right.pixels[p]; pixels[p + 1] = right.pixels[p + 1]; pixels[p + 2] = right.pixels[p + 2]
+            }
+        }
+    }
+    optics.Image { width: w, height: h, channels: 3, pixels }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 5: Refractive Floor Caustics & Dielectric Glass Aquarium (v1.0)
+// ---------------------------------------------------------------------------
+
+priv fn caustics_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = -0.32 + 0.56 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let eye = optics.v3(1.80 * sn, 0.38 - 1.80 * cs, 0.90 - 0.12 * progress)
+    let target = optics.v3(0.0, 0.38, 0.10)
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.06, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.18, 0.24, 0.36),
+        sky_map: .Some(sky.clone()),
+        direct_cards: false,
+    }
+    // Mid-slate limestone tiles so focused sunlit caustic filaments shine with high contrast.
+    let floor = optics.block(deluge.bounds(0.0, 0.38, -0.05, 16.0, 16.0, 0.10), optics.rgb8(116, 128, 138))
+    floor.reflection = 0.10
+    floor.pattern = 1
+    env.objects.push(floor)
+
+    // Crystal-clear dielectric glass aquarium walls (true front+back face Snell refraction!).
+    let back_glass = optics.block(deluge.bounds(0.0, 0.74, 0.19, 1.12, 0.018, 0.34), optics.v3(0.94, 0.99, 0.97))
+    back_glass.transmission = 0.97
+    back_glass.ior = 1.50
+    env.objects.push(back_glass)
+
+    let left_glass = optics.block(deluge.bounds(-0.55, 0.38, 0.19, 0.018, 0.72, 0.34), optics.v3(0.94, 0.99, 0.97))
+    left_glass.transmission = 0.97
+    left_glass.ior = 1.50
+    env.objects.push(left_glass)
+
+    let right_glass = optics.block(deluge.bounds(0.55, 0.38, 0.19, 0.018, 0.72, 0.34), optics.v3(0.94, 0.99, 0.97))
+    right_glass.transmission = 0.97
+    right_glass.ior = 1.50
+    env.objects.push(right_glass)
+
+    // Sleek dark anodized metal aquarium base frame & corner pillars.
+    let frame_back = optics.block(deluge.bounds(0.0, 0.74, 0.014, 1.15, 0.032, 0.028), optics.rgb8(36, 42, 50))
+    env.objects.push(frame_back)
+    let frame_l = optics.block(deluge.bounds(-0.55, 0.38, 0.014, 0.032, 0.74, 0.028), optics.rgb8(36, 42, 50))
+    env.objects.push(frame_l)
+    let frame_r = optics.block(deluge.bounds(0.55, 0.38, 0.014, 0.032, 0.74, 0.028), optics.rgb8(36, 42, 50))
+    env.objects.push(frame_r)
+    let post_bl = optics.block(deluge.bounds(-0.55, 0.74, 0.185, 0.026, 0.026, 0.37), optics.rgb8(42, 48, 58))
+    env.objects.push(post_bl)
+    let post_br = optics.block(deluge.bounds(0.55, 0.74, 0.185, 0.026, 0.026, 0.37), optics.rgb8(42, 48, 58))
+    env.objects.push(post_br)
+    env.build_bvh()
+
+    env.cards.push(optics.card(optics.v3(-0.75, 0.65, 1.05), optics.v3(0.55, 0.0, 0.0), optics.v3(0.0, 0.55, 0.0), optics.v3(4.2, 3.2, 1.9), 0.25))
+    env.cards.push(optics.card(optics.v3(0.88, 0.60, 0.85), optics.v3(0.0, 0.65, 0.0), optics.v3(-0.2, 0.0, 0.25), optics.v3(1.6, 2.3, 3.1), 0.22))
+    env
+}
+
+pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let grid = deluge.Grid.new(1.06, 0.70, 0.52, 0.014)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        adaptive_apic: true,
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 501, jitter: 0.72 },
+        ghost_surface: true,
+        surface_tension: 0.00042,
+        viscosity: 0.00008,
+        relative_tolerance: 0.0004,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.16), opt)
+    // Silky clear pool + twin centered plunging water domes creating smooth concentric optical lens waves!
+    sim.fill(deluge.bounds(0.0, 0.35, 0.065, 1.00, 0.64, 0.11), 0.0, 0.0, 0.0)
+    sim.seed { x, y, z =>
+        let dx1 = x + 0.16; let dy1 = y - 0.34; let dz1 = z - 0.22
+        let dx2 = x - 0.18; let dy2 = y - 0.39; let dz2 = z - 0.28
+        if dx1 * dx1 + dy1 * dy1 + dz1 * dz1 <= 0.090 * 0.090 { .Some([0.12, 0.03, -0.95]) }
+        else if dx2 * dx2 + dy2 * dy2 + dz2 * dz2 <= 0.075 * 0.075 { .Some([-0.10, -0.02, -0.82]) }
+        else { .None }
+    }
+
+    let sky = sunset_sky()
+    let liquid = optics.Liquid {
+        ior: 1.333,
+        roughness: 0.008,
+        extinction: optics.v3(0.95, 0.18, 0.10),
+        return_color: optics.v3(0.005, 0.028, 0.042),
+    }
+    let settings = optics.RenderSettings.new(.Standard, w, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.2
+    settings.surface.radius = 1.28
+    settings.surface.centering = 0.54
+    settings.exposure.samples = samples
+    settings.exposure.noise_limit = 0.0
+    settings.transport.shadow_floor = 0.44
+
+    let caustic_opt = optics.CausticSettings {
+        light_dir: optics.v3(-0.36, 0.26, 0.90).unit(),
+        light_color: optics.v3(2.15, 1.88, 1.35),
+        photons: 98304,
+        resolution: 256,
+        splat_radius: 1.35,
+        intensity: 1.85,
+        receiver_z: 0.0,
+        z_tolerance: 0.055,
+        seed: 2026,
+    }
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    let dt_frame = 0.0115f64
+    let target_hero = 38u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        step_until(mut sim, (f + 1).to_f64() * dt_frame, 0.0035)
+        if hero_only && f != target_hero { continue }
+        extract_xyz(sim, mut xyz)
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, caustics_env(sky, w, h, prog))?
+        view.build_caustics_parallel(caustic_opt)
+        let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let img = optics.develop_with_parallel(denoised, w, h, .AgX)
+        let path = if hero_only { "$out_dir/hero-05-caustics-glass.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, img, mut png_sc, mut png_buf)?
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            std.sys.Stdio.write_out("[caustics] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 6: Plunging 6-DOF SDF Sphere & Unified Whitewater Foam (v1.0)
+// ---------------------------------------------------------------------------
+
+priv fn whitewater_env(body: deluge.RigidBody, sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = -0.28 + 0.52 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let eye = optics.v3(1.82 * sn, 0.38 - 1.82 * cs, 0.70 - 0.06 * progress)
+    let target = optics.v3(0.02, 0.38, 0.17)
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.05, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.06, 0.10, 0.16),
+        sky_map: .Some(sky.clone()),
+        direct_cards: false,
+    }
+    let floor = optics.block(deluge.bounds(0.0, 0.38, -0.05, 16.0, 16.0, 0.10), optics.rgb8(136, 152, 168))
+    floor.reflection = 0.16
+    floor.pattern = 1
+    env.objects.push(floor)
+    let back_curb = optics.block(deluge.bounds(0.0, 0.84, 0.055, 1.36, 0.08, 0.11), optics.rgb8(102, 112, 124))
+    back_curb.pattern = 4
+    env.objects.push(back_curb)
+    let left_curb = optics.block(deluge.bounds(-0.65, 0.40, 0.055, 0.08, 0.86, 0.11), optics.rgb8(102, 112, 124))
+    left_curb.pattern = 4
+    env.objects.push(left_curb)
+    let right_curb = optics.block(deluge.bounds(0.65, 0.40, 0.055, 0.08, 0.86, 0.11), optics.rgb8(102, 112, 124))
+    right_curb.pattern = 4
+    env.objects.push(right_curb)
+    env.build_bvh()
+
+    env.cards.push(optics.card(optics.v3(-0.95, 0.75, 0.95), optics.v3(0.0, 0.80, 0.0), optics.v3(0.30, 0.0, 0.35), optics.v3(3.8, 3.6, 3.2), 0.25))
+    env.cards.push(optics.card(optics.v3(0.95, 0.70, 0.80), optics.v3(-0.18, 0.0, 0.12), optics.v3(0.0, 0.80, 0.0), optics.v3(2.0, 2.6, 3.4), 0.22))
+
+    // Smooth metallic copper-gold sphere rendered as TriMesh in lockstep with 6-DOF SDF RigidBody.
+    let sph_mesh = make_sphere_mesh(body.position, body.orientation, 0.122, 16, 28)
+    let tm = optics.TriMesh.from_mesh(sph_mesh, optics.rgb8(236, 168, 72))
+    tm.reflection = 0.30
+    tm.key = optics.v3(-0.55, -0.45, 0.72).unit()
+    tm.ambient = 0.34
+    env.meshes.push(tm)
+    env
+}
+
+pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let grid = deluge.Grid.new(1.24, 0.80, 0.68, 0.015)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        adaptive_apic: true,
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 607, jitter: 0.72 },
+        vorticity: 0.0,
+        ghost_surface: true,
+        viscosity: 0.00003,
+        relative_tolerance: 0.0005,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.20), opt)
+    // Flush-seated calm deep marine pool (exact wall-to-wall hydrostatic equilibrium -> ZERO corner jets!).
+    sim.fill(deluge.bounds(0.0, 0.40, 0.080, 1.24, 0.80, 0.16), 0.0, 0.0, 0.0)
+
+    // 6-DOF SDF Sphere rigid body plunging centrally into the basin and rebounding buoyantly.
+    let body = deluge.RigidBody.from_sdf([0.05, 0.40, 0.35], 2.4, [0.014, 0.014, 0.014], deluge.ShapeSdf.sphere(0.126))
+    body.velocity = [-0.22, 0.0, -2.05]
+    body.added_mass_factor = 0.65
+    body.linear_damping = 0.50
+    body.angular_damping = 0.60
+    body.contain = true
+    body.restitution = 0.35
+
+    // Fine lacy seafoam, micro-bubbles & delicate impact spray blooming right around the plunging sphere.
+    let ww = deluge.Whitewater.new(grid, deluge.WhitewaterOptions {
+        min_speed: 0.70,
+        crest_threshold: 0.15,
+        trapped_air_threshold: 0.42,
+        emit_rate: 3.2,
+        max_particles: 7200,
+        bubble_buoyancy: 0.78,
+        foam_drag: 0.85,
+        spray_drag: 0.16,
+        min_life: 0.45,
+        max_life: 1.25,
+        radius: 0.0040,
+        seed: 7919,
+    })
+
+    let sky = studio_sky()
+    let liquid = optics.Liquid {
+        ior: 1.333,
+        roughness: 0.016,
+        extinction: optics.v3(2.35, 0.44, 0.15),
+        return_color: optics.v3(0.007, 0.044, 0.078),
+    }
+    let settings = optics.RenderSettings.new(.Standard, w, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.0
+    settings.surface.radius = 1.22
+    settings.surface.centering = 0.52
+    settings.exposure.samples = samples
+    settings.exposure.noise_limit = 0.0
+    settings.transport.shadow_floor = 0.56
+
+    let caustic_opt = optics.CausticSettings {
+        light_dir: optics.v3(-0.30, 0.25, 0.92).unit(),
+        light_color: optics.v3(1.25, 1.48, 1.75),
+        photons: 49152,
+        resolution: 192,
+        splat_radius: 1.15,
+        intensity: 0.72,
+        receiver_z: 0.0,
+        z_tolerance: 0.055,
+        seed: 606,
+    }
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    let dt_frame = 0.012f64
+    let target_hero = 34u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        let target_t = (f + 1).to_f64() * dt_frame
+        while sim.time + 1.0e-7 < target_t {
+            let rem = (target_t - sim.time).to_f32()
+            let bound = sim.step_bound(sim.speed(), 0.72)
+            let dt = std.num.min(rem, std.num.min(0.0035f32, bound))
+            if dt <= 1.0e-7 { break }
+            body.place(mut sim)
+            sim.step_parallel(dt)
+            body.advance(sim, dt)
+            ww.step(sim, dt)
+        }
+        if hero_only && f != target_hero { continue }
+        extract_xyz(sim, mut xyz)
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, whitewater_env(body, sky, w, h, prog))?
+        view.foam = ww.particles.clone()
+        view.foam_color = optics.v3(0.92, 0.96, 1.0)
+        view.build_caustics_parallel(caustic_opt)
+        let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let img = optics.develop_with_parallel(denoised, w, h, .AgX)
+        let path = if hero_only { "$out_dir/hero-06-whitewater-sdf.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, img, mut png_sc, mut png_buf)?
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            let (sp, fm, bb) = ww.counts()
+            std.sys.Stdio.write_out("[whitewater] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  ww=${ww.particles.len()} (S=$sp F=$fm B=$bb)  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 7: Multi-Phase Buoyancy, Reseeding & Faceted TriMesh Monolith (v1.0)
+// ---------------------------------------------------------------------------
+
+priv fn multiphase_env(monolith: deluge.Mesh, sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = -0.34 + 0.60 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let eye = optics.v3(1.84 * sn, 0.36 - 1.84 * cs, 0.72 - 0.08 * progress)
+    let target = optics.v3(0.02, 0.36, 0.18)
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.04, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.18, 0.22, 0.30),
+        sky_map: .Some(sky.clone()),
+        direct_cards: false,
+    }
+    let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 16.0, 16.0, 0.10), optics.rgb8(146, 150, 158))
+    floor.reflection = 0.16
+    floor.pattern = 1
+    env.objects.push(floor)
+    let back_curb = optics.block(deluge.bounds(0.0, 0.78, 0.055, 1.28, 0.08, 0.11), optics.rgb8(96, 102, 112))
+    back_curb.pattern = 4
+    env.objects.push(back_curb)
+    env.build_bvh()
+
+    // Tall sculptural faceted obsidian-indigo TriMesh monolith parting the multi-phase surge.
+    let tm = optics.TriMesh.from_mesh(monolith, optics.rgb8(70, 86, 114))
+    tm.reflection = 0.34
+    tm.key = optics.v3(-0.52, -0.46, 0.72).unit()
+    tm.ambient = 0.36
+    env.meshes.push(tm)
+
+    env.cards.push(optics.card(optics.v3(-0.90, 0.70, 0.90), optics.v3(0.0, 0.80, 0.0), optics.v3(0.28, 0.0, 0.34), optics.v3(4.2, 2.6, 1.3), 0.25))
+    env.cards.push(optics.card(optics.v3(0.95, 0.60, 0.75), optics.v3(-0.15, 0.0, 0.12), optics.v3(0.0, 0.75, 0.0), optics.v3(1.6, 2.2, 3.0), 0.22))
+    env
+}
+
+pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let grid = deluge.Grid.new(1.16, 0.72, 0.62, 0.015)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        adaptive_apic: true,
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 709, jitter: 0.72 },
+        vorticity: 1.0,
+        ghost_surface: true,
+        viscosity: 0.00004,
+        relative_tolerance: 0.0005,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.22), opt)
+    let monolith = make_monolith_mesh(0.04, 0.36, 0.0, 0.45, 0.16, 0.15)
+    grid.voxelize_mesh(mut sim.solid, monolith)
+
+    // Register two contrasting phases: dense fluid (1350 kg/m³) & light golden phase (680 kg/m³).
+    let heavy = sim.add_phase(deluge.Phase { density: 1350.0, viscosity: 0.00004, color: [0.20, 0.45, 0.85], miscible: false })
+    let light = sim.add_phase(deluge.Phase { density: 680.0, viscosity: 0.0003, color: [0.95, 0.62, 0.10], miscible: false })
+    // Shallow pool + opposing dense & light waves surging cleanly around the gleaming obsidian monolith.
+    sim.fill_phase(deluge.bounds(0.0, 0.36, 0.045, 1.08, 0.64, 0.07), 0.0, 0.0, 0.0, heavy)
+    sim.fill_phase(deluge.bounds(-0.38, 0.36, 0.22, 0.28, 0.64, 0.30), 0.72, 0.0, 0.0, heavy)
+    sim.fill_phase(deluge.bounds(0.40, 0.36, 0.16, 0.22, 0.64, 0.20), -0.58, 0.0, 0.0, light)
+
+    let sky = sunset_sky()
+    // Luminous translucent amber-honey glass wrapping the dark obsidian prism.
+    let liquid = optics.Liquid {
+        ior: 1.42,
+        roughness: 0.014,
+        extinction: optics.v3(0.50, 1.50, 4.00),
+        return_color: optics.v3(0.11, 0.042, 0.006),
+    }
+    let settings = optics.RenderSettings.new(.Standard, w, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.0
+    settings.surface.radius = 1.24
+    settings.surface.centering = 0.52
+    settings.exposure.samples = samples
+    settings.exposure.noise_limit = 0.0
+    settings.transport.shadow_floor = 0.54
+
+    let caustic_opt = optics.CausticSettings {
+        light_dir: optics.v3(-0.32, 0.24, 0.91).unit(),
+        light_color: optics.v3(1.85, 1.38, 0.80),
+        photons: 49152,
+        resolution: 192,
+        splat_radius: 1.15,
+        intensity: 0.78,
+        receiver_z: 0.0,
+        z_tolerance: 0.055,
+        seed: 707,
+    }
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    let dt_frame = 0.0125f64
+    let target_hero = 40u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        step_until(mut sim, (f + 1).to_f64() * dt_frame, 0.0035)
+        if f % 10 == 5 {
+            let _ = sim.reseed(deluge.ReseedOptions { min_per_cell: 4, max_per_cell: 12, target_per_cell: 8, band_cells: 2, max_particles: 160000, seed: 700 + f })
+        }
+        if hero_only && f != target_hero { continue }
+        extract_xyz(sim, mut xyz)
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, multiphase_env(monolith, sky, w, h, prog))?
+        view.build_caustics_parallel(caustic_opt)
+        let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let img = optics.develop_with_parallel(denoised, w, h, .AgX)
+        let path = if hero_only { "$out_dir/hero-07-multiphase-trimesh.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, img, mut png_sc, mut png_buf)?
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            std.sys.Stdio.write_out("[multiphase] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 8: Open-Outflow Architectural Waterfall & 4-Pass AOV / SVGF Wipe (v1.0)
+// ---------------------------------------------------------------------------
+
+priv fn aov_obstacles() -> Vec<deluge.Box3> {
+    [
+        // Top spillway deck (centered in Y so water cascades cleanly through open air!)
+        deluge.bounds(-0.38, 0.36, 0.16, 0.38, 0.38, 0.32),
+        // Low front curb (leaves the upper waterfall fully visible in both Normal AOV and Beauty!)
+        deluge.bounds(-0.38, 0.145, 0.345, 0.38, 0.05, 0.06),
+        // Back spillway guide wall keeping inflow channeled cleanly forward
+        deluge.bounds(-0.38, 0.58, 0.24, 0.38, 0.06, 0.48),
+        // Second stepped architectural waterfall ledge
+        deluge.bounds(-0.04, 0.36, 0.08, 0.26, 0.44, 0.16),
+    ]
+}
+
+priv fn aov_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = -0.26 + 0.40 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let eye = optics.v3(1.86 * sn + 0.04, 0.36 - 1.86 * cs, 0.68 - 0.05 * progress)
+    let target = optics.v3(0.02, 0.36, 0.18)
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.04, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.08, 0.12, 0.18),
+        sky_map: .Some(sky.clone()),
+        direct_cards: false,
+    }
+    let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 16.0, 16.0, 0.10), optics.rgb8(138, 150, 160))
+    floor.reflection = 0.15
+    floor.pattern = 1
+    env.objects.push(floor)
+    for b in aov_obstacles() {
+        let obj = optics.block(b, optics.rgb8(102, 110, 122))
+        obj.pattern = 4
+        obj.reflection = 0.08
+        env.objects.push(obj)
+    }
+    env.build_bvh()
+
+    env.cards.push(optics.card(optics.v3(-0.95, 0.70, 0.95), optics.v3(0.0, 0.80, 0.0), optics.v3(0.28, 0.0, 0.35), optics.v3(3.8, 3.6, 3.2), 0.25))
+    env.cards.push(optics.card(optics.v3(0.95, 0.65, 0.80), optics.v3(-0.15, 0.0, 0.12), optics.v3(0.0, 0.75, 0.0), optics.v3(1.8, 2.4, 3.4), 0.22))
+    env
+}
+
+pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let grid = deluge.Grid.new(1.18, 0.72, 0.60, 0.015)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        adaptive_apic: true,
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 811, jitter: 0.72 },
+        vorticity: 1.2,
+        ghost_surface: true,
+        viscosity: 0.000015,
+        relative_tolerance: 0.0005,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.20), opt)
+    for b in aov_obstacles() { grid.obstacle(mut sim.solid, b) }
+    sim.add_outflow(.MaxX)
+    // Reservoir perched inside the centered top spillway chute + shallow emerald plunge pool.
+    sim.fill(deluge.bounds(-0.38, 0.36, 0.42, 0.34, 0.34, 0.18), 0.90, 0.0, 0.0)
+    sim.fill(deluge.bounds(0.32, 0.36, 0.055, 0.46, 0.62, 0.08), 0.0, 0.0, 0.0)
+
+    let (fw, fh) = grid.face_size(.MinX)
+    let inlet = deluge.Inflow.new(.MinX, fw / 4, fh - 12, fw / 2, 7)
+    let ww = deluge.Whitewater.new(grid, deluge.WhitewaterOptions {
+        min_speed: 1.35, crest_threshold: 0.28, trapped_air_threshold: 0.85,
+        emit_rate: 1.1, max_particles: 3200, min_life: 0.26, max_life: 0.78,
+        radius: 0.0034, seed: 808,
+    })
+
+    let sky = studio_sky()
+    let liquid = optics.Liquid.emerald()
+    liquid.roughness = 0.016
+    let settings = optics.RenderSettings.new(.Standard, w, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.0
+    settings.surface.radius = 1.24
+    settings.surface.centering = 0.52
+    settings.exposure.samples = samples
+    settings.exposure.noise_limit = 0.0
+    settings.transport.shadow_floor = 0.52
+
+    let caustic_opt = optics.CausticSettings {
+        light_dir: optics.v3(-0.22, 0.20, 0.95).unit(),
+        light_color: optics.v3(1.15, 1.75, 1.48),
+        photons: 49152,
+        resolution: 192,
+        splat_radius: 1.15,
+        intensity: 0.72,
+        receiver_z: 0.0,
+        z_tolerance: 0.055,
+        seed: 809,
+    }
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    let dt_frame = 0.0125f64
+    let target_hero = 44u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        let target_t = (f + 1).to_f64() * dt_frame
+        while sim.time + 1.0e-7 < target_t {
+            let rem = (target_t - sim.time).to_f32()
+            let bound = sim.step_bound(std.num.max(1.8f32, sim.speed()), 0.72)
+            let dt = std.num.min(rem, std.num.min(0.0035f32, bound))
+            if dt <= 1.0e-7 { break }
+            sim.clear_boundary()
+            inlet.emit(mut sim, 1.35, dt)
+            sim.step_parallel(dt)
+            ww.step(sim, dt)
+        }
+        if hero_only && f != target_hero { continue }
+        extract_xyz(sim, mut xyz)
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, aov_env(sky, w, h, prog))?
+        view.foam = ww.particles.clone()
+        view.foam_color = optics.v3(0.92, 0.97, 0.96)
+        view.build_caustics_parallel(caustic_opt)
+        let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let final_img = optics.develop_with_parallel(denoised, w, h, .AgX)
+        let img = if hero_only {
+            wipe_images(aovs.normal_image(), final_img, w / 2)
+        } else {
+            let seg_len = std.num.max(1u64, frames / 4)
+            let seg = f / seg_len
+            let local_t = (f % seg_len).to_f32() / std.num.max(1u64, seg_len - 1).to_f32()
+            if seg == 0 {
+                let sx = ((0.18 + 0.64 * local_t) * w.to_f32()).to_u64()
+                wipe_images(aovs.normal_image(), final_img, sx)
+            } else if seg == 1 {
+                let sx = ((0.82 - 0.64 * local_t) * w.to_f32()).to_u64()
+                wipe_images(aovs.depth_image(2.8), final_img, sx)
+            } else if seg == 2 {
+                let raw_img = optics.develop_with_parallel(aovs.beauty, w, h, .AgX)
+                let sx = ((0.18 + 0.64 * local_t) * w.to_f32()).to_u64()
+                wipe_images(raw_img, final_img, sx)
+            } else {
+                final_img
+            }
+        }
+        let path = if hero_only { "$out_dir/hero-08-aov-svgf-wipe.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, img, mut png_sc, mut png_buf)?
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            std.sys.Stdio.write_out("[aov] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  ww=${ww.particles.len()}  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}

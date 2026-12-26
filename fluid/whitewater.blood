@@ -62,6 +62,23 @@ pub fn Whitewater.new(grid: Grid, move options: WhitewaterOptions) -> Whitewater
     Whitewater { grid, options }
 }
 
+/// Count air neighbours (neither liquid nor solid) in the 3×3×3 stencil around `cell`.
+@inline(always)
+@overflow(wrap)
+priv fn air_neighbors_27(occ: [u8], solid: [u8], cell: u64, nx: u64, slab: u64) -> u64 {
+    let count = 0u64
+    for dz in [0u64, 1, 2] {
+        let kz = cell + dz * slab - slab
+        for dy in [0u64, 1, 2] {
+            let ky = kz + dy * nx - nx
+            if occ[ky - 1] == 0u8 && solid[ky - 1] == 0u8 { count += 1 }
+            if occ[ky] == 0u8 && solid[ky] == 0u8 { count += 1 }
+            if occ[ky + 1] == 0u8 && solid[ky + 1] == 0u8 { count += 1 }
+        }
+    }
+    count
+}
+
 /// Count occupied liquid neighbours in the 3×3×3 stencil around `cell`.
 @inline(always)
 @overflow(wrap)
@@ -187,7 +204,8 @@ pub fn Whitewater.step(mut ww: Whitewater, sim: Solver, dt: f32) {
                 let speed = std.f32.sqrt(v2)
                 let phi_k = cap((speed - opt.min_speed) / std.num.max(0.5f32, opt.min_speed), 0.0, 1.0)
                 let nb = liquid_neighbors_27(occ, q, g.nx, g.slab)
-                let air_frac = (27 - nb).to_f32() / 27.0
+                let air_nb = air_neighbors_27(occ, sim.solid, q, g.nx, g.slab)
+                let air_frac = air_nb.to_f32() / 27.0
                 let phi_wc = if air_frac > opt.crest_threshold { cap((air_frac - opt.crest_threshold) * 2.0, 0.0, 1.0) } else { 0.0 }
                 // Local velocity-difference proxy for trapped-air entrainment.
                 let dvx = std.f32.abs(sim.velocity[b + 3] - sim.velocity[b])

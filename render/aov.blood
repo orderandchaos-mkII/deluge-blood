@@ -113,8 +113,13 @@ priv fn trace_pixel_aov<T: Texture>(viewer: View, index: SprayIndex, fi: FoamInd
 }
 
 /// Render linear beauty plus albedo, world normal, depth, and variance AOVs serially.
-@overflow(wrap)
 pub fn View.expose_aov_serial(viewer: View, settings: Exposure) -> AovBuffers {
+    viewer.expose_aov_serial_with(settings, SolidColour {})
+}
+
+/// Render linear beauty plus AOVs serially using a custom procedural texture shader.
+@overflow(wrap)
+pub fn View.expose_aov_serial_with<T: Texture>(viewer: View, settings: Exposure, shader: T) -> AovBuffers {
     assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
     let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
     let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
@@ -130,7 +135,7 @@ pub fn View.expose_aov_serial(viewer: View, settings: Exposure) -> AovBuffers {
     let has_dof = settings.aperture_radius > 0.0
     for y in 0..settings.height {
         for x in 0..settings.width {
-            let p = trace_pixel_aov(viewer, drops, fi, settings, cam, scale, dy, has_dof, x, y, SolidColour {})
+            let p = trace_pixel_aov(viewer, drops, fi, settings, cam, scale, dy, has_dof, x, y, shader)
             let idx = y * settings.width + x
             let o = 3 * idx
             beauty[o] = p.beauty.x; beauty[o + 1] = p.beauty.y; beauty[o + 2] = p.beauty.z
@@ -153,11 +158,17 @@ priv struct AovTileOut {
 
 /// Render linear beauty plus albedo, world normal, depth, and variance AOVs in parallel.
 /// Bit-identical to `expose_aov_serial`.
-@overflow(wrap)
 pub fn View.expose_aov(viewer: View, settings: Exposure) -> AovBuffers needs { std.tasks.Tasks } {
+    viewer.expose_aov_with(settings, SolidColour {})
+}
+
+/// Render linear beauty plus AOVs in parallel using a custom procedural texture shader.
+/// Bit-identical to `expose_aov_serial_with`.
+@overflow(wrap)
+pub fn View.expose_aov_with<T: Texture + std.Shareable>(viewer: View, settings: Exposure, shader: T) -> AovBuffers needs { std.tasks.Tasks } {
     assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
     if std.tasks.Tasks.width() < 2 || settings.width * settings.height < 4096 {
-        return viewer.expose_aov_serial(settings)
+        return viewer.expose_aov_serial_with(settings, shader)
     }
     let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
     let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
@@ -190,7 +201,7 @@ pub fn View.expose_aov(viewer: View, settings: Exposure) -> AovBuffers needs { s
         for y in tile.y0..tile.y1 {
             let row_off = (y - tile.y0) * w
             for x in tile.x0..tile.x1 {
-                let pa = trace_pixel_aov(viewer, drops, fi, settings, cam, scale, dy, has_dof, x, y, SolidColour {})
+                let pa = trace_pixel_aov(viewer, drops, fi, settings, cam, scale, dy, has_dof, x, y, shader)
                 let idx = row_off + (x - tile.x0)
                 let o = 3 * idx
                 b[o] = pa.beauty.x; b[o + 1] = pa.beauty.y; b[o + 2] = pa.beauty.z

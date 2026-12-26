@@ -14,6 +14,8 @@
 *.pfm
 !/docs/contact-sheet.jpg
 !/docs/showcase-contact.jpg
+!/docs/v1-showreel-contact.jpg
+!/docs/v1-clips-contact.jpg
 !/docs/water.png
 !/docs/amber.png
 !/docs/oil.png

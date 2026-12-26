@@ -3,7 +3,13 @@
 [![CI](https://github.com/orderandchaos-mkII/deluge-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/orderandchaos-mkII/deluge-blood/actions/workflows/ci.yml)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-Deluge is a native 3D fluid simulation and rendering library for [Blood](https://blood-lang.org/). Simulate a free surface with PIC, FLIP or APIC, reconstruct it from particles, and trace light through the liquid. The solver and renderer are separate packages.
+Deluge is a native 3D fluid simulation and raytracing library for [Blood](https://blood-lang.org/), built with zero external dependencies across two core packages: **`deluge`** (`fluid/`, PIC/FLIP/APIC free-surface fluid physics) and **`optics`** (`render/`, our own dielectric raytracer, caustic photon mapper, volumetric whitewater shader, AOV/SVGF denoiser, and HDR/PNG pipeline).
+
+### v1.0.0 Showreel
+
+[![Deluge + Optics v1.0.0 Showreel — click to download/watch Deluge-v1.0-Showreel.mp4 (960x540 @ 24fps, 30.5s)](docs/v1-showreel-contact.jpg)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.0/Deluge-v1.0-Showreel.mp4)
+
+**[Download / Watch `Deluge-v1.0-Showreel.mp4` (30.5 s, 960×540 @ 24 fps, H.264 BT.709)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.0/Deluge-v1.0-Showreel.mp4)** — every frame simulated by `deluge` and raytraced + SVGF-denoised + `AgX`/`ACES`-tonemapped natively by `optics`.
 
 | Clear water | Amber liquid | Thick black oil |
 | :---: | :---: | :---: |
@@ -15,7 +21,14 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 [Getting started](#getting-started) · [API Guide](API.md) · [Path to v1.0](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Quality settings](#control-cost-and-appearance) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work) · [License](#license)
 
 <details>
-<summary>Showcase contact sheet: 6-DOF rigid splash, non-Newtonian rheology, surface tension and HDR SkyMap / AgX tonemapping</summary>
+<summary>v1.0.0 clips contact sheet: refractive caustics & glass tank, 6-DOF SDF whitewater, multi-phase TriMesh monolith, and live AOV/SVGF breakdown</summary>
+
+![Twelve rendered frames showing refractive floor caustics in a dielectric glass aquarium, a plunging 6-DOF SDF sphere with unified whitewater, two-phase flow around a faceted TriMesh monolith, and an open-outflow waterfall with World Normal, Linear Depth, and SVGF AgX wipes.](docs/v1-clips-contact.jpg)
+
+</details>
+
+<details>
+<summary>Earlier showcase contact sheet: 6-DOF rigid splash, non-Newtonian rheology, surface tension and HDR SkyMap / AgX tonemapping</summary>
 
 ![Twelve rendered frames showing 6-DOF rigid-body splash coupling, Carreau vs Bingham rheology, surface-tension crown breakup, and HDR sunset SkyMap tonemap wipes.](docs/showcase-contact.jpg)
 
@@ -69,7 +82,7 @@ The [standalone demos and run instructions](demos/README.md) come with the full 
 | [`deluge.cabi`](extras/cabi/) | Frozen v1.0 C11 (`0x0100_0000`, `--emit cdylib --emit-header`) & Wasm32 ABI surface + zero-dep Python `ctypes` wrapper (`deluge.py`) | `deluge`, `optics`, `abi` |
 | [`deluge.gpu`](extras/gpu/) | Single-source Metal/WGSL/HLSL GPU layouts (`@derive(abi.*)`), fixed-point `atomic<i32>` WebGPU P2G shader, MSL/WGSL real-time dielectric raymarcher, `gpu.Gpu` compute host, WebGPU HTML5 exporter & native Apple Metal harness | `deluge`, `optics`, `abi`, `gpu` |
 
-Deluge models a single incompressible liquid on a uniform Cartesian grid with optional ghost free-surface tightening, capillary surface tension (`surface_tension`), RK2 midpoint advection (`Advection.Midpoint`), geometric V-cycle multigrid preconditioning (`Preconditioner.Multigrid`), and Newtonian or non-Newtonian (`PowerLaw`, `Carreau`, `Bingham`) rheology in the coupled strain solver. Set rheology and viscosity independently of colour or opacity. A liquid with a known dynamic viscosity μ and density ρ has kinematic viscosity ν = μ/ρ. This release does not model mixing between immiscible liquids.
+Deluge models incompressible free-surface flows on a uniform Cartesian grid with optional ghost free-surface tightening, capillary surface tension (`surface_tension`), RK2 midpoint advection (`Advection.Midpoint`), geometric V-cycle multigrid preconditioning (`Preconditioner.Multigrid`), support-adaptive APIC (`adaptive_apic`), narrow-band particle reseeding (`Solver.reseed`), vorticity confinement (`vorticity`), open outflow faces (`add_outflow`), multi-phase variable-density buoyancy/viscosity transport (`add_phase` / `fill_phase`), unified secondary `Whitewater` (spray/foam/bubbles), and Newtonian or non-Newtonian (`PowerLaw`, `Carreau`, `Bingham`) rheology in the coupled strain solver. Set rheology and viscosity independently of colour or opacity. A liquid with a known dynamic viscosity μ and density ρ has kinematic viscosity ν = μ/ρ.
 
 ### Use the solver independently
 
@@ -233,7 +246,7 @@ The [field builder](fluid/surface.blood) sorts positions into spatial bins while
 
 The [volume index](render/volume.blood) skips empty regions at 16, 4 and 1 cell scales. Restriction of a trilinear field to a ray is cubic. Splitting the interval at stationary points exposes two crossings even when the endpoints have the same sign. The renderer searches in increasing distance for the first crossing. Relevant precedents include [Marmitt et al., 2004](https://www.sci.utah.edu/~wald/Publications/2004/iso/IsoIsec_VMV2004.pdf) on voxel roots and [Wald et al., 2005](https://www.sci.utah.edu/~wald/Publications/2005/IsoSurfaceRT/download/wald_TVCG05.pdf) on traversal. Our index uses regular blocks.
 
-The [optics kernel](render/light.blood) samples a GGX micro-normal, evaluates unpolarized Fresnel reflection and Snell refraction, and follows the transmitted path through successive surfaces. Total internal reflection redirects the ray. For a homogeneous path of length $d$, each channel transmits $T_c(d)=\exp(-\sigma_c d)$. See [PBRT on specular interfaces](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission) and [transmittance](https://www.pbr-book.org/4ed/Volume_Scattering/Transmittance). An estimate of incident light along two directions modulates a single in-scattering term, influenced by [Lokovic and Veach’s deep shadow maps](https://lightfield.stanford.edu/papers/deepshadows/). Reflection samples the scene with a short occlusion query. These approximations omit full multiple scattering and recursive caustics.
+The [optics kernel](render/light.blood) samples a GGX micro-normal, evaluates unpolarized Fresnel reflection and Snell refraction, and follows the transmitted path through successive liquid and dielectric glass interfaces. Total internal reflection redirects the ray. For a homogeneous path of length $d$, each channel transmits $T_c(d)=\exp(-\sigma_c d)$. See [PBRT on specular interfaces](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission) and [transmittance](https://www.pbr-book.org/4ed/Volume_Scattering/Transmittance). An estimate of incident light along two or arbitrary 3D directions modulates a single in-scattering term, influenced by [Lokovic and Veach’s deep shadow maps](https://lightfield.stanford.edu/papers/deepshadows/). Optional directional photon tracing ([`CausticMap.trace_parallel`](render/caustics.blood)) splats refractive floor caustics onto receiver planes, [`trace_foam`](render/foam.blood) composites energy-conserving volumetric whitewater, and [`View.expose_aov_with`](render/aov.blood) plus [`denoise_atrous_svgf`](render/denoise.blood) drive variance-guided wavelet denoising. Reflection samples the scene with a short occlusion query; full recursive path-traced multiple scattering remains out of scope.
 
 ### 2.3 Spray, spreading and retained pigment
 
@@ -313,7 +326,7 @@ The [measurement client](demos/README.md#materials) keeps the camera and liquid 
 | Research | Relation to the library |
 | --- | --- |
 | [Wētā, Loki, 2022](https://www.wetafx.co.nz/assets/Uploads/PDFs/2022-Loki-A-Unified-Multiphysics-Simulation-Framework-for-Production.pdf) | Production reference for separating physical scales and rendering data. This implementation uses a uniform grid and a one-way spray pass. |
-| [Ando and Tsuruno, 2011](https://ryichando.graphics/sheetflip/index.html) | Thin-sheet retention motivates anisotropic kernels. Deluge has no particle reseeding or topology repair. |
+| [Ando and Tsuruno, 2011](https://ryichando.graphics/sheetflip/index.html) | Thin-sheet retention motivates Deluge's anisotropic kernels alongside narrow-band adaptive particle reseeding (`Solver.reseed`). |
 | [Zhao, Shinar and Schroeder, 2024](https://doi.org/10.1111/cgf.15181) | Their learned signed-distance reconstruction tackles surface noise and temporal coherence. The current renderer traces a density level directly and requires no training data. |
 | [Adaptive Phase-Field-FLIP, 2025](https://animation.rwth-aachen.de/media/papers/94/2025-Siggraph-Adaptive_Phase_Field_FLIP.pdf) | An alternative for large two-phase domains. Air in this version enters as a pressure boundary. |
 | [Braun et al., ST-FLIP, 2026](https://www.vci.rwth-aachen.de/publication/05101/) | Spatiotemporal transfer can reduce the number of pressure solves. Deluge uses displacement-limited substeps and spatial transfers. |

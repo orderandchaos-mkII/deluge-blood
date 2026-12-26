@@ -98,6 +98,10 @@ pub struct Inflow {
     priv phase: f32 = 0.0
 }
 
+pub fn Inflow.new(face: Face, u: u64, v: u64, width: u64, height: u64) -> Inflow {
+    Inflow { face, u, v, width, height }
+}
+
 pub fn Inflow.emit(mut source: Inflow,mut s: Solver,speed: f32,dt: f32) {
     let g = s.grid
     let (width,height) = g.face_size(source.face)
