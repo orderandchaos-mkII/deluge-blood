@@ -3,12 +3,14 @@
 namespace deluge
 
 @inline(always)
+@overflow(wrap)
 priv fn bucket(x: f32, s: f32, z: f32, row: u64, slab: u64, inv: f32) -> u64 {
     return (x * inv).to_u64() + row * (s * inv).to_u64() + slab * (z * inv).to_u64()
 }
 
 // Stable counting sort. Packed ranges avoid linked-list random reads while
 // retaining the source index for persistent spray, attributes and velocity.
+@overflow(wrap)
 priv fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32], row: u64, slab: u64, inv: f32) {
     let n = points.len() / 3
     for i in 0..n {
@@ -31,6 +33,44 @@ priv fn bins(points: [f32], mut start: [u32], mut ordered: [f32], mut ids: [u32]
         ordered[q] = points[p]
         ordered[q + 1] = points[p + 1]
         ordered[q + 2] = points[p + 2]
+        ids[dest] = source.to_u32()
+    }
+}
+
+// Transform strided world coordinates directly into sorted bin order without
+// allocating an intermediate coordinate array.
+@overflow(wrap)
+priv fn bins_transformed(xyz: [f32], step: u64, lower: [f32; 3], scale: f32, n: u64, mut start: [u32], mut ordered: [f32], mut ids: [u32], row: u64, slab: u64, inv: f32) {
+    let lx = lower[0]
+    let ly = lower[1]
+    let lz = lower[2]
+    let pitch = 3 * step
+    for i in 0..n {
+        let p = i * pitch
+        let x = (xyz[p] - lx) * scale
+        let y = (xyz[p + 1] - ly) * scale
+        let z = (xyz[p + 2] - lz) * scale
+        let b = bucket(x, y, z, row, slab, inv)
+        start[b] += 1
+    }
+    let total: u32 = 0
+    for end in mut start {
+        total += end
+        end = total
+    }
+    for i in 0..n {
+        let source = n - i - 1
+        let p = source * pitch
+        let x = (xyz[p] - lx) * scale
+        let y = (xyz[p + 1] - ly) * scale
+        let z = (xyz[p + 2] - lz) * scale
+        let b = bucket(x, y, z, row, slab, inv)
+        start[b] -= 1
+        let dest = start[b].to_u64()
+        let q = 3 * dest
+        ordered[q] = x
+        ordered[q + 1] = y
+        ordered[q + 2] = z
         ids[dest] = source.to_u32()
     }
 }
@@ -71,6 +111,7 @@ priv struct Search {
     warp: f32
 }
 
+@overflow(wrap)
 priv fn fit(ordered: [f32], start: [u32], cfg: Search, first: u64, mut result: [Kernel]) {
     let inv = cfg.inv
     let row = cfg.row
@@ -190,7 +231,8 @@ priv fn fit(ordered: [f32], start: [u32], cfg: Search, first: u64, mut result: [
 
 // Each task owns an interval of whole z planes. The stable bin order fixes
 // the addition order at every sample, including those on task boundaries.
-priv fn splat(kernels: [Kernel], cfg: Search, first: u64, mut field: [f32]) {
+@overflow(wrap)
+priv fn splat_scalar(kernels: [Kernel], cfg: Search, first: u64, mut field: [f32]) {
     let nx = cfg.nx
     let plane = cfg.plane
     let end = first+field.len()/plane
@@ -235,7 +277,7 @@ priv fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut
     let shapes = Vec.filled<Kernel>(ids.len(),Kernel {})
     fit(ordered,start,cfg,0,mut shapes)
     for i in 0..ids.len() { weight[ids[i].to_u64()] = shapes[i].weight }
-    splat(shapes,cfg,0,mut field)
+    splat_simd(shapes,cfg,0,mut field)
 }
 
 priv fn density_parallel(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], cfg: Search) needs { std.tasks.Tasks } {
@@ -266,11 +308,12 @@ priv fn density_parallel(ordered: [f32], start: [u32], ids: [u32], mut weight: [
         }
     }
     std.tasks.par_for_chunks_mut(mut field,depth*cfg.plane) { i,mut owned =>
-        if low[i] < high[i] { splat(shapes[low[i]..high[i]],cfg,i*depth,mut owned) }
+        if low[i] < high[i] { splat_simd(shapes[low[i]..high[i]],cfg,i*depth,mut owned) }
     }
 }
 
 // A sliding box sum with zero padding. Three passes approximate a Gaussian.
+@overflow(wrap)
 pub fn filter_depth(input: [f32], mut output: [f32], rows: u64, cols: u64, stride: u64, step: u64, radius: u64) {
     let scale = 1.0 / (2 * radius + 1).to_f32()
     for j in 0..rows {

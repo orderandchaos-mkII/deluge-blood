@@ -1,0 +1,27 @@
+namespace deluge.gpu
+
+test "abi derivers emit Metal, WGSL and HLSL headers from shared Blood GPU structs" {
+    let msl = metal_shader_header()
+    let wgsl = wgsl_shader_header()
+    let hlsl = hlsl_shader_header()
+    assert msl.contains("GpuParticle") && msl.contains("GpuVolumeHeader") && msl.contains("GpuLiquid")
+    assert wgsl.contains("struct GpuParticle") && wgsl.contains("struct GpuVolumeHeader")
+    assert hlsl.contains("GpuParticle") && hlsl.contains("GpuLiquid")
+}
+
+test "capability-safe GPU compute dispatch executes cleanly under Gpu.Sim" {
+    let f = deluge.Field {
+        nx: 8, ny: 8, nz: 8, plane: 64, dx: 0.05,
+        x0: 0.0, y0: 0.0, z0: 0.0, iso: 0.5,
+        density: Vec.filled<f32>(512, 0.6), support: []
+    }
+    provide { gpu.Gpu.Sim } {
+        let res: Result<gpu.Fence, gpu.Error> = try { Result.Ok(dispatch_classify(f)?) } catch { e => Result.Err(e) }
+        let .Ok(fence) = res else { assert false; return }
+        assert gpu.Gpu.poll_fence(fence)
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+        assert gpu.SimGpuTape.live_bind_groups() == 0u64
+    }
+}

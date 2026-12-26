@@ -2,7 +2,7 @@ namespace deluge
 
 /// The two local coordinates follow world-axis order, skipping the normal:
 /// (y,z) on X, (x,z) on Y and (x,y) on Z. Index zero is the first cell.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub enum Face { MinX, MaxX, MinY, MaxY, MinZ, MaxZ }
 
 @derive(Copy)

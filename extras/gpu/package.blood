@@ -1,0 +1,10 @@
+Package {
+    name: "deluge.gpu"
+    version: "0.2.0"
+    deps: [
+        Dep { name: "deluge" }
+        Dep { name: "optics" }
+        Dep { name: "abi", source: .Blood }
+        Dep { name: "gpu", source: .Blood }
+    ]
+}

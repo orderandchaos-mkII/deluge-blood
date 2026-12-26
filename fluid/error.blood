@@ -1,0 +1,195 @@
+// Typed validation errors, ergonomic viscosity state enum, and an optional
+// Observer effect for zero-overhead simulation telemetry.
+namespace deluge
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    InvalidGrid
+    InvalidOptions
+    InvalidStep
+    OutOfBounds
+    SolidCell
+    InvalidBody
+    InvalidInflow
+}
+
+@derive(Copy, Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+}
+
+/// Impossible-state-free viscosity configuration: wall_friction only exists
+/// when a viscous model is active.
+@derive(Copy, std.Json)
+pub enum Viscosity {
+    Inviscid
+    Component { nu: f32, wall_friction: f32 }
+    Strain { nu: f32, wall_friction: f32 }
+}
+
+pub fn Options.with_viscosity(move opt: Options, v: Viscosity) -> Options {
+    match v {
+        .Inviscid => Options { viscosity: 0.0, viscosity_model: .Component, wall_friction: 0.0, ..opt },
+        .Component { nu, wall_friction } => Options { viscosity: nu, viscosity_model: .Component, wall_friction, ..opt },
+        .Strain { nu, wall_friction } => Options { viscosity: nu, viscosity_model: .Strain, wall_friction, ..opt },
+    }
+}
+
+@derive(std.Json)
+priv struct OptionsWire {
+    gravity: f32 = 9.81
+    acceleration: Vec<f32> = []
+    restitution: Vec<f32> = []
+    seeding: Seeding = .Lattice
+    transfer: Transfer = .Flip { fraction: 0.98 }
+    advection: Advection = .Euler
+    preconditioner: Preconditioner = .Mic
+    residual_advection: f32 = 0.0
+    compression: f32 = 0.0
+    surface_tension: f32 = 0.0
+    ghost_surface: bool = false
+    viscosity: f32 = 0.0
+    viscosity_model: ViscosityModel = .Component
+    rheology: Rheology = .Newtonian
+    wall_friction: f32 = 0.0
+    max_iterations: u64 = 60
+    relative_tolerance: f32 = 0.001
+    absolute_tolerance: f32 = 0.000001
+    floor_drag: f32 = 0.0
+}
+
+pub fn Options.to_json(opt: Options) -> str {
+    let wire = OptionsWire {
+        gravity: opt.gravity,
+        acceleration: [opt.acceleration[0], opt.acceleration[1], opt.acceleration[2]],
+        restitution: [opt.restitution[0], opt.restitution[1], opt.restitution[2]],
+        seeding: opt.seeding, transfer: opt.transfer,
+        advection: opt.advection, preconditioner: opt.preconditioner,
+        residual_advection: opt.residual_advection, compression: opt.compression,
+        surface_tension: opt.surface_tension, ghost_surface: opt.ghost_surface,
+        viscosity: opt.viscosity, viscosity_model: opt.viscosity_model, rheology: opt.rheology,
+        wall_friction: opt.wall_friction, max_iterations: opt.max_iterations,
+        relative_tolerance: opt.relative_tolerance, absolute_tolerance: opt.absolute_tolerance,
+        floor_drag: opt.floor_drag
+    }
+    std.json.encode(wire)
+}
+
+pub fn Options.from_json(src: str) -> Options fails { std.json.Bad, Error } {
+    let w = std.json.decode<OptionsWire>(src)?
+    let acc = if w.acceleration.len() == 3 { [w.acceleration[0], w.acceleration[1], w.acceleration[2]] }
+              else if w.acceleration.is_empty() { [0.0f32, 0.0, 0.0] }
+              else { fail Error { kind: .InvalidOptions } }
+    let rest = if w.restitution.len() == 3 { [w.restitution[0], w.restitution[1], w.restitution[2]] }
+               else if w.restitution.is_empty() { [0.0f32, 0.0, 0.0] }
+               else { fail Error { kind: .InvalidOptions } }
+    let opt = Options {
+        gravity: w.gravity, acceleration: acc, restitution: rest,
+        seeding: w.seeding, transfer: w.transfer,
+        advection: w.advection, preconditioner: w.preconditioner,
+        residual_advection: w.residual_advection, compression: w.compression,
+        surface_tension: w.surface_tension, ghost_surface: w.ghost_surface,
+        viscosity: w.viscosity, viscosity_model: w.viscosity_model, rheology: w.rheology,
+        wall_friction: w.wall_friction, max_iterations: w.max_iterations,
+        relative_tolerance: w.relative_tolerance, absolute_tolerance: w.absolute_tolerance,
+        floor_drag: w.floor_drag
+    }
+    opt.validate()?
+    opt
+}
+
+pub fn Options.validate(opt: Options) fails { Error } {
+    if !(opt.viscosity >= 0.0 && std.f32.is_finite(opt.viscosity)) {
+        fail Error { kind: .InvalidOptions }
+    }
+    if !(opt.wall_friction >= 0.0 && opt.wall_friction <= 1.0) {
+        fail Error { kind: .InvalidOptions }
+    }
+    for b in opt.restitution {
+        if !(b >= 0.0 && b <= 1.0) { fail Error { kind: .InvalidOptions } }
+    }
+    let blend = opt.transfer.blend()
+    if !(blend >= 0.0 && blend <= 1.0) {
+        fail Error { kind: .InvalidOptions }
+    }
+    if opt.seeding is .Stratified { jitter, .. } {
+        if !(jitter >= 0.0 && jitter <= 1.0) { fail Error { kind: .InvalidOptions } }
+    }
+    if !(opt.relative_tolerance >= 0.0 && opt.absolute_tolerance >= 0.0 && std.f32.is_finite(opt.gravity)) {
+        fail Error { kind: .InvalidOptions }
+    }
+}
+
+pub fn Grid.from_dimensions(width: f32, depth: f32, height: f32, h: f32) -> Grid fails { Error } {
+    if !(h > 0.0 && std.f32.is_finite(h) && std.f32.is_finite(width) && std.f32.is_finite(depth) && std.f32.is_finite(height)) {
+        fail Error { kind: .InvalidGrid }
+    }
+    if !(width >= 2.0*h && depth >= 2.0*h && height >= 2.0*h) {
+        fail Error { kind: .InvalidGrid }
+    }
+    let nx = 2 * std.f32.ceil(0.5*width/h).to_u64() + 4
+    let ny = std.f32.ceil(depth/h).to_u64() + 4
+    let nz = std.f32.ceil(height/h).to_u64() + 4
+    let slab = nx * ny
+    let size = slab * nz
+    if size >= 4_294_967_295 { fail Error { kind: .InvalidGrid } }
+    Grid { h, nx, ny, nz, slab, size }
+}
+
+pub fn Solver.from_options(grid: Grid, capacity: u64, move config: Options) -> Solver fails { Error } {
+    config.validate()?
+    Solver.new(grid, capacity, move config)
+}
+
+/// Non-trapping marker insertion. Returns false if the coordinate lies outside
+/// the interior domain or inside a solid cell.
+pub fn Solver.try_add(mut s: Solver, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) -> bool {
+    if !std.f32.is_finite(x + y + z + vx + vy + vz) { return false }
+    let g = s.grid
+    let ix = x / g.h + g.nx.to_f32() * 0.5
+    let iy = y / g.h + 2.0
+    let iz = z / g.h + 2.0
+    if ix < 2.0 || ix >= (g.nx - 2).to_f32() || iy < 2.0 || iy >= (g.ny - 2).to_f32() || iz < 2.0 || iz >= (g.nz - 2).to_f32() {
+        return false
+    }
+    let cell = g.cell(x, y, z)
+    if cell >= s.solid.len() || s.solid[cell] != 0 { return false }
+    s.particles.push(Particle { x, y, z, vx, vy, vz })
+    true
+}
+
+pub fn Pivot.from_inertia(x: f32, y: f32, inertia: f32) -> Pivot fails { Error } {
+    if !(inertia > 0.0 && std.f32.is_finite(inertia) && std.f32.is_finite(x) && std.f32.is_finite(y)) {
+        fail Error { kind: .InvalidBody }
+    }
+    Pivot { x, y, inertia }
+}
+
+/// Step summary delivered to an optional Observer service.
+@derive(std.Json)
+pub struct StepEvent {
+    pub tick: u64
+    pub time: f64
+    pub particles: u64
+    pub wet: u64
+    pub pressure: Residual
+    pub viscosity: Residual
+}
+
+/// Typed effect for progress / convergence telemetry. Zero-cost when using Null.
+pub service Observer default Observer.Null {
+    fn on_step(event: StepEvent)
+}
+
+pub layer Observer.Null: Observer {
+    fn on_step(event: StepEvent) {}
+}
+
+pub fn Solver.step_observed(mut s: Solver, dt: f32) needs { Observer } fails { Error } {
+    if !(dt > 0.0 && std.f32.is_finite(dt)) { fail Error { kind: .InvalidStep } }
+    s.step(dt)
+    Observer.on_step(StepEvent {
+        tick: s.tick, time: s.time, particles: s.particles.len(),
+        wet: s.wet, pressure: s.stats, viscosity: s.viscous_stats
+    })
+}

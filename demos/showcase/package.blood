@@ -1,0 +1,9 @@
+Package {
+    name: "showcase"
+    entry: "showcase.main"
+    caps: [.Env, .Stdio, .Fs, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "deluge" }
+        Dep { name: "optics" }
+    ]
+}

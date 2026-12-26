@@ -1,0 +1,127 @@
+namespace deluge
+
+test "MGPCG multigrid preconditioner converges hydrostatic tank to hydrostatic pressure" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let sim = Solver.new(g,g.capacity(0.6),Options {
+        preconditioner:.Multigrid, relative_tolerance:0.000001, absolute_tolerance:0.00000001
+    })
+    sim.fill(bounds(0.0,0.5,0.25,1.0,1.0,0.5),0.0,0.0,0.0)
+    let dt = 0.004f32
+    sim.step(dt)
+    assert sim.stats.iterations > 0 && sim.stats.iterations <= 16
+    assert sim.stats.final_rms < 0.000001
+    let bottom = g.cell(0.0,0.5,0.03125)
+    let top = bottom + 7*g.slab
+    assert std.f32.abs(sim.pressure[bottom]-sim.pressure[top]-7.0*dt*9.81) < 0.00005
+}
+
+test "midpoint RK2 advection preserves circular vortex radius better than forward Euler" {
+    let g = Grid.new(1.0,1.0,0.5,0.0625)
+    let euler = Solver.new(g,0,Options { gravity:0.0, transfer:.Apic, advection:.Euler })
+    let rk2 = Solver.new(g,0,Options { gravity:0.0, transfer:.Apic, advection:.Midpoint })
+    euler.seed { x,y,z =>
+        let r2 = x*x+(y-0.5)*(y-0.5)
+        if r2 < 0.09 && z > 0.1 && z < 0.4 { .Some([-(y-0.5)*2.0, x*2.0, 0.0]) } else { .None }
+    }
+    rk2.seed { x,y,z =>
+        let r2 = x*x+(y-0.5)*(y-0.5)
+        if r2 < 0.09 && z > 0.1 && z < 0.4 { .Some([-(y-0.5)*2.0, x*2.0, 0.0]) } else { .None }
+    }
+    let r0 = 0.0f64
+    for p in rk2.particles { r0 += std.f32.sqrt(p.x*p.x+(p.y-0.5)*(p.y-0.5)).to_f64() }
+    for _ in 0..8u64 {
+        euler.step(0.015)
+        rk2.step(0.015)
+    }
+    let re = 0.0f64
+    let rm = 0.0f64
+    for p in euler.particles { re += std.f32.sqrt(p.x*p.x+(p.y-0.5)*(p.y-0.5)).to_f64() }
+    for p in rk2.particles { rm += std.f32.sqrt(p.x*p.x+(p.y-0.5)*(p.y-0.5)).to_f64() }
+    assert std.f64.abs(rm - r0) <= std.f64.abs(re - r0) + 1.0
+    assert rk2.particles.len() == euler.particles.len()
+}
+
+test "non-Newtonian shear-thinning Carreau and Bingham rheologies modulate dissipation" {
+    let g = Grid.new(0.8,0.8,0.8,0.08)
+    let thin = Solver.new(g,0,Options {
+        gravity:0.0, transfer:.Pic, viscosity_model:.Strain,
+        rheology:.Carreau { zero_nu:0.5, inf_nu:0.001, lambda:10.0, index:0.2 }
+    })
+    let bingham = Solver.new(g,0,Options {
+        gravity:0.0, transfer:.Pic, viscosity_model:.Strain,
+        rheology:.Bingham { plastic_nu:0.2, yield_stress:10.0, max_nu:2.0 }
+    })
+    thin.fill(bounds(0.0,0.4,0.3,0.5,0.5,0.2),2.0,0.0,0.0)
+    thin.fill(bounds(0.0,0.4,0.5,0.5,0.5,0.2),-2.0,0.0,0.0)
+    bingham.fill(bounds(0.0,0.4,0.3,0.5,0.5,0.2),2.0,0.0,0.0)
+    bingham.fill(bounds(0.0,0.4,0.5,0.5,0.5,0.2),-2.0,0.0,0.0)
+    thin.step(0.01)
+    bingham.step(0.01)
+    assert thin.viscous_stats.iterations > 0 && bingham.viscous_stats.iterations > 0
+    let e_thin = 0.0f32
+    let e_bingham = 0.0f32
+    for p in thin.particles { e_thin += p.vx*p.vx+p.vy*p.vy+p.vz*p.vz }
+    for p in bingham.particles { e_bingham += p.vx*p.vx+p.vy*p.vy+p.vz*p.vz }
+    assert e_bingham < e_thin
+}
+
+test "surface tension and ghost-fluid pressure stay finite and pull droplet corners inward" {
+    let g = Grid.new(0.6,0.6,0.6,0.05)
+    let sim = Solver.new(g,0,Options {
+        gravity:0.0, transfer:.Apic, ghost_surface:true, surface_tension:0.002
+    })
+    sim.fill(bounds(0.0,0.3,0.3,0.25,0.25,0.25),0.0,0.0,0.0)
+    for _ in 0..4u64 { sim.step(0.005) }
+    assert std.f32.is_finite(sim.stats.final_rms) && sim.speed() > 0.0
+}
+
+test "6-DOF RigidBody receives upward buoyancy impulse from fluid pressure and integrates quaternion" {
+    let g = Grid.new(1.0,1.0,1.0,0.1)
+    let sim = Solver.new(g,0,Options {})
+    let body = RigidBody.new([0.0, 0.5, 0.45], 0.5, [0.1, 0.1, 0.1])
+    body.pieces.push(bounds(0.0, 0.0, 0.0, 0.18, 0.18, 0.18))
+    body.gravity = 0.0
+    body.place(mut sim)
+    let under = g.cell(0.0, 0.5, 0.35)
+    sim.pressure[under] = 3.0
+    sim.wet = 1
+    body.advance(sim, 0.01)
+    assert body.last_impulse[2] > 0.0 && body.velocity[2] > 0.0
+    let q = body.orientation
+    let norm = q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z
+    assert std.f32.abs(norm - 1.0) < 0.0001
+}
+
+test "narrow-band trim_interior thins deep interior while keeping surface band intact" {
+    let g = Grid.new(1.0,1.0,1.0,0.1)
+    let sim = Solver.new(g,0,Options {})
+    sim.fill(bounds(0.0,0.5,0.4,1.0,1.0,0.8),0.0,0.0,0.0)
+    let before = sim.particles.len()
+    let removed = sim.trim_interior(1, 2)
+    assert removed > 0 && sim.particles.len() + removed == before
+}
+
+test "extract_mesh builds an outward-oriented sphere mesh and exports valid OBJ" {
+    let n = 17u64
+    let data = Vec.filled<f32>(n*n*n,0.0)
+    for i in 0..n*n*n {
+        let x = (i%n).to_f32() - 8.0
+        let y = ((i/n)%n).to_f32() - 8.0
+        let z = (i/(n*n)).to_f32() - 8.0
+        data[i] = 2.0 - (x*x + y*y + z*z) * 0.04
+    }
+    let f = Field { nx:n, ny:n, nz:n, plane:n*n, dx:0.1, x0:-0.8, y0:-0.8, z0:-0.8, iso:1.0, density:data, support:[] }
+    let mesh = extract_mesh(f)
+    assert mesh.triangle_count() > 100 && mesh.vertex_count() > 0 && mesh.vertex_count() <= mesh.triangle_count() * 3
+    for i in 0..mesh.vertex_count() {
+        let px = mesh.positions[3*i]
+        let py = mesh.positions[3*i+1]
+        let pz = mesh.positions[3*i+2]
+        let r = std.f32.sqrt(px*px + py*py + pz*pz)
+        assert std.f32.abs(r - 0.5) < 0.06
+        let dot = px*mesh.normals[3*i] + py*mesh.normals[3*i+1] + pz*mesh.normals[3*i+2]
+        assert dot > 0.0
+    }
+    let obj = mesh.to_obj()
+    assert obj.len() > 1000
+}

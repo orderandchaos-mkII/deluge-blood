@@ -2,7 +2,7 @@ namespace deluge
 
 /// Positions in metres, velocities in metres per second. The index in the
 /// solver's vector is a stable identity across steps and append operations.
-@derive(Copy)
+@derive(Copy, std.SoA)
 pub struct Particle {
     pub x: f32
     pub y: f32
@@ -15,13 +15,13 @@ pub struct Particle {
 /// Initial marker placement within the eight half-cell octants.
 /// Stratified applies deterministic position jitter before sampling a
 /// user predicate. A value of one spans 98% of each octant's width.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub enum Seeding {
     Lattice
     Stratified { seed: u64, jitter: f32 }
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub enum Transfer {
     Pic
     Flip { fraction: f32 }

@@ -19,7 +19,7 @@ pub fn sample_frame(a: Frame,b: Frame,t: f32,birthplace: Birth) -> Frame fails {
     let created = (b.xyz.len()-n)/3
     let births = std.num.min(created,(t*created.to_f32()+0.5).to_u64())
     let xyz = Vec.filled<f32>(n+3*births,0.0)
-    for i in 0..n { xyz[i] = std.f32.lerp(a.xyz[i],b.xyz[i],t) }
+    simd_lerp_slice(a.xyz,b.xyz,t,mut xyz,n)
     for j in 0..births {
         let i = n+3*j
         let birth = (j.to_f32()+0.5)/created.to_f32()

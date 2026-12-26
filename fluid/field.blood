@@ -2,7 +2,7 @@
 // crawling detail when the moving cloud's bounding box changes.
 namespace deluge
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct SurfaceOptions {
     pub samples_per_cell: f32 = 2.0
     pub radius: f32 = 0.98
@@ -44,6 +44,167 @@ priv fn aligned_cells(extent: f32) -> u64 {
 /// Approximate the integral of eight poly6 kernels per solver cell.
 pub fn normalization(radius: f32) -> f32 {
     5.10633473 * radius * radius * radius
+}
+
+/// Reusable scratch storage for allocation-free multi-frame reconstruction.
+pub struct SurfaceWorkspace {
+    priv ordered: Vec<f32> = []
+    priv offsets: Vec<u32> = []
+    priv ids: Vec<u32> = []
+    priv shapes: Vec<Kernel> = []
+    priv low: Vec<u64> = []
+    priv high: Vec<u64> = []
+}
+
+pub fn SurfaceWorkspace.new() -> SurfaceWorkspace {
+    SurfaceWorkspace {}
+}
+
+priv fn ensure_f32(mut v: Vec<f32>, len: u64) {
+    if v.len() < len {
+        v.reserve(len - v.len())
+        while v.len() < len { v.push(0.0) }
+    } else if v.len() > len {
+        v.truncate(len)
+    }
+    std.slice.fill(mut v, 0.0)
+}
+
+priv fn ensure_u32(mut v: Vec<u32>, len: u64) {
+    if v.len() < len {
+        v.reserve(len - v.len())
+        while v.len() < len { v.push(0u32) }
+    } else if v.len() > len {
+        v.truncate(len)
+    }
+    std.slice.fill(mut v, 0u32)
+}
+
+priv fn ensure_u64(mut v: Vec<u64>, len: u64, val: u64) {
+    if v.len() < len {
+        v.reserve(len - v.len())
+        while v.len() < len { v.push(val) }
+    } else if v.len() > len {
+        v.truncate(len)
+    }
+    std.slice.fill(mut v, val)
+}
+
+priv fn ensure_kernels(mut v: Vec<Kernel>, len: u64) {
+    if v.len() < len {
+        v.reserve(len - v.len())
+        while v.len() < len { v.push(Kernel {}) }
+    } else if v.len() > len {
+        v.truncate(len)
+    }
+    std.slice.fill(mut v, Kernel {})
+}
+
+/// Reconstruct directly into an existing Field and SurfaceWorkspace, avoiding
+/// heap allocations once capacities have warmed up.
+pub fn SurfaceWorkspace.reconstruct_into(mut ws: SurfaceWorkspace, xyz: [f32], spacing: f32, opt: SurfaceOptions, mut f: Field) fails { SurfaceError } {
+    let plan = plan_surface(xyz, spacing, opt)?
+    if plan.voxels() > opt.budget || (opt.memory_limit > 0 && plan.work_bytes() > opt.memory_limit) { fail .TooLarge }
+    let nx = plan.nx
+    let ny = plan.ny
+    let nz = plan.nz
+    let plane = nx * ny
+    let lower = plan.origin
+    let n = plan.points
+    let step = opt.stride
+    let k = opt.samples_per_cell
+    let inv = 1.0 / (spacing * std.f32.cbrt(step.to_f32()))
+    let row = std.f32.ceil(nx.to_f32() / (k * BIN_WIDTH)).to_u64()
+    let slab = row * std.f32.ceil(ny.to_f32() / (k * BIN_WIDTH)).to_u64()
+    f.nx = nx
+    f.ny = ny
+    f.nz = nz
+    f.plane = plane
+    f.dx = plan.dx
+    f.x0 = lower[0]
+    f.y0 = lower[1]
+    f.z0 = lower[2]
+    f.iso = normalization(opt.radius) * opt.level
+    ensure_f32(mut f.density, plane * nz)
+    ensure_f32(mut f.support, n)
+    ensure_u32(mut ws.offsets, plan.bins + 1)
+    ensure_f32(mut ws.ordered, 3 * n)
+    ensure_u32(mut ws.ids, n)
+    ensure_kernels(mut ws.shapes, n)
+    bins_transformed(xyz, step, lower, inv, n, mut ws.offsets, mut ws.ordered, mut ws.ids, row, slab, 1.0 / BIN_WIDTH)
+    let floor_z = if opt.floor { -lower[2] * inv } else { -1.0f32 }
+    let search = Search { row, slab, inv: 1.0 / BIN_WIDTH, nx, plane, voxels: k, radius: opt.radius,
+                          mean: opt.centering, floor_z, threshold: opt.min_neighbors, warp: opt.anisotropy }
+    fit(ws.ordered, ws.offsets, search, 0, mut ws.shapes)
+    for i in 0..n { f.support[ws.ids[i].to_u64()] = ws.shapes[i].weight }
+    splat_simd(ws.shapes, search, 0, mut f.density)
+}
+
+pub fn SurfaceWorkspace.reconstruct_parallel_into(mut ws: SurfaceWorkspace, xyz: [f32], spacing: f32, opt: SurfaceOptions, mut f: Field) needs { std.tasks.Tasks } fails { SurfaceError } {
+    let plan = plan_surface(xyz, spacing, opt)?
+    if plan.voxels() > opt.budget || (opt.memory_limit > 0 && plan.work_bytes() > opt.memory_limit) { fail .TooLarge }
+    let nx = plan.nx
+    let ny = plan.ny
+    let nz = plan.nz
+    let plane = nx * ny
+    let lower = plan.origin
+    let n = plan.points
+    let step = opt.stride
+    let k = opt.samples_per_cell
+    let inv = 1.0 / (spacing * std.f32.cbrt(step.to_f32()))
+    let row = std.f32.ceil(nx.to_f32() / (k * BIN_WIDTH)).to_u64()
+    let slab = row * std.f32.ceil(ny.to_f32() / (k * BIN_WIDTH)).to_u64()
+    f.nx = nx
+    f.ny = ny
+    f.nz = nz
+    f.plane = plane
+    f.dx = plan.dx
+    f.x0 = lower[0]
+    f.y0 = lower[1]
+    f.z0 = lower[2]
+    f.iso = normalization(opt.radius) * opt.level
+    ensure_f32(mut f.density, plane * nz)
+    ensure_f32(mut f.support, n)
+    ensure_u32(mut ws.offsets, plan.bins + 1)
+    ensure_f32(mut ws.ordered, 3 * n)
+    ensure_u32(mut ws.ids, n)
+    ensure_kernels(mut ws.shapes, n)
+    bins_transformed(xyz, step, lower, inv, n, mut ws.offsets, mut ws.ordered, mut ws.ids, row, slab, 1.0 / BIN_WIDTH)
+    let floor_z = if opt.floor { -lower[2] * inv } else { -1.0f32 }
+    let search = Search { row, slab, inv: 1.0 / BIN_WIDTH, nx, plane, voxels: k, radius: opt.radius,
+                          mean: opt.centering, floor_z, threshold: opt.min_neighbors, warp: opt.anisotropy }
+    if n < 4096 || std.tasks.Tasks.width() < 2 {
+        fit(ws.ordered, ws.offsets, search, 0, mut ws.shapes)
+        for i in 0..n { f.support[ws.ids[i].to_u64()] = ws.shapes[i].weight }
+        splat_simd(ws.shapes, search, 0, mut f.density)
+        return
+    }
+    let ordered_v = ws.ordered.view_of()
+    let offsets_v = ws.offsets.view_of()
+    std.tasks.par_for_chunks_mut(mut ws.shapes, 1024) { i, mut owned =>
+        fit(ordered_v, offsets_v, search, i * 1024, mut owned)
+    }
+    for i in 0..n { f.support[ws.ids[i].to_u64()] = ws.shapes[i].weight }
+    let depth = 4u64
+    let tiles = 1 + (f.density.len() / plane - 1) / depth
+    ensure_u64(mut ws.low, tiles, n)
+    ensure_u64(mut ws.high, tiles, 0)
+    for i in 0..n {
+        let shape = ws.shapes[i]
+        if shape.gain == 0.0 { continue }
+        let lo = ((shape.cz - shape.rz).to_u64() + 1) / depth
+        let hi = (shape.cz + shape.rz).to_u64() / depth
+        for j in lo..=hi {
+            if ws.low[j] == n { ws.low[j] = i }
+            ws.high[j] = i + 1
+        }
+    }
+    let shapes_v = ws.shapes.view_of()
+    let low_v = ws.low.view_of()
+    let high_v = ws.high.view_of()
+    std.tasks.par_for_chunks_mut(mut f.density, depth * plane) { i, mut owned =>
+        if low_v[i] < high_v[i] { splat_simd(shapes_v[low_v[i]..high_v[i]], search, i * depth, mut owned) }
+    }
 }
 
 /// Reconstruct an arbitrary point cloud supplied as [x0,y0,z0,x1,...].
@@ -163,13 +324,7 @@ priv fn prepare_cloud(xyz: [f32],spacing: f32,opt: SurfaceOptions) -> (Field,Clo
     let offsets = Vec.filled<u32>(plan.bins+1,0)
     let ordered = Vec.filled<f32>(3*n,0.0)
     let ids = Vec.filled<u32>(n,0)
-    {
-        let input = Vec.filled<f32>(3*n,0.0)
-        for a in 0..n {
-            for j in 0..3u64 { input[3*a+j] = (xyz[3*a*step+j]-lower[j])*inv }
-        }
-        bins(input,mut offsets,mut ordered,mut ids,row,slab,1.0/BIN_WIDTH)
-    }
+    bins_transformed(xyz,step,lower,inv,n,mut offsets,mut ordered,mut ids,row,slab,1.0/BIN_WIDTH)
     let floor_z = if opt.floor { -lower[2]*inv } else { -1.0f32 }
     let search = Search { row,slab,inv:1.0/BIN_WIDTH,nx,plane,voxels:k,radius:opt.radius,
                           mean:opt.centering,floor_z,threshold:opt.min_neighbors,warp:opt.anisotropy }

@@ -1,0 +1,218 @@
+// Watertight isosurface mesh extraction from a scalar density Field via
+// Marching Tetrahedra (6 tetrahedra per voxel cube) with smooth gradient
+// normals and Wavefront OBJ export.
+namespace deluge
+
+pub struct Mesh {
+    pub positions: Vec<f32> = []
+    pub normals: Vec<f32> = []
+    pub indices: Vec<u32> = []
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 { m.positions.len() / 3 }
+pub fn Mesh.triangle_count(m: Mesh) -> u64 { m.indices.len() / 3 }
+
+// Six tetrahedra decomposing a unit cube with corners:
+// 0:(0,0,0) 1:(1,0,0) 2:(0,1,0) 3:(1,1,0)
+// 4:(0,0,1) 5:(1,0,1) 6:(0,1,1) 7:(1,1,1)
+priv const TETS: [[u64; 4]; 6] = [
+    [0, 5, 1, 7],
+    [0, 1, 3, 7],
+    [0, 3, 2, 7],
+    [0, 2, 6, 7],
+    [0, 6, 4, 7],
+    [0, 4, 5, 7],
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn field_grad(f: Field, ix: u64, iy: u64, iz: u64) -> [f32; 3] {
+    let nx = f.nx
+    let plane = f.plane
+    let d = f.density.view_of()
+    let xm = if ix > 0 { ix - 1 } else { ix }
+    let xp = if ix + 1 < nx { ix + 1 } else { ix }
+    let ym = if iy > 0 { iy - 1 } else { iy }
+    let yp = if iy + 1 < f.ny { iy + 1 } else { iy }
+    let zm = if iz > 0 { iz - 1 } else { iz }
+    let zp = if iz + 1 < f.nz { iz + 1 } else { iz }
+    let base = iy * nx + iz * plane
+    let gx = d[xm + base] - d[xp + base]
+    let gy = d[ix + ym * nx + iz * plane] - d[ix + yp * nx + iz * plane]
+    let gz = d[ix + iy * nx + zm * plane] - d[ix + iy * nx + zp * plane]
+    [gx, gy, gz]
+}
+
+@inline(always)
+priv fn emit_vertex(mut m: Mesh, px: f32, py: f32, pz: f32, nx: f32, ny: f32, nz: f32) -> u32 {
+    let idx = (m.positions.len() / 3).to_u32()
+    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz + 1.0e-20)
+    m.positions.push(px)
+    m.positions.push(py)
+    m.positions.push(pz)
+    m.normals.push(nx / len)
+    m.normals.push(ny / len)
+    m.normals.push(nz / len)
+    idx
+}
+
+@inline(always)
+priv fn interp_vertex(mut m: Mesh, pos: [[f32; 3]; 4], norm: [[f32; 3]; 4], val: [f32; 4], a: u64, b: u64) -> u32 {
+    let va = val[a]
+    let vb = val[b]
+    let denom = va - vb
+    let t = if std.f32.abs(denom) > 1.0e-12 { cap(va / denom, 0.0, 1.0) } else { 0.5f32 }
+    let px = std.f32.lerp(pos[a][0], pos[b][0], t)
+    let py = std.f32.lerp(pos[a][1], pos[b][1], t)
+    let pz = std.f32.lerp(pos[a][2], pos[b][2], t)
+    let nx = std.f32.lerp(norm[a][0], norm[b][0], t)
+    let ny = std.f32.lerp(norm[a][1], norm[b][1], t)
+    let nz = std.f32.lerp(norm[a][2], norm[b][2], t)
+    emit_vertex(mut m, px, py, pz, nx, ny, nz)
+}
+
+priv fn emit_oriented_tri(mut m: Mesh, i0: u32, i1: u32, i2: u32) {
+    let p0 = i0.to_u64() * 3
+    let p1 = i1.to_u64() * 3
+    let p2 = i2.to_u64() * 3
+    let ax = m.positions[p1] - m.positions[p0]
+    let ay = m.positions[p1 + 1] - m.positions[p0 + 1]
+    let az = m.positions[p1 + 2] - m.positions[p0 + 2]
+    let bx = m.positions[p2] - m.positions[p0]
+    let by = m.positions[p2 + 1] - m.positions[p0 + 1]
+    let bz = m.positions[p2 + 2] - m.positions[p0 + 2]
+    let cx = ay * bz - az * by
+    let cy = az * bx - ax * bz
+    let cz = ax * by - ay * bx
+    let nx = m.normals[p0] + m.normals[p1] + m.normals[p2]
+    let ny = m.normals[p0 + 1] + m.normals[p1 + 1] + m.normals[p2 + 1]
+    let nz = m.normals[p0 + 2] + m.normals[p1 + 2] + m.normals[p2 + 2]
+    if cx * nx + cy * ny + cz * nz >= 0.0 {
+        m.indices.push(i0)
+        m.indices.push(i1)
+        m.indices.push(i2)
+    } else {
+        m.indices.push(i0)
+        m.indices.push(i2)
+        m.indices.push(i1)
+    }
+}
+
+priv fn polygonize_tet(mut m: Mesh, pos: [[f32; 3]; 4], norm: [[f32; 3]; 4], val: [f32; 4]) {
+    let inside = [0u64, 0, 0, 0]
+    let outside = [0u64, 0, 0, 0]
+    let ni = 0u64
+    let no = 0u64
+    for k in 0..4u64 {
+        if val[k] >= 0.0 {
+            inside[ni] = k
+            ni += 1
+        } else {
+            outside[no] = k
+            no += 1
+        }
+    }
+    if ni == 0 || no == 0 { return }
+    if ni == 1 {
+        let a = inside[0]
+        let v0 = interp_vertex(mut m, pos, norm, val, a, outside[0])
+        let v1 = interp_vertex(mut m, pos, norm, val, a, outside[1])
+        let v2 = interp_vertex(mut m, pos, norm, val, a, outside[2])
+        emit_oriented_tri(mut m, v0, v1, v2)
+    } else if no == 1 {
+        let a = outside[0]
+        let v0 = interp_vertex(mut m, pos, norm, val, inside[0], a)
+        let v1 = interp_vertex(mut m, pos, norm, val, inside[1], a)
+        let v2 = interp_vertex(mut m, pos, norm, val, inside[2], a)
+        emit_oriented_tri(mut m, v0, v1, v2)
+    } else {
+        // 2 inside, 2 outside -> quad split into 2 triangles.
+        let i0 = inside[0]
+        let i1 = inside[1]
+        let o0 = outside[0]
+        let o1 = outside[1]
+        let a = interp_vertex(mut m, pos, norm, val, i0, o0)
+        let b = interp_vertex(mut m, pos, norm, val, i0, o1)
+        let c = interp_vertex(mut m, pos, norm, val, i1, o1)
+        let d = interp_vertex(mut m, pos, norm, val, i1, o0)
+        emit_oriented_tri(mut m, a, b, c)
+        emit_oriented_tri(mut m, a, c, d)
+    }
+}
+
+/// Extract an outward-oriented triangle mesh at the Field's isosurface `f.iso`.
+@overflow(wrap)
+pub fn extract_mesh(f: Field) -> Mesh {
+    let m = Mesh {}
+    if f.nx < 2 || f.ny < 2 || f.nz < 2 { return m }
+    let nx = f.nx
+    let plane = f.plane
+    let iso = f.iso
+    let dx = f.dx
+    let d = f.density.view_of()
+    for iz in 0..f.nz - 1 {
+        let z0 = f.z0 + iz.to_f32() * dx
+        for iy in 0..f.ny - 1 {
+            let y0 = f.y0 + iy.to_f32() * dx
+            let row = iz * plane + iy * nx
+            for ix in 0..nx - 1 {
+                let b = row + ix
+                let vals: [f32; 8] = [
+                    d[b] - iso, d[b + 1] - iso, d[b + nx] - iso, d[b + nx + 1] - iso,
+                    d[b + plane] - iso, d[b + plane + 1] - iso, d[b + plane + nx] - iso, d[b + plane + nx + 1] - iso,
+                ]
+                let s0 = vals[0] >= 0.0
+                if (vals[1] >= 0.0) == s0 && (vals[2] >= 0.0) == s0 && (vals[3] >= 0.0) == s0 &&
+                   (vals[4] >= 0.0) == s0 && (vals[5] >= 0.0) == s0 && (vals[6] >= 0.0) == s0 &&
+                   (vals[7] >= 0.0) == s0 {
+                    continue
+                }
+                let x0 = f.x0 + ix.to_f32() * dx
+                let cpos: [[f32; 3]; 8] = [
+                    [x0, y0, z0], [x0 + dx, y0, z0], [x0, y0 + dx, z0], [x0 + dx, y0 + dx, z0],
+                    [x0, y0, z0 + dx], [x0 + dx, y0, z0 + dx], [x0, y0 + dx, z0 + dx], [x0 + dx, y0 + dx, z0 + dx],
+                ]
+                let cnorm: [[f32; 3]; 8] = [
+                    field_grad(f, ix, iy, iz),
+                    field_grad(f, ix + 1, iy, iz),
+                    field_grad(f, ix, iy + 1, iz),
+                    field_grad(f, ix + 1, iy + 1, iz),
+                    field_grad(f, ix, iy, iz + 1),
+                    field_grad(f, ix + 1, iy, iz + 1),
+                    field_grad(f, ix, iy + 1, iz + 1),
+                    field_grad(f, ix + 1, iy + 1, iz + 1),
+                ]
+                for tet in TETS {
+                    let tp = [cpos[tet[0]], cpos[tet[1]], cpos[tet[2]], cpos[tet[3]]]
+                    let tn = [cnorm[tet[0]], cnorm[tet[1]], cnorm[tet[2]], cnorm[tet[3]]]
+                    let tv = [vals[tet[0]], vals[tet[1]], vals[tet[2]], vals[tet[3]]]
+                    polygonize_tet(mut m, tp, tn, tv)
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Export the extracted mesh in Wavefront OBJ format (positions, normals, faces).
+pub fn Mesh.to_obj(m: Mesh) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(m.vertex_count() * 64 + m.triangle_count() * 24)
+    out.push_str("# Deluge isosurface mesh\n")
+    let nv = m.vertex_count()
+    for i in 0..nv {
+        let p = 3 * i
+        out.push_str("v ${m.positions[p]} ${m.positions[p+1]} ${m.positions[p+2]}\n")
+    }
+    for i in 0..nv {
+        let p = 3 * i
+        out.push_str("vn ${m.normals[p]} ${m.normals[p+1]} ${m.normals[p+2]}\n")
+    }
+    let nt = m.triangle_count()
+    for i in 0..nt {
+        let a = m.indices[3 * i].to_u64() + 1
+        let b = m.indices[3 * i + 1].to_u64() + 1
+        let c = m.indices[3 * i + 2].to_u64() + 1
+        out.push_str("f $a//$a $b//$b $c//$c\n")
+    }
+    out
+}

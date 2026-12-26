@@ -2,7 +2,7 @@ namespace optics
 
 /// Beer–Lambert extinction per metre. 'return_color' approximates the
 /// asymptotic in-scattered radiance in a homogeneous, lit volume.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Liquid {
     pub ior: f32 = 1.333
     pub extinction: V3 = ZERO
@@ -23,7 +23,7 @@ pub fn Liquid.from_transmission(rgb: V3,depth: f32) -> Liquid {
 }
 
 /// Optical path budget and approximations, independent of the liquid.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Transport {
     pub interfaces: u64 = 10
     pub cutoff: f32 = 0.0004
@@ -67,7 +67,8 @@ priv fn glossy(n: V3,d: V3,roughness: f32,mut state: u64) -> V3 {
     let helper = if std.f32.abs(n.z) > 0.91 { v3(1.0,0.0,0.0) } else { v3(0.0,0.0,1.0) }
     let tangent = n.cross(helper).unit()
     let across = tangent.cross(n)
-    let perturbed = n.mad(tangent,width*std.f32.cos(angle)).mad(across,width*std.f32.sin(angle)).unit()
+    let (sa,ca) = std.f32.sin_cos(angle)
+    let perturbed = n.mad(tangent,width*ca).mad(across,width*sa).unit()
     if perturbed.dot(d) > -0.001 { return n }
     perturbed
 }

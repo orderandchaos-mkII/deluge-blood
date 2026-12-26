@@ -1,4 +1,4 @@
-# Only the four README images are distributed with the sources.
+# Only the README images are distributed with the sources.
 *.[Ww][Aa][Vv]
 *.m4a
 *.mp3
@@ -11,7 +11,9 @@
 *.png
 *.jpeg
 *.jpg
+*.pfm
 !/docs/contact-sheet.jpg
+!/docs/showcase-contact.jpg
 !/docs/water.png
 !/docs/amber.png
 !/docs/oil.png

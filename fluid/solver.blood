@@ -3,6 +3,35 @@
 // velocities and may inject markers immediately before each step.
 namespace deluge
 
+@derive(Copy, std.Json)
+pub enum Advection { Euler, Midpoint }
+
+/// Constitutive model for the coupled strain viscosity solver.
+@derive(Copy, std.Json)
+pub enum Rheology {
+    Newtonian
+    PowerLaw { consistency: f32, index: f32, min_nu: f32, max_nu: f32 }
+    Carreau { zero_nu: f32, inf_nu: f32, lambda: f32, index: f32 }
+    Bingham { plastic_nu: f32, yield_stress: f32, max_nu: f32 }
+}
+
+pub fn Rheology.effective_nu(r: Rheology, base_nu: f32, gamma_dot: f32) -> f32 {
+    match r {
+        .Newtonian => base_nu,
+        .PowerLaw { consistency, index, min_nu, max_nu } => {
+            let g = std.num.max(gamma_dot, 1.0e-4f32)
+            cap(consistency * std.f32.pow(g, index - 1.0), min_nu, max_nu)
+        },
+        .Carreau { zero_nu, inf_nu, lambda, index } => {
+            let s = lambda * gamma_dot
+            inf_nu + (zero_nu - inf_nu) * std.f32.pow(1.0 + s * s, 0.5 * (index - 1.0))
+        },
+        .Bingham { plastic_nu, yield_stress, max_nu } => {
+            std.num.min(max_nu, plastic_nu + yield_stress / (gamma_dot + 1.0e-3))
+        },
+    }
+}
+
 pub struct Options {
     pub gravity: f32 = 9.81
     /// Uniform body acceleration (x, y, z) in addition to downward gravity.
@@ -11,11 +40,18 @@ pub struct Options {
     pub restitution: [f32; 3] = [0.0,0.0,0.0]
     pub seeding: Seeding = .Lattice
     pub transfer: Transfer = .Flip { fraction: 0.98 }
+    pub advection: Advection = .Euler
+    pub preconditioner: Preconditioner = .Mic
     pub residual_advection: f32 = 0.0
     pub compression: f32 = 0.0
-    /// Kinematic viscosity in m²/s. Zero disables diffusion.
+    /// Kinematic surface tension gamma/rho in m³/s² (e.g. 0.0000728 for water).
+    pub surface_tension: f32 = 0.0
+    /// Ghost-fluid free-surface diagonal tightening from local fill fraction.
+    pub ghost_surface: bool = false
+    /// Kinematic viscosity in m²/s. Zero disables diffusion unless rheology is non-Newtonian.
     pub viscosity: f32 = 0.0
     pub viscosity_model: ViscosityModel = .Component
+    pub rheology: Rheology = .Newtonian
     /// Fractional tangential drag at stationary solid walls (0 slip, 1 fixed).
     pub wall_friction: f32 = 0.0
     pub max_iterations: u64 = 60
@@ -50,6 +86,7 @@ pub struct Solver {
     priv stencil: Vec<f32>
     priv active: Vec<u32>
     priv pcg: Projector
+    priv mg: Multigrid = Multigrid {}
 }
 
 pub fn Solver.new(grid: Grid, capacity: u64, move config: Options) -> Solver {
@@ -64,7 +101,8 @@ pub fn Solver.new(grid: Grid, capacity: u64, move config: Options) -> Solver {
         gradients: Vec.with_capacity<f32>(if config.transfer.is_affine() { 9*capacity } else { 0 }),
         diffusion: [],
         solid: grid.boundary(), pressure: Vec.filled<f32>(n,0.0),
-        velocity: Vec.filled<f32>(3*n,0.0), original: Vec.filled<f32>(3*n,0.0),
+        velocity: Vec.filled<f32>(3*n,0.0),
+        original: if config.transfer.blend() > 0.0 { Vec.filled<f32>(3*n,0.0) } else { [] },
         mass: Vec.filled<f32>(3*n,0.0), occupied: Vec.filled<u8>(n,0),
         stencil: Vec.filled<f32>(2*n,0.0), active: Vec.filled<u32>(n,0),
         pcg: Projector.new()
@@ -159,8 +197,14 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
         s.stats = Residual {}
         return
     }
+    let use_flip = s.config.transfer.blend() > 0.0
     std.slice.fill(mut s.velocity,0.0)
-    std.slice.fill(mut s.original,0.0)
+    if use_flip {
+        if s.original.len() != s.velocity.len() { s.original = Vec.filled<f32>(s.velocity.len(),0.0) }
+        else { std.slice.fill(mut s.original,0.0) }
+    } else if !s.original.is_empty() {
+        s.original.clear()
+    }
     std.slice.fill(mut s.mass,0.0)
     std.slice.fill(mut s.occupied,0u8)
     if s.config.transfer.is_affine() {
@@ -177,19 +221,85 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     // the same units as the velocities deposited by the markers.
     for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
-    if s.config.viscosity > 0.0 { apply_viscosity(mut s,s.config.viscosity*dt/(g.h*g.h)) }
+    if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) { apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt) }
     s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
                 g.nx,g.slab,s.config.compression*g.h/dt)
+    if s.config.ghost_surface || s.config.surface_tension > 0.0 {
+        apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+    }
     let cells = s.active[..s.wet]
-    s.stats = s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
-                          s.config.relative_tolerance,s.config.absolute_tolerance)
+    s.stats = if s.config.preconditioner is .Multigrid {
+        s.pcg.solve_mg(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
+                       s.config.relative_tolerance,s.config.absolute_tolerance)
+    } else {
+        s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
+                    s.config.relative_tolerance,s.config.absolute_tolerance)
+    }
     project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
 }
 
 priv fn gather(mut particles: [Particle], v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
-    transport(mut particles,v,old,walls,g.nx,g.slab,1.0/g.h,dt,cfg.transfer.blend(),
-              cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag,cfg.restitution)
+    if cfg.advection is .Midpoint {
+        transport_midpoint(mut particles,v,old,walls,g.nx,g.slab,1.0/g.h,dt,cfg.transfer.blend(),
+                           cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag,cfg.restitution)
+    } else {
+        transport(mut particles,v,old,walls,g.nx,g.slab,1.0/g.h,dt,cfg.transfer.blend(),
+                  cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag,cfg.restitution)
+    }
+}
+
+/// Narrow-band helper: prune excess particles deeper than `band_cells` inside
+/// the bulk, keeping at most `keep_per_cell` markers per deep interior cell.
+/// Returns the number of particles removed. Resets APIC gradients if modified.
+@overflow(wrap)
+pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) -> u64 {
+    if s.particles.is_empty() || band_cells == 0 { return 0 }
+    let g = s.grid
+    let dist = Vec.filled<u32>(g.size, 0xffffu32)
+    let queue = Vec.with_capacity<u32>(g.size / 4)
+    let occ = Vec.filled<u8>(g.size, 0u8)
+    for p in s.particles { occ[g.cell(p.x, p.y, p.z)] = 1u8 }
+    for i in g.slab..g.size - g.slab {
+        if occ[i] == 0u8 && s.solid[i] == 0u8 {
+            dist[i] = 0u32
+            queue.push(i.to_u32())
+        }
+    }
+    let head = 0u64
+    let strides = [1u64, g.nx, g.slab]
+    while head < queue.len() {
+        let u = queue[head].to_u64()
+        head += 1
+        let d = dist[u]
+        if d.to_u64() >= band_cells { continue }
+        for st in strides {
+            for nb in [u - st, u + st] {
+                if nb < g.size && s.solid[nb] == 0u8 && dist[nb] > d + 1 {
+                    dist[nb] = d + 1
+                    queue.push(nb.to_u32())
+                }
+            }
+        }
+    }
+    let counts = Vec.filled<u32>(g.size, 0u32)
+    let write = 0u64
+    for i in 0..s.particles.len() {
+        let p = s.particles[i]
+        let cell = g.cell(p.x, p.y, p.z)
+        if dist[cell].to_u64() > band_cells {
+            if counts[cell].to_u64() >= keep_per_cell { continue }
+            counts[cell] += 1
+        }
+        s.particles[write] = p
+        write += 1
+    }
+    let removed = s.particles.len() - write
+    if removed > 0 {
+        s.particles.truncate(write)
+        s.reset_affine()
+    }
+    removed
 }
 
 /// Serial reference path. Pure apart from mutation of this solver.
@@ -215,12 +325,78 @@ priv fn gradients_parallel(points: [Particle], v: [f32], mut c: [f32], g: Grid) 
     }
 }
 
+priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
+    let g = s.grid
+    assert dt > 0.0 && std.f32.is_finite(dt)
+    assert s.config.viscosity >= 0.0 && std.f32.is_finite(s.config.viscosity)
+    assert s.config.wall_friction >= 0.0 && s.config.wall_friction <= 1.0
+    s.viscous_stats = Residual {}
+    s.time += dt.to_f64()
+    s.tick += 1
+    if !s.config.transfer.is_affine() || s.particles.is_empty() { s.reset_affine() }
+    if s.particles.is_empty() {
+        if s.wet > 0 {
+            std.slice.fill(mut s.velocity,0.0)
+            std.slice.fill(mut s.pressure,0.0)
+        }
+        s.wet = 0
+        s.stats = Residual {}
+        return
+    }
+    let use_flip = s.config.transfer.blend() > 0.0
+    std.slice.fill(mut s.velocity,0.0)
+    if use_flip {
+        if s.original.len() != s.velocity.len() { s.original = Vec.filled<f32>(s.velocity.len(),0.0) }
+        else { std.slice.fill(mut s.original,0.0) }
+    } else if !s.original.is_empty() {
+        s.original.clear()
+    }
+    std.slice.fill(mut s.mass,0.0)
+    std.slice.fill(mut s.occupied,0u8)
+    if s.config.transfer.is_affine() {
+        if s.gradients.len() > 9*s.particles.len() { s.gradients.truncate(9*s.particles.len()) }
+        while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
+        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
+    } else {
+        deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+    }
+
+    if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
+        faces_parallel(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,dt,s.config)
+    } else {
+        faces(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,dt,s.config)
+    }
+    for flux in s.imposed { s.velocity[flux.dof] = flux.speed }
+    for face in s.moving { s.velocity[face.dof] = face.speed }
+    complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
+    if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) { apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt) }
+    s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
+                g.nx,g.slab,s.config.compression*g.h/dt)
+    if s.config.ghost_surface || s.config.surface_tension > 0.0 {
+        apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+    }
+    let cells = s.active[..s.wet]
+    s.stats = if s.config.preconditioner is .Multigrid {
+        s.pcg.solve_mg(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
+                       s.config.relative_tolerance,s.config.absolute_tolerance)
+    } else {
+        s.pcg.solve_parallel(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
+                             s.config.relative_tolerance,s.config.absolute_tolerance)
+    }
+    if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
+        project_parallel(mut s.velocity,s.pressure,s.solid,g.nx,g.slab)
+    } else {
+        project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
+    }
+    free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
+}
+
 pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     if s.particles.len() < 16384 || std.tasks.Tasks.width() < 2 {
         s.step(dt)
         return
     }
-    solve_grid(mut s,dt)
+    solve_grid_parallel(mut s,dt)
     if s.config.transfer.is_affine() {
         gradients_parallel(s.particles,s.velocity,mut s.gradients.slice_mut(0,9*s.particles.len()),s.grid)
     }

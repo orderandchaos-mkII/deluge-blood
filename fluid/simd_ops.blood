@@ -1,0 +1,91 @@
+// Kernel: simd_ops vectorizes contiguous f32 vector updates and reductions with f32x4.
+// Reference: fluid/pressure.blood#solve_system
+// Test: fluid/field_tests.blood#SIMD vector helpers match scalar arithmetic across unaligned lengths
+namespace deluge
+
+@overflow(wrap)
+priv fn simd_comb_1(mut d: [f32], z: [f32], beta: f32, n: u64)
+requires n < d.len() && n < z.len() {
+    let vb = std.simd.f32x4.splat(beta)
+    let i = 1u64
+    while i + 3 <= n {
+        let vz = std.simd.f32x4.load_slice(z, i)
+        let vd = std.simd.f32x4.load_slice(d, i)
+        let res = std.simd.f32x4.add(vz, std.simd.f32x4.mul(vb, vd))
+        std.simd.f32x4.store_slice(res, mut d, i)
+        i += 4
+    }
+    while i <= n {
+        d[i] = z[i] + beta * d[i]
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn simd_max_abs_1(xs: [f32], n: u64) -> f32
+requires n < xs.len() {
+    let vmax = std.simd.f32x4.splat(0.0)
+    let i = 1u64
+    while i + 3 <= n {
+        let v = std.simd.f32x4.abs(std.simd.f32x4.load_slice(xs, i))
+        vmax = std.simd.f32x4.max(vmax, v)
+        i += 4
+    }
+    let peak = std.simd.f32x4.reduce_max(vmax)
+    while i <= n {
+        peak = std.num.max(peak, std.f32.abs(xs[i]))
+        i += 1
+    }
+    peak
+}
+
+@overflow(wrap)
+priv fn simd_add_inplace(mut dst: [f32], src: [f32])
+requires dst.len() == src.len() {
+    let n = dst.len()
+    let i = 0u64
+    while i + 4 <= n {
+        let a = std.simd.f32x4.load_slice(dst, i)
+        let b = std.simd.f32x4.load_slice(src, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.add(a, b), mut dst, i)
+        i += 4
+    }
+    while i < n {
+        dst[i] += src[i]
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn simd_mul_1(a: [f32], b: [f32], mut out: [f32], n: u64)
+requires n < a.len() && n < b.len() && n < out.len() {
+    let i = 1u64
+    while i + 3 <= n {
+        let va = std.simd.f32x4.load_slice(a, i)
+        let vb = std.simd.f32x4.load_slice(b, i)
+        std.simd.f32x4.store_slice(std.simd.f32x4.mul(va, vb), mut out, i)
+        i += 4
+    }
+    while i <= n {
+        out[i] = a[i] * b[i]
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn simd_lerp_slice(a: [f32], b: [f32], t: f32, mut out: [f32], n: u64)
+requires n <= a.len() && n <= b.len() && n <= out.len() {
+    let vt = std.simd.f32x4.splat(t)
+    let i = 0u64
+    while i + 4 <= n {
+        let va = std.simd.f32x4.load_slice(a, i)
+        let vb = std.simd.f32x4.load_slice(b, i)
+        let res = std.simd.f32x4.add(va, std.simd.f32x4.mul(std.simd.f32x4.sub(vb, va), vt))
+        std.simd.f32x4.store_slice(res, mut out, i)
+        i += 4
+    }
+    while i < n {
+        out[i] = std.f32.lerp(a[i], b[i], t)
+        i += 1
+    }
+}

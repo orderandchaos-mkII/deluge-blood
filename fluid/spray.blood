@@ -30,6 +30,7 @@ pub struct Droplet {
     pub id: u64
 }
 
+@derive(std.Json)
 pub struct SprayOptions {
     pub gravity: f32 = 9.81
     pub drag: f32 = 0.000204

@@ -1,0 +1,124 @@
+namespace optics
+
+test "BVH matches brute-force object intersection across 120 boxes and 200 rays" {
+    let lens = Lens.look_at(v3(0.0, -5.0, 2.0), v3(0.0, 0.0, 0.5), v3(0.0, 0.0, 1.0), 100.0, 16.0, 16.0)
+    let pr = Projection { lens, frame_width: 32.0, frame_height: 32.0 }
+    let linear_env = Environment { projection: pr, sky: ZERO }
+    let seed = 557u64
+    for i in 0..120u64 {
+        seed = deluge.advance(seed)
+        let cx = (deluge.uniform(seed) - 0.5) * 6.0
+        seed = deluge.advance(seed)
+        let cy = (deluge.uniform(seed) - 0.5) * 6.0
+        seed = deluge.advance(seed)
+        let cz = deluge.uniform(seed) * 3.0
+        seed = deluge.advance(seed)
+        let s = 0.1 + 0.35 * deluge.uniform(seed)
+        linear_env.objects.push(block(deluge.bounds(cx, cy, cz, s, s, s), v3(0.2 + 0.005 * i.to_f32(), 0.4, 0.7)))
+    }
+    let bvh_env = Environment {
+        projection: linear_env.projection.clone(), sky: ZERO, objects: linear_env.objects.clone()
+    }
+    bvh_env.build_bvh()
+    assert !bvh_env.bvh.is_empty()
+    for r_i in 0..200u64 {
+        seed = deluge.advance(seed)
+        let ox = (deluge.uniform(seed) - 0.5) * 8.0
+        seed = deluge.advance(seed)
+        let oy = -6.0 + deluge.uniform(seed) * 2.0
+        seed = deluge.advance(seed)
+        let oz = deluge.uniform(seed) * 3.0
+        seed = deluge.advance(seed)
+        let dx = (deluge.uniform(seed) - 0.5) * 2.0
+        seed = deluge.advance(seed)
+        let dy = 0.5 + deluge.uniform(seed) * 2.0
+        seed = deluge.advance(seed)
+        let dz = (deluge.uniform(seed) - 0.5) * 1.2
+        let r = ray(v3(ox, oy, oz), v3(dx, dy, dz).unit())
+        let a = linear_env.look(r, true)
+        let b = bvh_env.look(r, true)
+        assert a.id == b.id && std.f32.abs(a.t - b.t) < 0.000001
+    }
+}
+
+test "filmic tonemappers preserve monotonicity, compress HDR highlights, and match parallel develop" {
+    let hdr = Vec.new<f32>()
+    for i in 0..64u64 {
+        let v = i.to_f32() * 0.25
+        hdr.push(v)
+        hdr.push(v * 0.6)
+        hdr.push(v * 0.2)
+    }
+    let modes: [ToneMap; 4] = [.Clamp, .Reinhard, .Aces, .AgX]
+    for mode in modes {
+        let a = develop_with(hdr, 8, 8, mode)
+        provide { std.tasks.PoolTasks } {
+            let b = develop_with_parallel(hdr, 8, 8, mode)
+            assert a.pixels == b.pixels
+        }
+        // Dark pixel stays darker than bright highlight pixel.
+        assert a.pixels[0] <= a.pixels[a.pixels.len() - 3]
+    }
+    // Filmic curves distinguish HDR radiance 1.0 vs 8.0 where Clamp saturates both.
+    let m1 = tonemap_rgb(v3(1.0, 1.0, 1.0), .AgX)
+    let m8 = tonemap_rgb(v3(8.0, 8.0, 8.0), .AgX)
+    assert m8.x > m1.x && m8.x <= 1.0
+    let a1 = tonemap_rgb(v3(1.0, 1.0, 1.0), .Aces)
+    let a8 = tonemap_rgb(v3(8.0, 8.0, 8.0), .Aces)
+    assert a8.x > a1.x && a8.x <= 1.0
+}
+
+test "16-bit PNG and HDR PFM export valid headers and lossless float payloads" {
+    let hdr = [0.0f32, 0.5, 1.0, 4.0, 2.0, 0.25]
+    let img16 = develop_16(hdr, 2, 1, .Aces)
+    let png16 = img16.png()
+    // Valid PNG magic + IHDR bit depth 16 at byte offset 24.
+    assert png16.len() > 45 && png16[0] == 137u8 && png16[24] == 16u8
+    let pfm = encode_pfm(hdr, 2, 1)
+    assert pfm[0] == 80u8 && pfm[1] == 70u8
+    assert pfm.len() == 12 + 6 * 4
+    let r0 = std.f32.from_bits(std.bytes.load_u32_le(pfm, 12 + 12))
+    assert r0 == 4.0
+}
+
+test "equirectangular SkyMap, arbitrary Irradiance directions, and direct Card lighting work" {
+    let sky = SkyMap { width: 4, height: 2, pixels: [
+        v3(0.1, 0.2, 0.9), v3(0.1, 0.2, 0.9), v3(0.1, 0.2, 0.9), v3(0.1, 0.2, 0.9),
+        v3(0.8, 0.4, 0.1), v3(0.8, 0.4, 0.1), v3(0.8, 0.4, 0.1), v3(0.8, 0.4, 0.1),
+    ] }
+    let up_col = sky.sample(v3(0.0, 0.0, 1.0))
+    let down_col = sky.sample(v3(0.0, 0.0, -1.0))
+    assert up_col.z > down_col.z && down_col.x > up_col.x
+
+    let lens = Lens.look_at(v3(0.0, -2.0, 1.0), v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 100.0, 16.0, 16.0)
+    let env = Environment {
+        projection: Projection { lens, frame_width: 32.0, frame_height: 32.0 },
+        sky: v3(0.05, 0.05, 0.05), sky_map: .Some(sky), direct_cards: true
+    }
+    env.objects.push(block(deluge.bounds(0.0, 0.0, -0.5, 4.0, 4.0, 1.0), ONE))
+    env.cards.push(card(v3(0.0, 0.0, 2.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(4.0, 2.0, 1.0), 0.2))
+    let miss = env.look(ray(v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 1.0)), true)
+    assert miss.id == 0 && miss.color.z > 0.5
+    let hit = env.look(ray(v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0)), true)
+    assert hit.id == 1 && hit.color.x > hit.color.z
+
+    let f = deluge.Field { nx: 12, ny: 12, nz: 12, plane: 144, x0: 0.0, y0: 0.0, z0: 0.0, dx: 0.05, iso: 0.45,
+        density: Vec.filled<f32>(1728, 1.0), support: [] }
+    let irr = Irradiance.from_directions(f, 0.2, 3.0, [(v3(1.0, 0.0, 1.0).unit(), 1.5)])
+    let near_light = illumination(irr, v3(0.5, 0.3, 0.5))
+    let deep = illumination(irr, v3(0.1, 0.3, 0.1))
+    assert near_light > deep && deep >= 0.2
+}
+
+test "Instance.from_quat intersects 3D quaternion-rotated rigid pieces accurately" {
+    // 90-degree rotation around X maps local +Y to world +Z and local +Z to world -Y.
+    let s = std.f32.sqrt(0.5)
+    let q = deluge.Quat { w: s, x: s, y: 0.0, z: 0.0 }
+    let inst = Instance.from_quat(v3(0.0, 0.0, 1.0), q)
+    // Elongated bar along local Y (half = 0.05 x 0.40 x 0.05) -> after rotX(90) extends along world Z [0.6, 1.4].
+    inst.add(Piece { center: ZERO, half: v3(0.05, 0.40, 0.05), radius: 0.01, colour: v3(0.8, 0.4, 0.2) })
+    let hit_z = inst.closest(ray(v3(0.0, -2.0, 1.30), v3(0.0, 1.0, 0.0)), 10.0)
+    assert hit_z.id != 0 && hit_z.t > 1.9 && hit_z.t < 2.05
+    let miss_y = inst.closest(ray(v3(0.0, -2.0, 1.0), v3(0.3, 1.0, 0.0).unit()), 10.0)
+    assert miss_y.id == 0
+}

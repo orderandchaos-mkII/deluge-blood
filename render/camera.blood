@@ -2,7 +2,7 @@ namespace optics
 
 /// Shifted pinhole in world space. Intrinsics use the projection's pixel
 /// units. The image v coordinate increases down, opposite to the up vector.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Lens {
     pub eye: V3
     pub forward: V3 = V3 { x:0.0,y:1.0,z:0.0 }
@@ -37,7 +37,7 @@ pub fn Lens.pinhole(cam: Lens,u: f32,v: f32) -> Ray {
     ray(cam.eye,d.unit())
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Exposure {
     pub width: u64 = 1280
     pub height: u64 = 720
@@ -54,60 +54,83 @@ pub struct Exposure {
     pub min_samples: u64 = 8
 }
 
-@inline(always)
-priv fn fract(x: f32) -> f32 { x-std.f32.floor(x) }
+@derive(Copy)
+priv struct TileRect {
+    x0: u64
+    y0: u64
+    x1: u64
+    y1: u64
+}
 
+@inline(always)
+@overflow(wrap)
+priv fn trace_pixel<T: Texture>(viewer: View, index: SprayIndex, settings: Exposure, cam: Lens, scale: f32, dy: f32, has_dof: bool, px: u64, py: u64, shader: T) -> V3 {
+    let i = py * settings.width + px
+    let x = px.to_f32()
+    let y = py.to_f32()
+    let pixel_size = settings.pixel_filter
+    let state = deluge.advance(1+settings.seed+1097*i+37*i%189761)
+    state = deluge.advance(deluge.advance(state))
+    let jx = random(mut state)
+    let jy = random(mut state)
+    let sum = ZERO
+    let mean = ZERO
+    let deviations = ZERO
+    let count = settings.samples
+    for sample in 0..settings.samples {
+        // Randomly shifted low discrepancy sequence over the pixel.
+        let rx = std.f32.fract(jx+0.754877666*sample.to_f32())-0.5
+        let ry = std.f32.fract(jy+0.569840291*sample.to_f32())-0.5
+        let u = ((x+0.5+rx*pixel_size)*scale-cam.cx)/cam.focal
+        let v = (cam.cy-(y+0.5+ry*pixel_size)*dy)/cam.focal
+        let primary = if has_dof {
+            let angle = 6.2831853*random(mut state)
+            let radius = settings.aperture_radius*std.f32.sqrt(random(mut state))
+            let (sa,ca) = std.f32.sin_cos(angle)
+            let aperture = cam.right.scale(radius*ca).mad(cam.up,radius*sa)
+            let aim = cam.forward.mad(cam.right,u).mad(cam.up,v).mad(aperture,-1.0/settings.focus).unit()
+            ray(cam.eye.add(aperture),aim)
+        } else {
+            // Keep the exact RNG stream for glossy normals without running trig/sqrt.
+            state = deluge.advance(deluge.advance(state))
+            let aim = cam.forward.mad(cam.right,u).mad(cam.up,v).unit()
+            ray(cam.eye,aim)
+        }
+        let time = (std.f32.fract(jx+jy+0.438579f32*sample.to_f32())-0.5)*settings.shutter
+        let bead = nearest_bead(index,viewer.drops,px,py,primary,time)
+        let colour = radiance(viewer,primary,bead,mut state,shader)
+        sum = sum.add(colour)
+        if settings.noise_limit > 0.0 {
+            let n = sample+1
+            let residual = colour.sub(mean)
+            mean = mean.mad(residual,1.0/n.to_f32())
+            deviations = deviations.add(residual.hadamard(colour.sub(mean)))
+            if n >= settings.min_samples && n%4 == 0 {
+                let limit = settings.noise_limit*settings.noise_limit*n.to_f32()*(n-1).to_f32()
+                if deviations.max()*settings.gain*settings.gain <= limit {
+                    count = n
+                    break
+                }
+            }
+        }
+    }
+    let weight = settings.gain/count.to_f32()
+    sum.scale(weight)
+}
+
+@overflow(wrap)
 priv fn draw_rows<T: Texture>(viewer: View, index: SprayIndex, settings: Exposure, first: u64, mut result: [f32],shader: T) {
     let cam = viewer.scene.projection.lens
     let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
     let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
-    let pixel_size = settings.pixel_filter
+    let has_dof = settings.aperture_radius > 0.0
     for offset in 0..result.len()/3 {
         let i = offset+first
-        let x = (i%settings.width).to_f32()
-        let y = (i/settings.width).to_f32()
-        let state = deluge.advance(1+settings.seed+1097*i+37*i%189761)
-        state = deluge.advance(deluge.advance(state))
-        let jx = random(mut state)
-        let jy = random(mut state)
-        let sum = ZERO
-        let mean = ZERO
-        let deviations = ZERO
-        let count = settings.samples
-        for sample in 0..settings.samples {
-            // Randomly shifted low discrepancy sequence over the pixel.
-            let rx = fract(jx+0.754877666*sample.to_f32())-0.5
-            let ry = fract(jy+0.569840291*sample.to_f32())-0.5
-            let u = ((x+0.5+rx*pixel_size)*scale-cam.cx)/cam.focal
-            let v = (cam.cy-(y+0.5+ry*pixel_size)*dy)/cam.focal
-            let angle = 6.2831853*random(mut state)
-            let radius = settings.aperture_radius*std.f32.sqrt(random(mut state))
-            let aperture = cam.right.scale(radius*std.f32.cos(angle)).mad(cam.up,radius*std.f32.sin(angle))
-            let aim = cam.forward.mad(cam.right,u).mad(cam.up,v).mad(aperture,-1.0/settings.focus).unit()
-            let primary = ray(cam.eye.add(aperture),aim)
-            let time = (fract(jx+jy+0.438579f32*sample.to_f32())-0.5)*settings.shutter
-            let bead = nearest_bead(index,viewer.drops,i%settings.width,i/settings.width,primary,time)
-            let colour = radiance(viewer,primary,bead,mut state,shader)
-            sum = sum.add(colour)
-            if settings.noise_limit > 0.0 {
-                let n = sample+1
-                let residual = colour.sub(mean)
-                mean = mean.mad(residual,1.0/n.to_f32())
-                deviations = deviations.add(residual.hadamard(colour.sub(mean)))
-                if n >= settings.min_samples && n%4 == 0 {
-                    let limit = settings.noise_limit*settings.noise_limit*n.to_f32()*(n-1).to_f32()
-                    if deviations.max()*settings.gain*settings.gain <= limit {
-                        count = n
-                        break
-                    }
-                }
-            }
-        }
-        let weight = settings.gain/count.to_f32()
+        let rgb = trace_pixel(viewer,index,settings,cam,scale,dy,has_dof,i%settings.width,i/settings.width,shader)
         let n = offset*3
-        result[n] = sum.x*weight
-        result[n+1] = sum.y*weight
-        result[n+2] = sum.z*weight
+        result[n] = rgb.x
+        result[n+1] = rgb.y
+        result[n+2] = rgb.z
     }
 }
 
@@ -115,13 +138,60 @@ pub fn View.expose(viewer: View,settings: Exposure) -> Vec<f32> needs { std.task
     viewer.expose_with(settings,SolidColour {})
 }
 
+/// Work-stealing 16×16 tile scheduler. Balances liquid-heavy and sky regions
+/// across workers, preserves spatial cache locality in the volume hierarchy,
+/// responds to structured task cancellation, and matches serial samples bit-for-bit.
+@overflow(wrap)
 pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Exposure,shader: T) -> Vec<f32> needs { std.tasks.Tasks } {
     assert settings.valid() && viewer.valid()
+    if std.tasks.Tasks.width() < 2 || settings.width*settings.height < 4096 {
+        return viewer.expose_serial_with(settings,shader)
+    }
     let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
+    let tile_size = 16u64
+    let tx_count = (settings.width+tile_size-1)/tile_size
+    let ty_count = (settings.height+tile_size-1)/tile_size
+    let tiles = Vec.with_capacity<TileRect>(tx_count*ty_count)
+    for ty in 0..ty_count {
+        let y0 = ty*tile_size
+        let y1 = std.num.min(y0+tile_size,settings.height)
+        for tx in 0..tx_count {
+            let x0 = tx*tile_size
+            let x1 = std.num.min(x0+tile_size,settings.width)
+            tiles.push(TileRect { x0,y0,x1,y1 })
+        }
+    }
+    let cam = viewer.scene.projection.lens
+    let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
+    let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
+    let has_dof = settings.aperture_radius > 0.0
+    let rendered = std.tasks.par_map_dynamic(tiles,1) { tile =>
+        let w = tile.x1-tile.x0
+        let h = tile.y1-tile.y0
+        let buf = Vec.filled<f32>(3*w*h,0.0)
+        if std.tasks.scope_cancelled() { return buf }
+        for y in tile.y0..tile.y1 {
+            let row_off = (y-tile.y0)*w
+            for x in tile.x0..tile.x1 {
+                let rgb = trace_pixel(viewer,drops,settings,cam,scale,dy,has_dof,x,y,shader)
+                let p = 3*(row_off+(x-tile.x0))
+                buf[p] = rgb.x
+                buf[p+1] = rgb.y
+                buf[p+2] = rgb.z
+            }
+        }
+        buf
+    }
     let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)
-    let size = settings.width*2
-    std.tasks.par_for_chunks_mut(mut out,3*size) { index,mut tile =>
-        draw_rows(viewer,drops,settings,index*size,mut tile,shader)
+    for idx in 0..tiles.len() {
+        let tile = tiles[idx]
+        let w = tile.x1-tile.x0
+        let src = rendered[idx].view_of()
+        for y in tile.y0..tile.y1 {
+            let src_off = 3*(y-tile.y0)*w
+            let dst_off = 3*(y*settings.width+tile.x0)
+            std.slice.copy_from(mut out.slice_mut(dst_off,dst_off+3*w),src[src_off..src_off+3*w])
+        }
     }
     out
 }
@@ -159,12 +229,31 @@ pub fn View.expose_serial_with<T: Texture>(viewer: View,settings: Exposure,shade
     out
 }
 
+@overflow(wrap)
 pub fn develop(linear: [f32],width: u64,height: u64) -> Image {
     assert linear.len() == width*height*3
     let pixels = Vec.filled<u8>(linear.len(),0)
     for i in 0..linear.len() {
         let a = linear_to_srgb(saturate(linear[i]))
         pixels[i] = (255.0*saturate(a)+0.5).to_u8()
+    }
+    Image { width,height,channels:3,pixels }
+}
+
+@overflow(wrap)
+pub fn develop_parallel(linear: [f32],width: u64,height: u64) -> Image needs { std.tasks.Tasks } {
+    assert linear.len() == width*height*3
+    if std.tasks.Tasks.width() < 2 || linear.len() < 49152 {
+        return develop(linear,width,height)
+    }
+    let pixels = Vec.filled<u8>(linear.len(),0)
+    let chunk = width*3*4
+    std.tasks.par_for_chunks_mut(mut pixels,chunk) { idx,mut dst =>
+        let start = idx*chunk
+        for i in 0..dst.len() {
+            let a = linear_to_srgb(saturate(linear[start+i]))
+            dst[i] = (255.0*saturate(a)+0.5).to_u8()
+        }
     }
     Image { width,height,channels:3,pixels }
 }

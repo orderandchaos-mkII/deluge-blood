@@ -1,0 +1,225 @@
+namespace deluge
+
+priv fn tape_f32(mut t: std.Tape, lo: f32, hi: f32) -> f32 {
+    let raw = t.uint_span(0u64, 65535u64)
+    lo + (hi - lo) * (raw.to_f32() / 65535.0)
+}
+
+test "verify property: Grid center and cell round-trip across random dimensions" {
+    verify.property(verify.TrialOptions { seed: 101, trials: 120, name: "grid_roundtrip" }) { mut t =>
+        let h = tape_f32(mut t, 0.02, 0.25)
+        let nx_c = t.uint_span(2u64, 8u64)
+        let ny_c = t.uint_span(2u64, 8u64)
+        let nz_c = t.uint_span(2u64, 8u64)
+        let g = Grid.new(nx_c.to_f32() * h, ny_c.to_f32() * h, nz_c.to_f32() * h, h)
+        let i = t.uint_span(2u64, g.nx - 3)
+        let j = t.uint_span(2u64, g.ny - 3)
+        let k = t.uint_span(2u64, g.nz - 3)
+        let idx = i + j * g.nx + k * g.slab
+        let (cx, cy, cz) = g.center(idx)
+        g.cell(cx, cy, cz) == idx
+    }
+}
+
+test "verify property: DLG1 and DLG2 zstd codecs round-trip within half quantization step" {
+    verify.property(verify.TrialOptions { seed: 202, trials: 80, name: "frame_codec_rt" }) { mut t =>
+        let g = Grid.new(1.0, 1.0, 1.0, 0.1)
+        let sim = Solver.new(g, 16, Options {})
+        let count = t.uint_span(0u64, 12u64)
+        for _ in 0..count {
+            let x = tape_f32(mut t, -0.45, 0.45)
+            let y = tape_f32(mut t, 0.05, 0.95)
+            let z = tape_f32(mut t, 0.05, 0.95)
+            sim.add(x, y, z, 0.0, 0.0, 0.0)
+        }
+        let fnum = t.uint_span(0u64, 1000u64)
+        let raw = pack_frame(sim, fnum)
+        let zstd = pack_frame_zstd(sim, fnum)
+        let .Ok(a) = try unpack_frame(raw) else { return false }
+        let .Ok(b) = try unpack_frame(zstd) else { return false }
+        if a.number != fnum || b.number != fnum || a.xyz.len() != 3 * count || b.xyz.len() != 3 * count {
+            return false
+        }
+        for i in 0..a.xyz.len() {
+            if std.f32.to_bits(a.xyz[i]) != std.f32.to_bits(b.xyz[i]) { return false }
+        }
+        let tol = 1.0 / 65535.0
+        for p_i in 0..count {
+            let p = sim.particles[p_i]
+            if std.f32.abs(a.xyz[3 * p_i] - p.x) > tol { return false }
+            if std.f32.abs(a.xyz[3 * p_i + 1] - p.y) > tol { return false }
+            if std.f32.abs(a.xyz[3 * p_i + 2] - p.z) > tol { return false }
+        }
+        true
+    }
+}
+
+test "verify property: unpack_frame and unpack_wet never trap on arbitrary bytes" {
+    verify.property(verify.TrialOptions { seed: 303, trials: 150, name: "codec_fuzz_safety" }) { mut t =>
+        let len = t.uint_span(0u64, 80u64)
+        let buf = Vec.with_capacity<u8>(len)
+        for _ in 0..len { buf.push(t.uint_span(0u64, 255u64).to_u8()) }
+        let _ = try unpack_frame(buf)
+        let _ = try unpack_wet(buf)
+        true
+    }
+}
+
+test "verify compare: SIMD vector ops match scalar reference across arbitrary lengths" {
+    verify.compare(
+        verify.TrialOptions { seed: 404, trials: 100, name: "simd_comb_diff" },
+        { mut t =>
+            let n = t.uint_span(1u64, 23u64)
+            let out = Vec.with_capacity<u32>(2 * (n + 1) + 1)
+            out.push(std.f32.to_bits(tape_f32(mut t, -2.0, 2.0)))
+            for _ in 0..2 * (n + 1) {
+                out.push(std.f32.to_bits(tape_f32(mut t, -10.0, 10.0)))
+            }
+            out
+        },
+        { inp =>
+            let n = (inp.len() - 1) / 2 - 1
+            let beta = std.f32.from_bits(inp[0])
+            let d = Vec.filled<f32>(n + 1, 0.0)
+            let z = Vec.filled<f32>(n + 1, 0.0)
+            for i in 0..=n {
+                d[i] = std.f32.from_bits(inp[1 + i])
+                z[i] = std.f32.from_bits(inp[2 + n + i])
+            }
+            simd_comb_1(mut d, z, beta, n)
+            let bits = Vec.with_capacity<u32>(n)
+            for i in 1..=n { bits.push(std.f32.to_bits(d[i])) }
+            bits
+        },
+        { inp =>
+            let n = (inp.len() - 1) / 2 - 1
+            let beta = std.f32.from_bits(inp[0])
+            let bits = Vec.with_capacity<u32>(n)
+            for i in 1..=n {
+                let d = std.f32.from_bits(inp[1 + i])
+                let z = std.f32.from_bits(inp[2 + n + i])
+                bits.push(std.f32.to_bits(z + beta * d))
+            }
+            bits
+        },
+    )
+}
+
+// Finite-state model checking of Solver.prescribe / clear_boundary slot table.
+@derive(Copy, Eq, Hash)
+priv struct BoundaryState {
+    mask: u8
+    count: u8
+}
+
+@derive(Copy, Eq)
+priv enum BoundaryAct {
+    Set(u8)
+    Clear
+}
+
+@derive(Copy)
+priv struct BoundaryModel {}
+
+impl verify.Model<BoundaryState, BoundaryAct> for BoundaryModel {
+    fn init(_m: BoundaryModel, mut out: Vec<BoundaryState>) {
+        out.push(BoundaryState { mask: 0u8, count: 0u8 })
+    }
+    fn actions(_m: BoundaryModel, _s: BoundaryState, mut out: Vec<BoundaryAct>) {
+        for slot in 0..4u8 { out.push(.Set(slot)) }
+        out.push(.Clear)
+    }
+    fn step(_m: BoundaryModel, s: BoundaryState, a: BoundaryAct) -> Option<BoundaryState> {
+        let g = Grid.new(0.4, 0.4, 0.4, 0.1)
+        let sim = Solver.new(g, 0, Options {})
+        for bit in 0..4u8 {
+            if (s.mask & (1u8 << bit)) != 0u8 {
+                sim.prescribe(.MinX, (bit % 2).to_u64(), (bit / 2).to_u64(), 1.0)
+            }
+        }
+        match a {
+            .Set(slot) => {
+                sim.prescribe(.MinX, (slot % 2).to_u64(), (slot / 2).to_u64(), 2.5)
+                .Some(BoundaryState { mask: s.mask | (1u8 << slot), count: sim.imposed.len().to_u8() })
+            },
+            .Clear => {
+                sim.clear_boundary()
+                .Some(BoundaryState { mask: 0u8, count: sim.imposed.len().to_u8() })
+            },
+        }
+    }
+    fn check(_m: BoundaryModel, s: BoundaryState, mut broken: Vec<verify.FailureId>) {
+        let pop = 0u8
+        for bit in 0..4u8 { if (s.mask & (1u8 << bit)) != 0u8 { pop += 1u8 } }
+        if s.count != pop {
+            broken.push(verify.FailureId.invariant("prescribe", .Custom("slot_count_mismatch")))
+        }
+    }
+}
+
+test "verify model: exhaustive exploration proves boundary slot table never duplicates or leaks" {
+    let sp = verify.spec<BoundaryModel, BoundaryState, BoundaryAct>(BoundaryModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "boundary_slots" })
+    assert space.is_exhausted() && space.states_len() == 16
+}
+
+// Finite-state model checking of multi-body place_pivots around a static solid peg.
+@derive(Copy, Eq, Hash)
+priv struct PivotState {
+    a0: u8
+    a1: u8
+    peg_intact: bool
+}
+
+@derive(Copy, Eq)
+priv enum PivotAct {
+    Turn0(u8)
+    Turn1(u8)
+}
+
+@derive(Copy)
+priv struct PivotModel {}
+
+impl verify.Model<PivotState, PivotAct> for PivotModel {
+    fn init(_m: PivotModel, mut out: Vec<PivotState>) {
+        out.push(PivotState { a0: 0u8, a1: 2u8, peg_intact: true })
+    }
+    fn actions(_m: PivotModel, _s: PivotState, mut out: Vec<PivotAct>) {
+        for q in 0..4u8 {
+            out.push(.Turn0(q))
+            out.push(.Turn1(q))
+        }
+    }
+    fn step(_m: PivotModel, s: PivotState, a: PivotAct) -> Option<PivotState> {
+        let next0 = match a { .Turn0(q) => q, _ => s.a0 }
+        let next1 = match a { .Turn1(q) => q, _ => s.a1 }
+        if next0 == next1 { return .None }
+        let g = Grid.new(1.2, 1.2, 0.6, 0.1)
+        let sim = Solver.new(g, 0, Options {})
+        let peg = g.cell(0.0, 0.6, 0.3)
+        sim.solid[peg] = 1
+        let p0 = Pivot.new(0.0, 0.6, 1.0)
+        p0.pieces.push(bounds(0.3, 0.6, 0.3, 0.18, 0.18, 0.18))
+        p0.angle = s.a0.to_f32() * 1.5707963
+        let p1 = Pivot.new(0.0, 0.6, 1.0)
+        p1.pieces.push(bounds(0.3, 0.6, 0.3, 0.18, 0.18, 0.18))
+        p1.angle = s.a1.to_f32() * 1.5707963
+        let bodies = [p0, p1]
+        place_pivots(mut bodies, mut sim)
+        bodies[0].angle = next0.to_f32() * 1.5707963
+        bodies[1].angle = next1.to_f32() * 1.5707963
+        place_pivots(mut bodies, mut sim)
+        .Some(PivotState { a0: next0, a1: next1, peg_intact: sim.solid[peg] == 1 })
+    }
+    fn check(_m: PivotModel, s: PivotState, mut broken: Vec<verify.FailureId>) {
+        if !s.peg_intact {
+            broken.push(verify.FailureId.invariant("place_pivots", .Custom("static_peg_erased")))
+        }
+    }
+}
+
+test "verify model: exhaustive exploration proves place_pivots preserves static obstacles" {
+    let sp = verify.spec<PivotModel, PivotState, PivotAct>(PivotModel {})
+    let space = sp.explore(verify.ExploreOptions { name: "pivot_masks" })
+    assert space.is_exhausted() && space.states_len() == 12
+}

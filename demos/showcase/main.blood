@@ -1,0 +1,608 @@
+// Showcase reel generator exercising Deluge + Optics 0.2 upgrades:
+//   rigid    - 6-DOF RigidBody splash + Multigrid + RK2 Midpoint + Sunset SkyMap + AgX
+//   rheology - Split-screen Carreau shear-thinning vs Bingham yield-stress over BVH stairs
+//   tension  - Surface-tension capillary crown & droplet breakup + studio SkyMap + ACES
+//   hdr      - HDR sunset breakwater wave + live Tonemap wipe (Clamp/Reinhard/ACES/AgX) + 16-bit PNG & PFM
+//   hero     - Fast 1-frame hero preview of all 4 scenes for framing/lighting inspection
+namespace showcase
+
+priv fn extract_xyz(sim: deluge.Solver, mut out: Vec<f32>) {
+    out.clear()
+    let n = sim.particles.len()
+    if out.cap() < 3 * n { out.reserve(3 * n - out.cap()) }
+    for i in 0..n {
+        let p = sim.particles[i]
+        out.push(p.x)
+        out.push(p.y)
+        out.push(p.z)
+    }
+}
+
+priv fn save_png(path: str, img: optics.Image, mut scratch: optics.PngScratch, mut buf: Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    optics.png_encode_into(img.pixels, img.width, img.height, img.channels, mut scratch, mut buf)
+    std.sys.Fs.write_atomic(path, buf)?
+}
+
+priv fn build_view(settings: optics.RenderSettings, mut ws: deluge.SurfaceWorkspace,
+                   xyz: [f32], h: f32, liquid: optics.Liquid, move scene: optics.Environment) -> optics.View
+    needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    settings.prepare_into(mut ws, xyz, h, liquid, move scene, [])?
+}
+
+priv fn step_until(mut sim: deluge.Solver, target_time: f64, max_dt: f32) needs { std.tasks.Tasks } {
+    while sim.time + 1.0e-7 < target_time {
+        let rem = (target_time - sim.time).to_f32()
+        let bound = sim.step_bound(sim.speed(), 0.72)
+        let dt = std.num.min(rem, std.num.min(max_dt, bound))
+        if dt <= 1.0e-7 { break }
+        sim.step_parallel(dt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 1: 6-DOF RigidBody Buoy Splash (Multigrid + RK2 Midpoint + SkyMap + AgX)
+// ---------------------------------------------------------------------------
+
+priv fn clamp_body_tank(mut b: deluge.RigidBody, g: deluge.Grid) {
+    let margin = 0.14f32
+    let half_x = (g.nx - 4).to_f32() * g.h * 0.5 - margin
+    let max_y = (g.ny - 4).to_f32() * g.h - margin
+    let max_z = (g.nz - 4).to_f32() * g.h - margin
+    if b.position[0] < -half_x { b.position[0] = -half_x; if b.velocity[0] < 0.0 { b.velocity[0] *= -0.35 } }
+    if b.position[0] > half_x { b.position[0] = half_x; if b.velocity[0] > 0.0 { b.velocity[0] *= -0.35 } }
+    if b.position[1] < margin { b.position[1] = margin; if b.velocity[1] < 0.0 { b.velocity[1] *= -0.35 } }
+    if b.position[1] > max_y { b.position[1] = max_y; if b.velocity[1] > 0.0 { b.velocity[1] *= -0.35 } }
+    if b.position[2] < 0.10 { b.position[2] = 0.10; if b.velocity[2] < 0.0 { b.velocity[2] *= -0.30 } }
+    if b.position[2] > max_z { b.position[2] = max_z; if b.velocity[2] > 0.0 { b.velocity[2] *= -0.30 } }
+    // Keep angular speed physically bounded under impulsive splashes.
+    for a in 0..3u64 {
+        b.omega[a] = deluge.cap(b.omega[a], -7.5, 7.5)
+    }
+}
+
+priv fn rigid_scene(body: deluge.RigidBody, sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = -0.32 + 0.44 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let eye = optics.v3(1.66 * sn + 0.06, 0.40 - 1.66 * cs, 0.68 - 0.06 * progress)
+    let target = optics.v3(0.02, 0.40, 0.18)
+    let focal = w.to_f32() * 1.12
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), focal, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.18, 0.24, 0.36),
+        sky_map: .Some(sky.clone()),
+        direct_cards: false,
+    }
+    let floor = optics.block(deluge.bounds(0.0, 0.40, -0.05, 16.0, 16.0, 0.10), optics.rgb8(168, 178, 188))
+    floor.reflection = 0.16
+    floor.pattern = 1
+    env.objects.push(floor)
+    // Low architectural basin curb framing the water volume cleanly.
+    let back_curb = optics.block(deluge.bounds(0.0, 0.85, 0.06, 1.36, 0.10, 0.12), optics.rgb8(122, 130, 140))
+    back_curb.pattern = 4
+    env.objects.push(back_curb)
+    let left_curb = optics.block(deluge.bounds(-0.66, 0.40, 0.06, 0.12, 0.86, 0.12), optics.rgb8(122, 130, 140))
+    left_curb.pattern = 4
+    env.objects.push(left_curb)
+    let right_curb = optics.block(deluge.bounds(0.66, 0.40, 0.06, 0.12, 0.86, 0.12), optics.rgb8(122, 130, 140))
+    right_curb.pattern = 4
+    env.objects.push(right_curb)
+    env.build_bvh()
+
+    // Studio reflection cards complementing the coastal HDR sunset sky.
+    env.cards.push(optics.card(optics.v3(-0.95, 0.85, 0.88), optics.v3(0.0, 0.85, 0.0), optics.v3(0.28, 0.0, 0.34), optics.v3(4.0, 2.5, 1.3), 0.25))
+    env.cards.push(optics.card(optics.v3(0.90, 0.70, 0.72), optics.v3(-0.14, 0.0, 0.10), optics.v3(0.0, 0.80, 0.0), optics.v3(1.5, 2.0, 2.8), 0.20))
+
+    // Render the 6-DOF rigid buoy in exact lockstep with `body.position` & `body.orientation`.
+    let inst = optics.Instance.from_quat(optics.v3(body.position[0], body.position[1], body.position[2]), body.orientation)
+    inst.key = optics.v3(-0.55, 0.45, 0.72).unit()
+    inst.ambient = 0.34
+    // Main warm teak crate body.
+    inst.add(optics.Piece {
+        center: optics.ZERO,
+        half: optics.v3(0.130, 0.110, 0.080),
+        radius: 0.015,
+        colour: optics.rgb8(204, 122, 54),
+        pattern: 2,
+    })
+    // Cross-band brushed brass trim so roll/pitch/yaw orientation reads vividly.
+    inst.add(optics.Piece {
+        center: optics.v3(0.0, 0.0, 0.0),
+        half: optics.v3(0.137, 0.024, 0.086),
+        radius: 0.006,
+        colour: optics.rgb8(242, 196, 86),
+        pattern: 3,
+    })
+    inst.add(optics.Piece {
+        center: optics.v3(0.0, 0.0, 0.0),
+        half: optics.v3(0.024, 0.118, 0.086),
+        radius: 0.006,
+        colour: optics.rgb8(242, 196, 86),
+        pattern: 3,
+    })
+    env.instances.push(inst)
+    env
+}
+
+priv fn run_rigid(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let grid = deluge.Grid.new(1.20, 0.80, 0.64, 0.015)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 311, jitter: 0.72 },
+        ghost_surface: true,
+        viscosity: 0.00002,
+        relative_tolerance: 0.0005,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.20), opt)
+    // Calm basin pool + incoming surge column on the left.
+    sim.fill(deluge.bounds(0.0, 0.40, 0.09, 1.14, 0.74, 0.15), 0.0, 0.0, 0.0)
+    sim.fill(deluge.bounds(-0.46, 0.40, 0.275, 0.22, 0.74, 0.22), 0.45, 0.0, 0.0)
+
+    // Buoyant wooden/brass crate (mass 2.4 kg vs ~9.1 kg displaced water -> floats ~70% above waterline!).
+    let body = deluge.RigidBody.new([0.08, 0.40, 0.36], 2.4, [0.022, 0.026, 0.030])
+    body.orientation = quat_euler(0.48, -0.32, 0.38)
+    body.velocity = [-0.15, 0.03, -0.90]
+    body.omega = [1.8, -1.2, 1.4]
+    body.added_mass_factor = 0.70
+    body.linear_damping = 0.55
+    body.angular_damping = 0.65
+    body.pieces.push(deluge.bounds(0.0, 0.0, 0.0, 0.26, 0.22, 0.16))
+
+    let sky = sunset_sky()
+    let liquid = optics.Liquid {
+        ior: 1.333,
+        roughness: 0.026,
+        extinction: optics.v3(1.85, 0.32, 0.15),
+        return_color: optics.v3(0.010, 0.052, 0.072),
+    }
+    let settings = optics.RenderSettings.new(.Standard, w, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.0
+    settings.surface.radius = 1.20
+    settings.surface.centering = 0.52
+    settings.exposure.samples = samples
+    settings.transport.shadow_floor = 0.68
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    let dt_frame = 0.015f64
+    let target_hero = 28u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        let target_t = (f + 1).to_f64() * dt_frame
+        while sim.time + 1.0e-7 < target_t {
+            let rem = (target_t - sim.time).to_f32()
+            let bound = sim.step_bound(std.num.max(sim.speed(), 3.0), 0.70)
+            let dt = std.num.min(rem, std.num.min(0.0035f32, bound))
+            if dt <= 1.0e-7 { break }
+            body.place(mut sim)
+            sim.step_parallel(dt)
+            body.advance(sim, dt)
+            clamp_body_tank(mut body, grid)
+        }
+        if hero_only && f != target_hero { continue }
+        extract_xyz(sim, mut xyz)
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+        let env = rigid_scene(body, sky, w, h, prog)
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, move env)?
+        let linear = view.expose_with(settings.exposure, ShowcaseTex {})
+        let img = optics.develop_with_parallel(linear, w, h, .AgX)
+        let path = if hero_only { "$out_dir/hero-01-rigid.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, img, mut png_sc, mut png_buf)?
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            std.sys.Stdio.write_out("[rigid] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  z=${body.position[2]}  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 2: Split-Screen Non-Newtonian Rheology (Carreau Ruby vs Bingham Honey)
+// ---------------------------------------------------------------------------
+
+priv fn rheology_steps() -> Vec<deluge.Box3> {
+    // Staircase descends toward the viewer (-Y) so every cascade step faces the camera!
+    [
+        deluge.bounds(0.0, 0.58, 0.11, 0.66, 0.24, 0.22),
+        deluge.bounds(0.0, 0.39, 0.065, 0.66, 0.16, 0.13),
+        deluge.bounds(0.0, 0.24, 0.03, 0.66, 0.14, 0.06),
+    ]
+}
+
+priv fn make_rheology_solver(rheo: deluge.Rheology, wall_friction: f32) -> deluge.Solver {
+    let grid = deluge.Grid.new(0.72, 0.72, 0.52, 0.014)
+    let opt = deluge.Options {
+        transfer: .Flip { fraction: 0.96 },
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 517, jitter: 0.65 },
+        viscosity: 0.002,
+        viscosity_model: .Strain,
+        rheology: rheo,
+        wall_friction,
+        relative_tolerance: 0.0005,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.09), opt)
+    for st in rheology_steps() { grid.obstacle(mut sim.solid, st) }
+    // Thick bolus perched on top back step, flowing forward (-Y) down the stairs toward camera.
+    sim.fill(deluge.bounds(0.0, 0.52, 0.34, 0.38, 0.22, 0.22), 0.0, -0.60, 0.0)
+    sim
+}
+
+priv fn rheology_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = 0.44 - 0.18 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let eye = optics.v3(1.24 * sn, 0.36 - 1.24 * cs, 0.62)
+    let target = optics.v3(0.0, 0.36, 0.16)
+    let focal = h.to_f32() * 1.38
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), focal, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.03, 0.045, 0.08),
+        sky_map: .Some(sky.clone()),
+        direct_cards: false,
+    }
+    let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 16.0, 16.0, 0.10), optics.rgb8(136, 146, 158))
+    floor.reflection = 0.16
+    floor.pattern = 1
+    env.objects.push(floor)
+    for st in rheology_steps() {
+        let b = optics.block(st, optics.rgb8(116, 124, 134))
+        b.pattern = 4
+        b.reflection = 0.08
+        env.objects.push(b)
+    }
+    env.build_bvh()
+    env.cards.push(optics.card(optics.v3(-0.75, 0.45, 0.92), optics.v3(0.0, 0.85, 0.0), optics.v3(0.28, 0.0, 0.34), optics.v3(2.8, 2.7, 2.5), 0.22))
+    env.cards.push(optics.card(optics.v3(0.78, 0.62, 0.68), optics.v3(-0.14, 0.0, 0.10), optics.v3(0.0, 0.85, 0.0), optics.v3(2.0, 2.3, 2.8), 0.18))
+    env
+}
+
+priv fn run_rheology(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let hw = w / 2
+    let sim_carreau = make_rheology_solver(
+        .Carreau { zero_nu: 0.055, inf_nu: 0.0008, lambda: 0.45, index: 0.32 }, 0.70
+    )
+    let sim_bingham = make_rheology_solver(
+        .Bingham { plastic_nu: 0.012, yield_stress: 1.25, max_nu: 0.32 }, 0.95
+    )
+    let sky = studio_sky()
+    // Left: Ruby Carreau shear-thinning fluid.
+    let liq_carreau = optics.Liquid.from_transmission(optics.v3(0.86, 0.09, 0.12), 0.04)
+    liq_carreau.ior = 1.39
+    liq_carreau.roughness = 0.045
+    liq_carreau.return_color = optics.v3(0.16, 0.012, 0.018)
+    // Right: Warm amber-caramel Bingham yield-stress paste.
+    let liq_bingham = optics.Liquid.from_transmission(optics.v3(0.92, 0.42, 0.045), 0.04)
+    liq_bingham.ior = 1.46
+    liq_bingham.roughness = 0.068
+    liq_bingham.return_color = optics.v3(0.16, 0.055, 0.004)
+
+    let settings = optics.RenderSettings.new(.Standard, hw, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.0
+    settings.surface.radius = 1.18
+    settings.surface.centering = 0.54
+    settings.exposure.samples = samples
+    settings.transport.shadow_floor = 0.72
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    let dt_frame = 0.016f64
+    let target_hero = 44u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        let target_t = (f + 1).to_f64() * dt_frame
+        step_until(mut sim_carreau, target_t, 0.004)
+        step_until(mut sim_bingham, target_t, 0.004)
+        if hero_only && f != target_hero { continue }
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+
+        extract_xyz(sim_carreau, mut xyz)
+        let view_l = build_view(settings, mut ws, xyz, sim_carreau.grid.h, liq_carreau, rheology_env(sky, hw, h, prog))?
+        let lin_l = view_l.expose_with(settings.exposure, ShowcaseTex {})
+        let img_l = optics.develop_with_parallel(lin_l, hw, h, .AgX)
+
+        extract_xyz(sim_bingham, mut xyz)
+        let view_r = build_view(settings, mut ws, xyz, sim_bingham.grid.h, liq_bingham, rheology_env(sky, hw, h, prog))?
+        let lin_r = view_r.expose_with(settings.exposure, ShowcaseTex {})
+        let img_r = optics.develop_with_parallel(lin_r, hw, h, .AgX)
+
+        let combined = hstack_images(img_l, img_r)
+        let path = if hero_only { "$out_dir/hero-02-rheology.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, combined, mut png_sc, mut png_buf)?
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            std.sys.Stdio.write_out("[rheology] frame ${f + 1}/$n_frames  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 3: Surface-Tension Capillary Crown & Droplet Breakup (ACES + Orbit)
+// ---------------------------------------------------------------------------
+
+priv fn tension_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = 0.42 - 0.56 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let r = 1.54 - 0.08 * progress
+    let eye = optics.v3(0.04 + r * sn, 0.45 - r * cs, 0.60 - 0.08 * progress)
+    let target = optics.v3(0.05, 0.45, 0.12)
+    let focal = w.to_f32() * 1.42
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), focal, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.018, 0.036, 0.068),
+        sky_map: .Some(sky.clone()),
+        direct_cards: false,
+    }
+    let floor = optics.block(deluge.bounds(0.0, 0.45, -0.05, 30.0, 30.0, 0.10), optics.rgb8(146, 166, 178))
+    floor.reflection = 0.22
+    floor.pattern = 1
+    env.objects.push(floor)
+    env.build_bvh()
+    env.cards.push(optics.card(optics.v3(-0.62, 0.52, 0.88), optics.v3(0.0, 0.95, 0.0), optics.v3(0.28, 0.0, 0.38), optics.v3(2.2, 2.6, 3.0), 0.22))
+    env.cards.push(optics.card(optics.v3(0.75, 0.66, 0.58), optics.v3(-0.12, 0.0, 0.09), optics.v3(0.0, 0.92, 0.0), optics.v3(2.8, 2.3, 1.8), 0.16))
+    env.cards.push(optics.card(optics.v3(0.0, 1.12, 0.36), optics.v3(1.15, 0.0, 0.0), optics.v3(0.0, 0.0, 0.16), optics.v3(1.8, 2.0, 2.3), 0.12))
+    env
+}
+
+priv fn run_tension(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let grid = deluge.Grid.new(1.08, 0.90, 0.50, 0.010)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 42, jitter: 0.72 },
+        ghost_surface: true,
+        surface_tension: 0.00045,
+        viscosity: 0.000015,
+        wall_friction: 0.8,
+        relative_tolerance: 0.0002,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.032), opt)
+    sim.seed { x, y, z =>
+        let a = x + 0.135
+        let b = y - 0.45
+        let c = z - 0.295
+        if a * a + b * b + c * c < 0.138 * 0.138 { .Some([1.52, 0.12, -2.55]) }
+        else if x * x + b * b < 0.275 * 0.275 && z < 0.042 { .Some([0.0, 0.0, 0.0]) }
+        else { .None }
+    }
+    let sky = studio_sky()
+    // Emerald-aquamarine translucent crystal liquid.
+    let liquid = optics.Liquid {
+        ior: 1.40,
+        roughness: 0.022,
+        extinction: optics.v3(3.40, 0.26, 0.52),
+        return_color: optics.v3(0.008, 0.068, 0.052),
+    }
+    let settings = optics.RenderSettings.new(.Standard, w, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.2
+    settings.surface.radius = 1.24
+    settings.surface.centering = 0.52
+    settings.exposure.samples = samples
+    settings.transport.shadow_floor = 0.72
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    // 0.24 s simulated over 96 frames -> rich slow-mo impact, crown rise & droplet pinch.
+    let dt_frame = 0.0025f64
+    let target_hero = 56u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        let target_t = (f + 1).to_f64() * dt_frame
+        step_until(mut sim, target_t, 0.0025)
+        if hero_only && f != target_hero { continue }
+        extract_xyz(sim, mut xyz)
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, tension_env(sky, w, h, prog))?
+        let linear = view.expose_with(settings.exposure, ShowcaseTex {})
+        let img = optics.develop_with_parallel(linear, w, h, .Aces)
+        let path = if hero_only { "$out_dir/hero-03-tension.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, img, mut png_sc, mut png_buf)?
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            std.sys.Stdio.write_out("[tension] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene 4: HDR Sunset Breakwater Wave + Live Tonemap Wipe + 16-bit PNG & PFM
+// ---------------------------------------------------------------------------
+
+priv fn breakwater_pillars() -> Vec<deluge.Box3> {
+    [
+        deluge.bounds(-0.08, 0.20, 0.11, 0.11, 0.11, 0.22),
+        deluge.bounds(-0.08, 0.56, 0.11, 0.11, 0.11, 0.22),
+        deluge.bounds(0.18, 0.38, 0.14, 0.12, 0.13, 0.28),
+        deluge.bounds(0.42, 0.18, 0.09, 0.10, 0.10, 0.18),
+        deluge.bounds(0.42, 0.58, 0.09, 0.10, 0.10, 0.18),
+        deluge.bounds(0.0, 0.84, 0.08, 1.40, 0.08, 0.16),
+    ]
+}
+
+priv fn hdr_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+    let ang = 0.42 - 0.56 * progress
+    let (sn, cs) = std.f32.sin_cos(ang)
+    let r = 1.82
+    let eye = optics.v3(0.06 + r * sn, 0.38 - r * cs, 0.56 + 0.05 * progress)
+    let target = optics.v3(0.04, 0.38, 0.18)
+    let focal = w.to_f32() * 1.06
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), focal, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
+    let env = optics.Environment {
+        projection: proj,
+        sky: optics.v3(0.24, 0.20, 0.22),
+        sky_map: .Some(sky.clone()),
+        direct_cards: true,
+    }
+    let floor = optics.block(deluge.bounds(0.0, 0.38, -0.05, 24.0, 24.0, 0.10), optics.rgb8(118, 128, 140))
+    floor.reflection = 0.20
+    floor.pattern = 1
+    env.objects.push(floor)
+    for pillar in breakwater_pillars() {
+        let obj = optics.block(pillar, optics.rgb8(118, 122, 128))
+        obj.pattern = 4
+        obj.reflection = 0.08
+        env.objects.push(obj)
+    }
+    env.build_bvh()
+    // Warm golden backlight card + cool sky fill card to showcase HDR tonemap rolloff.
+    env.cards.push(optics.card(optics.v3(-0.95, 0.92, 0.72), optics.v3(0.0, 0.95, 0.0), optics.v3(0.32, 0.0, 0.35), optics.v3(4.2, 2.2, 0.85), 0.28))
+    env.cards.push(optics.card(optics.v3(0.95, 0.75, 0.85), optics.v3(-0.18, 0.0, 0.12), optics.v3(0.0, 0.90, 0.0), optics.v3(1.1, 1.5, 2.2), 0.22))
+    env
+}
+
+priv fn run_hdr(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, deluge.SurfaceError } {
+    std.sys.Fs.make_dir_all(out_dir)?
+    let grid = deluge.Grid.new(1.28, 0.78, 0.62, 0.015)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+        seeding: .Stratified { seed: 99, jitter: 0.72 },
+        ghost_surface: true,
+        viscosity: 0.00001,
+        relative_tolerance: 0.0005,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.24), opt)
+    let pillars = breakwater_pillars()
+    for i in 0..5u64 { grid.obstacle(mut sim.solid, pillars[i]) }
+    // Tall wave wall on the left + shallow fore-pool around the breakwater pillars.
+    sim.fill(deluge.bounds(-0.44, 0.39, 0.27, 0.34, 0.72, 0.50), 0.55, 0.0, 0.0)
+    sim.fill(deluge.bounds(0.18, 0.39, 0.045, 0.86, 0.72, 0.06), 0.0, 0.0, 0.0)
+
+    let sky = sunset_sky()
+    let liquid = optics.Liquid {
+        ior: 1.333,
+        roughness: 0.022,
+        extinction: optics.v3(1.35, 0.34, 0.15),
+        return_color: optics.v3(0.018, 0.045, 0.055),
+    }
+    let settings = optics.RenderSettings.new(.Standard, w, h)
+    settings.surface.floor = true
+    settings.surface.samples_per_cell = 2.0
+    settings.surface.radius = 1.15
+    settings.surface.centering = 0.52
+    settings.exposure.samples = samples
+    settings.transport.shadow_floor = 0.68
+
+    let ws = deluge.SurfaceWorkspace.new()
+    let png_sc = optics.PngScratch.new()
+    let png_buf = Vec.new<u8>()
+    let xyz = Vec.new<f32>()
+    let dt_frame = 0.0125f64
+    let target_hero = 44u64
+    let n_frames = if hero_only { target_hero + 1 } else { frames }
+    let t0 = std.time.Timer.start()
+    for f in 0..n_frames {
+        let target_t = (f + 1).to_f64() * dt_frame
+        step_until(mut sim, target_t, 0.0035)
+        if hero_only && f != target_hero { continue }
+        extract_xyz(sim, mut xyz)
+        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, hdr_env(sky, w, h, prog))?
+        let linear = view.expose_with(settings.exposure, ShowcaseTex {})
+
+        // Animated tonemap wipe:
+        //   Q1 (0..23):  Clamp (left) vs AgX (right), wipe sweeps across center
+        //   Q2 (24..47): Reinhard (left) vs AgX (right)
+        //   Q3 (48..71): ACES (left) vs AgX (right)
+        //   Q4 (72..95): Pure AgX hero finish
+        let img = if hero_only {
+            develop_wipe(linear, w, h, w / 2, .Clamp, .AgX)
+        } else {
+            let seg_len = std.num.max(1u64, frames / 4)
+            let seg = f / seg_len
+            let local_t = (f % seg_len).to_f32() / std.num.max(1u64, seg_len - 1).to_f32()
+            if seg == 0 {
+                let sx = ((0.22 + 0.56 * local_t) * w.to_f32()).to_u64()
+                develop_wipe(linear, w, h, sx, .Clamp, .AgX)
+            } else if seg == 1 {
+                let sx = ((0.78 - 0.56 * local_t) * w.to_f32()).to_u64()
+                develop_wipe(linear, w, h, sx, .Reinhard, .AgX)
+            } else if seg == 2 {
+                let sx = ((0.22 + 0.56 * local_t) * w.to_f32()).to_u64()
+                develop_wipe(linear, w, h, sx, .Aces, .AgX)
+            } else {
+                optics.develop_with_parallel(linear, w, h, .AgX)
+            }
+        }
+        let path = if hero_only { "$out_dir/hero-04-hdr-clamp-vs-agx.png" } else { "$out_dir/${pad4(f + 1)}.png" }
+        save_png(path, img, mut png_sc, mut png_buf)?
+        if !hero_only && f == target_hero {
+            // Also export genuine 16-bit PNG & lossless IEEE-754 HDR PFM hero frames.
+            let img16 = optics.develop_16(linear, w, h, .AgX)
+            std.sys.Fs.write_atomic("$out_dir/hero-agx-16bit.png", img16.png())?
+            std.sys.Fs.write_atomic("$out_dir/hero-linear.pfm", optics.encode_pfm(linear, w, h))?
+        }
+        if hero_only || (f + 1) % 16 == 0 || f + 1 == n_frames {
+            std.sys.Stdio.write_out("[hdr] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  ${t0.elapsed_ms()} ms\n")?
+        }
+    }
+}
+
+priv fn parse_u64_or(args: Vec<str>, idx: u64, fallback: u64) -> u64 {
+    if idx >= args.len() { return fallback }
+    let r: Option<u64> = try std.text.parse_u64(args[idx])
+    r ?? fallback
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, deluge.SurfaceError } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: showcase <rigid|rheology|tension|hdr|hero> <out_dir> [frames] [width] [height] [samples]")
+        fail std.Malformed { at: 0 }
+    }
+    let scene = args[0]
+    let out_dir = args[1]
+    let frames = parse_u64_or(args, 2, 96)
+    let w = parse_u64_or(args, 3, 960)
+    let h = parse_u64_or(args, 4, 540)
+    let samples = parse_u64_or(args, 5, 6)
+    provide { std.tasks.PoolTasks } {
+        if scene == "hero" {
+            run_rigid(out_dir, frames, w, h, samples, true)?
+            run_rheology(out_dir, frames, w, h, samples, true)?
+            run_tension(out_dir, frames, w, h, samples, true)?
+            run_hdr(out_dir, frames, w, h, samples, true)?
+        } else if scene == "rigid" {
+            run_rigid(out_dir, frames, w, h, samples, false)?
+        } else if scene == "rheology" {
+            run_rheology(out_dir, frames, w, h, samples, false)?
+        } else if scene == "tension" {
+            run_tension(out_dir, frames, w, h, samples, false)?
+        } else if scene == "hdr" {
+            run_hdr(out_dir, frames, w, h, samples, false)?
+        } else {
+            fail std.Malformed { at: 0 }
+        }
+    }
+}

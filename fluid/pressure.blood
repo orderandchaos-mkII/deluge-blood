@@ -4,7 +4,7 @@
 // Reference: Bridson & Müller-Fischer, Fluid Simulation, SIGGRAPH 2007.
 namespace deluge
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Residual {
     pub iterations: u64 = 0
     pub initial: f32 = 0.0
@@ -16,7 +16,7 @@ pub struct Residual {
     pub flux_mismatch: f32 = 0.0
 }
 
-@derive(Copy)
+@derive(Copy, std.SoA)
 priv struct Row {
     xm: u32 = 0
     xp: u32 = 0
@@ -30,7 +30,7 @@ priv struct Row {
 
 pub struct Projector {
     priv map: Vec<u32>
-    priv row: Vec<Row>
+    priv row: Row.SoA
     priv r: Vec<f32>
     priv z: Vec<f32>
     priv d: Vec<f32>
@@ -39,7 +39,7 @@ pub struct Projector {
 
 pub fn Projector.new() -> Projector {
     Projector {
-        map: [], row: [], r: [], z: [], d: [], ad: []
+        map: [], row: Row.SoA.new(), r: [], z: [], d: [], ad: []
     }
 }
 
@@ -47,7 +47,8 @@ priv fn Projector.reserve(mut p: Projector, grid_len: u64, n: u64) {
     if p.map.len() != grid_len { p.map = Vec.filled<u32>(grid_len,0) }
     if p.row.len() <= n {
         let count = n + 1 + n / 3
-        p.row = Vec.filled<Row>(count,Row {})
+        p.row = Row.SoA.with_capacity(count)
+        for _ in 0..count { p.row.push(Row {}) }
         p.r = Vec.filled<f32>(count,0.0)
         p.z = Vec.filled<f32>(count,0.0)
         p.d = Vec.filled<f32>(count,0.0)
@@ -56,62 +57,72 @@ priv fn Projector.reserve(mut p: Projector, grid_len: u64, n: u64) {
 }
 
 @inline(always)
-priv fn eliminated(row: Row) -> f32 {
+priv fn eliminated(rows: Row.SoA, idx: u64) -> f32 {
     let edges: f32 = -1.0
-    if row.xp != 0 { edges += 1.0 }
-    if row.yp != 0 { edges += 1.0 }
-    if row.zp != 0 { edges += 1.0 }
-    return row.inv * (1.0 + 0.97 * edges)
+    if rows.xp[idx] != 0 { edges += 1.0 }
+    if rows.yp[idx] != 0 { edges += 1.0 }
+    if rows.zp[idx] != 0 { edges += 1.0 }
+    return rows.inv[idx] * (1.0 + 0.97 * edges)
 }
 
-priv fn prepare(mut p: Projector, x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, direct: bool) -> f64 {
+@overflow(wrap)
+priv fn prepare(mut p: Projector, x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64) -> f64 {
     let n = active.len()
     for j in 0..n { p.map[active[j].to_u64()] = (j+1).to_u32() }
     let rr: f64 = 0.0
     for j in 0..n {
         let k = active[j].to_u64()
-        // Pressure stores the inverse integer diagonal for the relaxation
-        // solver. A shifted Laplacian needs its full, noninteger diagonal.
-        let diag = if direct || stencil[2*j+1] == 0.0 { stencil[2*j+1] } else { std.f32.round(1.0 / stencil[2*j+1]) }
-        let row = Row {
-            xm: p.map[k-1], xp: p.map[k+1], ym: p.map[k-nx], yp: p.map[k+nx],
-            zm: p.map[k-slab], zp: p.map[k+slab], diag
-        }
-        let d = diag - eliminated(p.row[row.xm.to_u64()]) - eliminated(p.row[row.ym.to_u64()]) - eliminated(p.row[row.zm.to_u64()])
+        let diag = stencil[2*j+1]
+        let xm = p.map[k-1]
+        let xp = p.map[k+1]
+        let ym = p.map[k-nx]
+        let yp = p.map[k+nx]
+        let zm = p.map[k-slab]
+        let zp = p.map[k+slab]
+        let d = diag - eliminated(p.row, xm.to_u64()) - eliminated(p.row, ym.to_u64()) - eliminated(p.row, zm.to_u64())
         if d < 0.25 * diag { d = diag }
-        row.inv = if d > 0.0 { 1.0f32/d } else { 1.0f32 }
-        p.row[j+1] = row
+        let inv = if d > 0.0 { 1.0f32/d } else { 1.0f32 }
+        let idx = j + 1
+        p.row.xm[idx] = xm
+        p.row.xp[idx] = xp
+        p.row.ym[idx] = ym
+        p.row.yp[idx] = yp
+        p.row.zm[idx] = zm
+        p.row.zp[idx] = zp
+        p.row.diag[idx] = diag
+        p.row.inv[idx] = inv
         let sum = x[k-1] + x[k+1] + x[k-nx] + x[k+nx] + x[k-slab] + x[k+slab]
         let residual = stencil[2*j] + (sum - diag*x[k])
-        p.r[j+1] = residual
+        p.r[idx] = residual
         rr += (residual * residual).to_f64()
     }
     for k in active { p.map[k.to_u64()] = 0 }
     rr
 }
 
-priv fn precondition(rows: [Row], r: [f32], mut z: [f32], n: u64) -> f64 {
+@overflow(wrap)
+priv fn precondition(rows: Row.SoA, r: [f32], mut z: [f32], n: u64) -> f64
+requires n < rows.xm.len() && n < rows.ym.len() && n < rows.zm.len() && n < rows.xp.len() && n < rows.yp.len() && n < rows.zp.len() && n < rows.inv.len() && n < r.len() && n < z.len() {
     for i in 1..=n {
-        let w = rows[i]
-        z[i] = (r[i] + z[w.xm.to_u64()] + z[w.ym.to_u64()] + z[w.zm.to_u64()]) * w.inv
+        z[i] = (r[i] + z[rows.xm[i].to_u64()] + z[rows.ym[i].to_u64()] + z[rows.zm[i].to_u64()]) * rows.inv[i]
     }
     let dot: f64 = 0.0
     for j in 0..n {
         let i = n-j
-        let w = rows[i]
-        z[i] += w.inv * (z[w.xp.to_u64()] + z[w.yp.to_u64()] + z[w.zp.to_u64()])
+        z[i] += rows.inv[i] * (z[rows.xp[i].to_u64()] + z[rows.yp[i].to_u64()] + z[rows.zp[i].to_u64()])
         dot += (z[i]*r[i]).to_f64()
     }
     dot
 }
 
-priv fn multiply(rows: [Row], d: [f32], mut ad: [f32], n: u64) -> f64 {
+@overflow(wrap)
+priv fn multiply(rows: Row.SoA, d: [f32], mut ad: [f32], n: u64) -> f64
+requires n < rows.xm.len() && n < rows.ym.len() && n < rows.zm.len() && n < rows.xp.len() && n < rows.yp.len() && n < rows.zp.len() && n < rows.diag.len() && n < d.len() && n < ad.len() {
     let dot: f64 = 0.0
     for i in 1..=n {
-        let w = rows[i]
-        let lo = d[w.xm.to_u64()] + d[w.ym.to_u64()] + d[w.zm.to_u64()]
-        let hi = d[w.xp.to_u64()] + d[w.yp.to_u64()] + d[w.zp.to_u64()]
-        let v = w.diag * d[i] - (lo+hi)
+        let lo = d[rows.xm[i].to_u64()] + d[rows.ym[i].to_u64()] + d[rows.zm[i].to_u64()]
+        let hi = d[rows.xp[i].to_u64()] + d[rows.yp[i].to_u64()] + d[rows.zp[i].to_u64()]
+        let v = rows.diag[i] * d[i] - (lo+hi)
         ad[i] = v
         dot += (d[i]*v).to_f64()
     }
@@ -124,6 +135,7 @@ priv fn multiply(rows: [Row], d: [f32], mut ad: [f32], n: u64) -> f64 {
 //
 // Reuse the now-empty cell map as an intrusive queue of row indices. Index
 // zero means unseen. Every component has a tail marker outside the graph.
+@overflow(wrap)
 priv fn fix_gauges(mut p: Projector,mut x: [f32],stencil: [f32],active: [u32],nx: u64,slab: u64) -> (u64,f32) {
     let regions = 0u64
     let mismatch = 0.0f32
@@ -137,9 +149,8 @@ priv fn fix_gauges(mut p: Projector,mut x: [f32],stencil: [f32],active: [u32],nx
         let tail = first
         let sealed = true
         while head != end.to_u64() {
-            let row = p.row[head]
             let degree = 0u64
-            for neighbour in [row.xm,row.xp,row.ym,row.yp,row.zm,row.zp] {
+            for neighbour in [p.row.xm[head],p.row.xp[head],p.row.ym[head],p.row.yp[head],p.row.zm[head],p.row.zp[head]] {
                 if neighbour == 0 { continue }
                 degree += 1
                 let j = neighbour.to_u64()
@@ -149,7 +160,7 @@ priv fn fix_gauges(mut p: Projector,mut x: [f32],stencil: [f32],active: [u32],nx
                     tail = j
                 }
             }
-            if row.diag > degree.to_f32() { sealed = false }
+            if p.row.diag[head] > degree.to_f32() { sealed = false }
             head = p.map[head].to_u64()
         }
         if !sealed { continue }
@@ -174,16 +185,90 @@ priv fn fix_gauges(mut p: Projector,mut x: [f32],stencil: [f32],active: [u32],nx
             let k = active[head-1].to_u64()
             let sum = x[k-1]+x[k+1]+x[k-nx]+x[k+nx]+x[k-slab]+x[k+slab]
             let rhs = (stencil[2*(head-1)].to_f64()-mean).to_f32()
-            p.r[head] = rhs+(sum-p.row[head].diag*x[k])
+            p.r[head] = rhs+(sum-p.row.diag[head]*x[k])
             head = p.map[head].to_u64()
         }
         // A rank-one diagonal term imposes x[first] = 0 on the compatible
         // system. The residual is unchanged because the warm start is zero
         // there. The original positive MIC factors remain a preconditioner.
-        p.row[first].diag += 1.0
+        p.row.diag[first] += 1.0
     }
     std.slice.fill(mut p.map.slice_mut(1,n+1),0u32)
     (regions,mismatch)
+}
+
+@overflow(wrap)
+priv fn multiply_parallel(rows: Row.SoA, d: [f32], mut ad_out: [f32], n: u64) -> f64 needs { std.tasks.Tasks }
+requires n < rows.xm.len() && n < rows.ym.len() && n < rows.zm.len() && n < rows.xp.len() && n < rows.yp.len() && n < rows.zp.len() && n < rows.diag.len() && n < d.len() && ad_out.len() == n {
+    let xm = rows.xm.view_of()
+    let xp = rows.xp.view_of()
+    let ym = rows.ym.view_of()
+    let yp = rows.yp.view_of()
+    let zm = rows.zm.view_of()
+    let zp = rows.zp.view_of()
+    let diag = rows.diag.view_of()
+    let chunk = 4096u64
+    std.tasks.par_for_chunks_mut(mut ad_out, chunk) { c, mut out =>
+        let base = 1 + c * chunk
+        for k in 0..out.len() {
+            let i = base + k
+            let lo = d[xm[i].to_u64()] + d[ym[i].to_u64()] + d[zm[i].to_u64()]
+            let hi = d[xp[i].to_u64()] + d[yp[i].to_u64()] + d[zp[i].to_u64()]
+            out[k] = diag[i] * d[i] - (lo + hi)
+        }
+    }
+    let dot: f64 = 0.0
+    for k in 0..n { dot += (d[k + 1] * ad_out[k]).to_f64() }
+    dot
+}
+
+/// Multigrid-preconditioned conjugate gradient (MGPCG) using a symmetric
+/// 3D geometric V-cycle preconditioner.
+@overflow(wrap)
+pub fn Projector.solve_mg(mut p: Projector, mut mg: Multigrid, g: Grid, solid: [u8], occupied: [u8], mut x: [f32], stencil: [f32], active: [u32], passes: u64, rel: f32, abs: f32) -> Residual {
+    let n = active.len()
+    if n == 0 { return Residual {} }
+    p.reserve(x.len(), n)
+    let initial = prepare(mut p, x, stencil, active, g.nx, g.slab)
+    let (sealed_regions, flux_mismatch) = fix_gauges(mut p, mut x, stencil, active, g.nx, g.slab)
+    if sealed_regions > 0 {
+        initial = 0.0
+        for i in 1..=n { initial += (p.r[i] * p.r[i]).to_f64() }
+    }
+    mg_setup(mut mg, g, solid, occupied)
+    let rr = initial
+    let target = std.num.max(initial * (rel * rel).to_f64(), n.to_f64() * (abs * abs).to_f64())
+    let iterations: u64 = 0
+    if rr > target {
+        let rho = mg_vcycle(mut mg, g, active, p.r, mut p.z)
+        if rho <= 0.0 {
+            rho = precondition(p.row, p.r, mut p.z, n)
+        }
+        for i in 1..=n { p.d[i] = p.z[i] }
+        for step in 0..passes {
+            let dot = multiply(p.row, p.d, mut p.ad, n)
+            if dot <= 0.0 || rho <= 0.0 { break }
+            let alpha = (rho / dot).to_f32()
+            rr = 0.0
+            for j in 0..n {
+                let i = j + 1
+                x[active[j].to_u64()] += alpha * p.d[i]
+                let v = p.r[i] - alpha * p.ad[i]
+                p.r[i] = v
+                rr += (v * v).to_f64()
+            }
+            iterations = step + 1
+            if rr <= target { break }
+            let next = mg_vcycle(mut mg, g, active, p.r, mut p.z)
+            if next <= 0.0 { break }
+            let beta = (next / rho).to_f32()
+            simd_comb_1(mut p.d, p.z, beta, n)
+            rho = next
+        }
+    }
+    let peak = simd_max_abs_1(p.r, n)
+    Residual { iterations, sealed_regions, flux_mismatch, initial: std.f32.sqrt((initial / n.to_f64()).to_f32()),
+        final_rms: std.f32.sqrt((rr / n.to_f64()).to_f32()), maximum: peak }
 }
 
 /// The pressure unknown has velocity units, p = dt * physical_p / (rho*h).
@@ -192,11 +277,59 @@ pub fn Projector.solve(mut p: Projector, mut x: [f32], stencil: [f32], active: [
     solve_system(mut p,mut x,stencil,active,nx,slab,passes,rel,abs,false)
 }
 
+pub fn Projector.solve_parallel(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual needs { std.tasks.Tasks } {
+    if active.len() < 16384 || std.tasks.Tasks.width() < 2 {
+        return solve_system(mut p,mut x,stencil,active,nx,slab,passes,rel,abs,false)
+    }
+    let n = active.len()
+    p.reserve(x.len(),n)
+    let initial = prepare(mut p,x,stencil,active,nx,slab)
+    let (sealed_regions,flux_mismatch) = fix_gauges(mut p,mut x,stencil,active,nx,slab)
+    if sealed_regions > 0 {
+        initial = 0.0
+        for i in 1..=n { initial += (p.r[i]*p.r[i]).to_f64() }
+    }
+    let rr = initial
+    let target = std.num.max(initial*(rel*rel).to_f64(), n.to_f64()*(abs*abs).to_f64())
+    let iterations: u64 = 0
+    if rr > target {
+        let rho = precondition(p.row,p.r,mut p.z,n)
+        for i in 1..=n { p.d[i] = p.z[i] }
+        for step in 0..passes {
+            let dot = multiply_parallel(p.row,p.d,mut p.ad.slice_mut(1,n+1),n)
+            if dot <= 0.0 || rho <= 0.0 { break }
+            let alpha = (rho/dot).to_f32()
+            rr = 0.0
+            for j in 0..n {
+                let i = j + 1
+                x[active[j].to_u64()] += alpha*p.d[i]
+                let v = p.r[i] - alpha*p.ad[i]
+                p.r[i] = v
+                rr += (v*v).to_f64()
+            }
+            iterations = step+1
+            if rr <= target { break }
+            let next = precondition(p.row,p.r,mut p.z,n)
+            let beta = (next/rho).to_f32()
+            let z_view = p.z.view_of()
+            std.tasks.par_for_chunks_mut(mut p.d.slice_mut(1,n+1),8192) { c, mut dst =>
+                let base = 1 + c * 8192
+                for k in 0..dst.len() { dst[k] = z_view[base+k] + beta*dst[k] }
+            }
+            rho = next
+        }
+    }
+    let peak = simd_max_abs_1(p.r,n)
+    Residual { iterations,sealed_regions,flux_mismatch, initial: std.f32.sqrt((initial/n.to_f64()).to_f32()),
+        final_rms: std.f32.sqrt((rr/n.to_f64()).to_f32()), maximum: peak }
+}
+
+@overflow(wrap)
 priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32, direct: bool) -> Residual {
     let n = active.len()
     if n == 0 { return Residual {} }
     p.reserve(x.len(),n)
-    let initial = prepare(mut p,x,stencil,active,nx,slab,direct)
+    let initial = prepare(mut p,x,stencil,active,nx,slab)
     let sealed_regions = 0u64
     let flux_mismatch = 0.0f32
     if !direct {
@@ -230,12 +363,11 @@ priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u3
             if rr <= target { break }
             let next = precondition(p.row,p.r,mut p.z,n)
             let beta = (next/rho).to_f32()
-            for i in 1..=n { p.d[i] = p.z[i] + beta*p.d[i] }
+            simd_comb_1(mut p.d,p.z,beta,n)
             rho = next
         }
     }
-    let peak: f32 = 0.0
-    for i in 1..=n { peak = std.num.max(peak,std.f32.abs(p.r[i])) }
+    let peak = simd_max_abs_1(p.r,n)
     Residual { iterations,sealed_regions,flux_mismatch, initial: std.f32.sqrt((initial/n.to_f64()).to_f32()),
         final_rms: std.f32.sqrt((rr/n.to_f64()).to_f32()), maximum: peak }
 }

@@ -49,3 +49,37 @@ WIDTH=480 SAMPLES=1 DETAIL=1.2 demos/elevator/render.sh
 ```
 
 The defaults are `WIDTH=960`, `SAMPLES=6` per pixel and `DETAIL=2.14` surface samples per cell. Choose a width divisible by 32 for even 16∶9 dimensions. Set `KEEP_CACHE=1` to keep the simulation and frame sequence under the take directory printed at startup. The optional `demos/elevator/contact.sh` command uses FFmpeg with drawtext and a monospace font to extract a contact sheet from the local movie.
+
+## Showcase clips
+
+Four scenes exercising 6-DOF rigid-body splash coupling, non-Newtonian Carreau vs. Bingham rheology, surface-tension capillary crowns, and HDR sunset `SkyMap` + tonemap (`Clamp`/`Reinhard`/`ACES`/`AgX`) wipes (plus 16-bit PNG & HDR `.pfm` export).
+
+```sh
+mkdir -p .work .work/showcase_frames output/showcase
+tools/blood build showcase.main --opt 3 -o .work/showcase
+.work/showcase hero output/showcase/hero 96 960 540 2
+.work/showcase rigid    .work/showcase_frames/01-rigid    96 960 540 6
+.work/showcase rheology .work/showcase_frames/02-rheology 96 960 540 6
+.work/showcase tension  .work/showcase_frames/03-tension  96 960 540 6
+.work/showcase hdr      .work/showcase_frames/04-hdr      96 960 540 6
+demos/showcase/encode.sh .work/showcase_frames output/showcase
+```
+
+## Interactive terminal viewer
+
+Live truecolor half-block (`▀`) Deluge + Optics studio powered by Blood's `pkg/tui` (zero C sources). Use `Space` to step, `m` to cycle liquids, `t` to cycle tonemappers, `a`/`d` to orbit, `r` to reset and `q` to quit.
+
+```sh
+tools/blood build viewer.main --opt 3 -o .work/viewer
+.work/viewer
+```
+
+## C11 shared library & GPU shaders
+
+Build a self-contained native C shared library with auto-generated C11/C++11 header (static size/alignment assertions included):
+
+```sh
+tools/blood build deluge.cabi --emit cdylib --emit-header .work/deluge.h -o .work/libdeluge.dylib
+```
+
+See [`extras/gpu/`](../extras/gpu/) for single-source `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` shader structs and linear-handle `gpu.Gpu` compute dispatch.

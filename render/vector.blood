@@ -2,7 +2,7 @@ namespace optics
 
 /// Linear RGB triples, positions and directions share the same contiguous
 /// three-component representation. All geometry uses the solver's axes.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct V3 {
     pub x: f32
     pub y: f32

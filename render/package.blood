@@ -2,4 +2,5 @@ Package {
     name: "optics"
     version: "0.2.0"
     deps: [Dep { name: "deluge" }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

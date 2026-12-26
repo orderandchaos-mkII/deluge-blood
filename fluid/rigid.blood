@@ -1,0 +1,269 @@
+// 6-DOF rigid body fluid-structure coupling with quaternion orientation,
+// fluid pressure force/torque integration, buoyancy/gravity, and added-mass
+// diagonal stabilization.
+namespace deluge
+
+@derive(Copy, std.Json)
+pub struct Quat {
+    pub w: f32 = 1.0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+}
+
+pub fn Quat.normalize(q: Quat) -> Quat {
+    let n = std.f32.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
+    if n < 1.0e-12 { return Quat {} }
+    let inv = 1.0 / n
+    Quat { w: q.w * inv, x: q.x * inv, y: q.y * inv, z: q.z * inv }
+}
+
+pub fn Quat.rotate(q: Quat, v: [f32; 3]) -> [f32; 3] {
+    let tx = 2.0 * (q.y * v[2] - q.z * v[1])
+    let ty = 2.0 * (q.z * v[0] - q.x * v[2])
+    let tz = 2.0 * (q.x * v[1] - q.y * v[0])
+    [
+        v[0] + q.w * tx + (q.y * tz - q.z * ty),
+        v[1] + q.w * ty + (q.z * tx - q.x * tz),
+        v[2] + q.w * tz + (q.x * ty - q.y * tx),
+    ]
+}
+
+pub fn Quat.rotate_inv(q: Quat, v: [f32; 3]) -> [f32; 3] {
+    Quat { w: q.w, x: -q.x, y: -q.y, z: -q.z }.rotate(v)
+}
+
+pub struct RigidBody {
+    pub position: [f32; 3] = [0.0, 0.0, 0.0]
+    pub orientation: Quat = Quat {}
+    pub velocity: [f32; 3] = [0.0, 0.0, 0.0]
+    pub omega: [f32; 3] = [0.0, 0.0, 0.0]
+    pub mass: f32 = 1.0
+    pub inertia: [f32; 3] = [1.0, 1.0, 1.0]
+    pub fluid_density: f32 = 1000.0
+    pub gravity: f32 = 9.81
+    pub linear_damping: f32 = 0.0
+    pub angular_damping: f32 = 0.0
+    /// Stabilizes light/buoyant bodies against explicit added-mass oscillation.
+    pub added_mass_factor: f32 = 0.5
+    /// Local-space boxes relative to the body's centre of mass.
+    pub pieces: Vec<Box3> = []
+    pub last_impulse: [f32; 3] = [0.0, 0.0, 0.0]
+    pub last_torque: [f32; 3] = [0.0, 0.0, 0.0]
+    priv marked: Vec<u32> = []
+    priv first_face: u64 = 0
+    priv end_face: u64 = 0
+}
+
+pub fn RigidBody.new(position: [f32; 3], mass: f32, inertia: [f32; 3]) -> RigidBody {
+    assert mass > 0.0 && inertia[0] > 0.0 && inertia[1] > 0.0 && inertia[2] > 0.0
+    RigidBody { position, mass, inertia }
+}
+
+priv fn clear_rigid_mask(mut b: RigidBody, mut solid: [u8]) {
+    for m in b.marked { solid[m.to_u64()] = 0 }
+    b.marked.clear()
+}
+
+@overflow(wrap)
+pub fn RigidBody.raster(mut b: RigidBody, g: Grid, mut solid: [u8]) {
+    assert solid.len() == g.size
+    clear_rigid_mask(mut b, mut solid)
+    let h = g.h
+    let half = g.nx.to_f32() * 0.5
+    let q = b.orientation
+    for piece in b.pieces {
+        let corners_x = [-0.5 * piece.width, 0.5 * piece.width]
+        let corners_y = [-0.5 * piece.depth, 0.5 * piece.depth]
+        let corners_z = [-0.5 * piece.height, 0.5 * piece.height]
+        let lo = [1.0e9f32, 1.0e9, 1.0e9]
+        let hi = [-1.0e9f32, -1.0e9, -1.0e9]
+        for dx in corners_x {
+            for dy in corners_y {
+                for dz in corners_z {
+                    let w = q.rotate([piece.x + dx, piece.y + dy, piece.z + dz])
+                    for a in 0..3u64 {
+                        let p = b.position[a] + w[a]
+                        lo[a] = std.num.min(lo[a], p)
+                        hi[a] = std.num.max(hi[a], p)
+                    }
+                }
+            }
+        }
+        let (x0, x1) = clipped(half + lo[0] / h, half + hi[0] / h, g.nx)
+        let (y0, y1) = clipped(2.0 + lo[1] / h, 2.0 + hi[1] / h, g.ny)
+        let (z0, z1) = clipped(2.0 + lo[2] / h, 2.0 + hi[2] / h, g.nz)
+        for k in z0..z1 {
+            let wz = (k.to_f32() - 1.5) * h - b.position[2]
+            for j in y0..y1 {
+                let wy = (j.to_f32() - 1.5) * h - b.position[1]
+                for i in x0..x1 {
+                    let wx = (i.to_f32() + 0.5 - half) * h - b.position[0]
+                    let loc = q.rotate_inv([wx, wy, wz])
+                    if piece.contains(loc[0], loc[1], loc[2]) {
+                        let idx = g.slab * k + g.nx * j + i
+                        if solid[idx] == 0 {
+                            solid[idx] = 1
+                            b.marked.push(idx.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn emit_rigid_face(mut out: Vec<MovingFace>, solid: [u8], cell: u64, axis: u64, stride: u64, speed: f32) {
+    if solid[cell - stride] == 0 {
+        out.push(MovingFace { dof: 3 * cell + axis, fluid: cell - stride, speed, arm: 1.0 })
+    }
+    if solid[cell + stride] == 0 {
+        out.push(MovingFace { dof: 3 * (cell + stride) + axis, fluid: cell + stride, speed, arm: -1.0 })
+    }
+}
+
+/// Move a marker swept by a moving 6-DOF rigid body to the nearest open face.
+priv fn evacuate_rigid(mut p: Particle, g: Grid, solid: [u8], q: u64, b: RigidBody) {
+    let (x, y, z) = g.center(q)
+    let sx = if p.x < x { -1.0f32 } else { 1.0f32 }
+    let sy = if p.y < y { -1.0f32 } else { 1.0f32 }
+    let sz = if p.z < z { -1.0f32 } else { 1.0f32 }
+    let h = g.h
+    let rx = p.x - b.position[0]
+    let ry = p.y - b.position[1]
+    let rz = p.z - b.position[2]
+    let bvx = b.velocity[0] + (b.omega[1] * rz - b.omega[2] * ry)
+    let bvy = b.velocity[1] + (b.omega[2] * rx - b.omega[0] * rz)
+    let bvz = b.velocity[2] + (b.omega[0] * ry - b.omega[1] * rx)
+    for range in 1..6u64 {
+        let r = (range.to_f32() - 0.45) * h
+        for sign in [1.0f32, -1.0] {
+            let a = sx * sign
+            let c = sy * sign
+            let d = sz * sign
+            let ix = x + r * a
+            let iy = y + r * c
+            let iz = z + r * d
+            if iz > 0.0 && iz < h * (g.nz - 4).to_f32() && solid[g.cell(x, y, iz)] == 0 {
+                p.z = iz
+                if d * (p.vz - bvz) < 0.0 { p.vz = bvz }
+                return
+            }
+            if std.f32.abs(ix) < 0.5 * h * (g.nx - 4).to_f32() && solid[g.cell(ix, y, z)] == 0 {
+                p.x = ix
+                if a * (p.vx - bvx) < 0.0 { p.vx = bvx }
+                return
+            }
+            if iy > 0.0 && iy < h * (g.ny - 4).to_f32() && solid[g.cell(x, iy, z)] == 0 {
+                p.y = iy
+                if c * (p.vy - bvy) < 0.0 { p.vy = bvy }
+                return
+            }
+        }
+    }
+}
+
+/// Place a 6-DOF rigid body into the solver before stepping.
+pub fn RigidBody.place(mut b: RigidBody, mut sim: Solver) {
+    let g = sim.grid
+    b.raster(g, mut sim.solid)
+    sim.moving.clear()
+    b.first_face = sim.moving.len()
+    let v = b.velocity
+    let w = b.omega
+    let lo_x = 1.0e7f32
+    let hi_x = -1.0e7f32
+    let lo_y = 1.0e7f32
+    let hi_y = -1.0e7f32
+    let lo_z = 1.0e7f32
+    let hi_z = -1.0e7f32
+    for m in b.marked {
+        let q = m.to_u64()
+        let (x, y, z) = g.center(q)
+        lo_x = std.num.min(lo_x, x - g.h)
+        hi_x = std.num.max(hi_x, x + g.h)
+        lo_y = std.num.min(lo_y, y - g.h)
+        hi_y = std.num.max(hi_y, y + g.h)
+        lo_z = std.num.min(lo_z, z - g.h)
+        hi_z = std.num.max(hi_z, z + g.h)
+        let rx = x - b.position[0]
+        let ry = y - b.position[1]
+        let rz = z - b.position[2]
+        let vx = v[0] + (w[1] * rz - w[2] * ry)
+        let vy = v[1] + (w[2] * rx - w[0] * rz)
+        let vz = v[2] + (w[0] * ry - w[1] * rx)
+        emit_rigid_face(mut sim.moving, sim.solid, q, 0, 1, vx)
+        emit_rigid_face(mut sim.moving, sim.solid, q, 1, g.nx, vy)
+        emit_rigid_face(mut sim.moving, sim.solid, q, 2, g.slab, vz)
+    }
+    b.end_face = sim.moving.len()
+    if b.marked.is_empty() { return }
+    for p in mut sim.particles {
+        if p.x < lo_x || p.x > hi_x || p.y < lo_y || p.y > hi_y || p.z < lo_z || p.z > hi_z { continue }
+        let q = g.cell(p.x, p.y, p.z)
+        if sim.solid[q] != 0 { evacuate_rigid(mut p, g, sim.solid, q, b) }
+    }
+}
+
+/// Integrate fluid pressure impulse + torque, gravity, damping, and added-mass
+/// stabilization to update linear/angular velocity, position, and quaternion.
+pub fn RigidBody.advance(mut b: RigidBody, sim: Solver, dt: f32) {
+    assert dt > 0.0
+    let g = sim.grid
+    let h = g.h
+    let scale = (b.fluid_density * h * h * h).to_f64()
+    let imp = [0.0f64, 0.0, 0.0]
+    let trq = [0.0f64, 0.0, 0.0]
+    let wet_faces = 0u64
+    let total_faces = b.end_face - b.first_face
+    if sim.wet > 0 {
+        for face in sim.moving[b.first_face..b.end_face] {
+            if sim.occupied[face.fluid] != 0 { wet_faces += 1 }
+            let p = sim.pressure[face.fluid].to_f64()
+            if p == 0.0 { continue }
+            let axis = face.dof % 3
+            let s = p * face.arm.to_f64() * scale
+            imp[axis] += s
+            let (fx, fy, fz) = g.center(face.fluid)
+            let rx = (fx - b.position[0]).to_f64()
+            let ry = (fy - b.position[1]).to_f64()
+            let rz = (fz - b.position[2]).to_f64()
+            if axis == 0 {
+                trq[1] += rz * s
+                trq[2] -= ry * s
+            } else if axis == 1 {
+                trq[0] -= rz * s
+                trq[2] += rx * s
+            } else {
+                trq[0] += ry * s
+                trq[1] -= rx * s
+            }
+        }
+    }
+    let submerge = if total_faces > 0 { wet_faces.to_f32() / total_faces.to_f32() } else { 0.0f32 }
+    let displaced = b.marked.len().to_f32() * h * h * h * b.fluid_density * submerge
+    let eff_mass = b.mass + b.added_mass_factor * displaced
+    for a in 0..3u64 { b.last_impulse[a] = imp[a].to_f32() }
+    for a in 0..3u64 { b.last_torque[a] = trq[a].to_f32() }
+    let damp_lin = 1.0 / (1.0 + dt * b.linear_damping)
+    b.velocity[0] = (b.velocity[0] + b.last_impulse[0] / eff_mass) * damp_lin
+    b.velocity[1] = (b.velocity[1] + b.last_impulse[1] / eff_mass) * damp_lin
+    b.velocity[2] = (b.velocity[2] + (b.last_impulse[2] - b.mass * b.gravity * dt) / eff_mass) * damp_lin
+    let damp_ang = 1.0 / (1.0 + dt * b.angular_damping)
+    let added_i = b.added_mass_factor * displaced * h * h
+    for a in 0..3u64 {
+        b.omega[a] = (b.omega[a] + b.last_torque[a] / (b.inertia[a] + added_i)) * damp_ang
+    }
+    for a in 0..3u64 { b.position[a] += dt * b.velocity[a] }
+    let half_dt = 0.5 * dt
+    let q = b.orientation
+    let wx = b.omega[0]
+    let wy = b.omega[1]
+    let wz = b.omega[2]
+    b.orientation = Quat {
+        w: q.w + half_dt * (-q.x * wx - q.y * wy - q.z * wz),
+        x: q.x + half_dt * (q.w * wx + q.y * wz - q.z * wy),
+        y: q.y + half_dt * (q.w * wy + q.z * wx - q.x * wz),
+        z: q.z + half_dt * (q.w * wz + q.x * wy - q.y * wx),
+    }.normalize()
+}

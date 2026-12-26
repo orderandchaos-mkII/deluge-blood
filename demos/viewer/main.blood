@@ -1,0 +1,348 @@
+// Interactive terminal fluid studio for Deluge + Optics powered by `pkg/tui`.
+// Renders live ray-traced fluid frames at 2x vertical resolution using truecolor
+// half-block cells (`▀`) inside a retained-frame `tui.View` canvas.
+namespace viewer
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Step
+    CycleMaterial
+    CycleToneMap
+    OrbitLeft
+    OrbitRight
+    Reset
+    Quit
+}
+
+@derive(Copy, Eq)
+pub enum Preset {
+    Water
+    Wine
+    Honey
+    Blood
+}
+
+pub fn Preset.name(p: Preset) -> str {
+    match p {
+        .Water => "Water"
+        .Wine => "Wine"
+        .Honey => "Honey"
+        .Blood => "Blood"
+    }
+}
+
+pub fn Preset.next(p: Preset) -> Preset {
+    match p {
+        .Water => .Wine
+        .Wine => .Honey
+        .Honey => .Blood
+        .Blood => .Water
+    }
+}
+
+pub fn Preset.viscosity(p: Preset) -> f32 {
+    match p {
+        .Water => 0.0001
+        .Wine => 0.0005
+        .Honey => 0.015
+        .Blood => 0.003
+    }
+}
+
+pub fn Preset.liquid(p: Preset) -> optics.Liquid {
+    match p {
+        .Water => optics.Liquid {
+            ior: 1.333, roughness: 0.03,
+            extinction: optics.v3(1.8, 0.35, 0.12),
+            return_color: optics.v3(0.0, 0.0, 0.0),
+        }
+        .Wine => optics.Liquid {
+            ior: 1.34, roughness: 0.04,
+            extinction: optics.v3(1.4, 14.0, 18.0),
+            return_color: optics.v3(0.08, 0.01, 0.01),
+        }
+        .Honey => optics.Liquid {
+            ior: 1.49, roughness: 0.06,
+            extinction: optics.v3(0.9, 4.5, 16.0),
+            return_color: optics.v3(0.18, 0.09, 0.01),
+        }
+        .Blood => optics.Liquid {
+            ior: 1.36, roughness: 0.05,
+            extinction: optics.v3(2.8, 22.0, 26.0),
+            return_color: optics.v3(0.14, 0.008, 0.008),
+        }
+    }
+}
+
+pub fn tonemap_name(m: optics.ToneMap) -> str {
+    match m {
+        .Clamp => "Clamp"
+        .Reinhard => "Reinhard"
+        .Aces => "ACES"
+        .AgX => "AgX"
+    }
+}
+
+pub fn tonemap_next(m: optics.ToneMap) -> optics.ToneMap {
+    match m {
+        .Clamp => .Reinhard
+        .Reinhard => .Aces
+        .Aces => .AgX
+        .AgX => .Clamp
+    }
+}
+
+pub struct Studio {
+    pub sim: deluge.Solver
+    pub preset: Preset
+    pub tonemap: optics.ToneMap
+    pub azimuth_deg: i32
+    pub step_count: u64
+    pub frame: optics.Image
+    pub frame_w: u64
+    pub frame_h: u64
+    pub dirty_render: bool
+}
+
+priv fn build_solver(preset: Preset) -> deluge.Solver {
+    let grid = deluge.Grid.new(0.6, 0.6, 0.5, 0.05)
+    let opt = deluge.Options {
+        transfer: .Apic,
+        viscosity: preset.viscosity(),
+        advection: .Midpoint,
+        preconditioner: .Multigrid,
+    }
+    let sim = deluge.Solver.new(grid, grid.capacity(0.08), opt)
+    let col = deluge.bounds(0.0, 0.18, 0.18, 0.32, 0.22, 0.30)
+    sim.fill(col, 0.0, 0.0, 0.0)
+    sim
+}
+
+pub fn Studio.new() -> Studio {
+    let preset = Preset.Water
+    let sim = build_solver(preset)
+    let empty = optics.Image { width: 0, height: 0, channels: 3, pixels: [] }
+    Studio {
+        sim,
+        preset,
+        tonemap: .AgX,
+        azimuth_deg: -35,
+        step_count: 0,
+        frame: empty,
+        frame_w: 0,
+        frame_h: 0,
+        dirty_render: true,
+    }
+}
+
+pub fn Studio.advance(mut s: Studio, substeps: u64) needs { std.tasks.Tasks } {
+    for _ in 0..substeps {
+        let bound = s.sim.step_bound(s.sim.speed(), 0.75)
+        let dt = std.num.min(0.008, bound)
+        s.sim.step_parallel(dt)
+        s.step_count += 1
+    }
+    s.dirty_render = true
+}
+
+pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.tasks.Tasks } {
+    if width == 0 || height == 0 { return }
+    if !s.dirty_render && s.frame_w == width && s.frame_h == height { return }
+    let n = s.sim.particles.len()
+    let xyz = Vec.with_capacity<f32>(3 * n)
+    for i in 0..n {
+        let p = s.sim.particles[i]
+        xyz.push(p.x)
+        xyz.push(p.y)
+        xyz.push(p.z)
+    }
+    let rad = s.azimuth_deg.to_f32() * 0.0174532925
+    let (sn, cs) = std.f32.sin_cos(rad)
+    let radius = 0.95
+    let eye = optics.v3(radius * sn, 0.3 - radius * cs, 0.42)
+    let target = optics.v3(0.0, 0.3, 0.14)
+    let lens = optics.Lens.look_at(
+        eye, target, optics.v3(0.0, 0.0, 1.0),
+        width.to_f32() * 1.35, width.to_f32() * 0.5, height.to_f32() * 0.5
+    )
+    let projection = optics.Projection { lens, frame_width: width.to_f32(), frame_height: height.to_f32() }
+    let env = optics.Environment { projection, sky: optics.rgb8(26, 42, 68) }
+    env.objects.push(optics.block(deluge.bounds(0.0, 0.3, -0.02, 4.0, 4.0, 0.04), optics.rgb8(170, 182, 196)))
+    env.objects.push(optics.block(deluge.bounds(0.0, 0.65, 0.25, 0.8, 0.06, 0.55), optics.rgb8(120, 132, 148)))
+    env.build_bvh()
+
+    let settings = optics.RenderSettings.new(.Preview, width, height)
+    settings.surface.samples_per_cell = 1.25
+    settings.exposure.samples = 1
+    let .Ok(view) = try settings.prepare(xyz, s.sim.grid.h, s.preset.liquid(), env, []) else { return }
+    let linear = view.expose(settings.exposure)
+    s.frame = optics.develop_with_parallel(linear, width, height, s.tonemap)
+    s.frame_w = width
+    s.frame_h = height
+    s.dirty_render = false
+}
+
+pub fn draw(s: Studio, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
+        v.row(tui.Box { width: .Fill, padding: .xy(1, 0), gap: 2 }) { mut v =>
+            v.text("DELUGE STUDIO", .{ bold: true })
+            v.badge(s.preset.name())
+            v.badge(tonemap_name(s.tonemap))
+            v.text("Step ${s.step_count} | ${s.sim.particles.len()} pts | Az ${s.azimuth_deg} deg")
+        }
+        v.divider()
+        v.canvas("viewport", .{ width: .Fill, height: .Fill, tag: 1u32 })
+        v.divider()
+        v.row(tui.Box { width: .Fill, padding: .xy(1, 0), gap: 1 }) { mut v =>
+            v.button("step", "Step [Spc]", .Step)
+            v.button("mat", "Mat [m]", .CycleMaterial)
+            v.button("tm", "Tone [t]", .CycleToneMap)
+            v.button("left", "Orb- [a]", .OrbitLeft)
+            v.button("right", "Orb+ [d]", .OrbitRight)
+            v.button("reset", "Reset [r]", .Reset)
+            v.button("quit", "Quit [q]", .Quit)
+        }
+    }
+}
+
+pub fn update(mut s: Studio, msg: Msg) -> tui.Action needs { std.tasks.Tasks } {
+    match msg {
+        .Step => {
+            s.advance(2)
+            .Redraw
+        }
+        .CycleMaterial => {
+            s.preset = s.preset.next()
+            s.sim.config.viscosity = s.preset.viscosity()
+            s.dirty_render = true
+            .Redraw
+        }
+        .CycleToneMap => {
+            s.tonemap = tonemap_next(s.tonemap)
+            s.dirty_render = true
+            .Redraw
+        }
+        .OrbitLeft => {
+            s.azimuth_deg -= 15
+            s.dirty_render = true
+            .Redraw
+        }
+        .OrbitRight => {
+            s.azimuth_deg += 15
+            s.dirty_render = true
+            .Redraw
+        }
+        .Reset => {
+            s.sim = build_solver(s.preset)
+            s.step_count = 0
+            s.dirty_render = true
+            .Redraw
+        }
+        .Quit => .Quit
+    }
+}
+
+pub fn key_to_msg(ev: terminal.Event) -> Option<Msg> {
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Some(.Quit) }
+    if tui.matches_chord(tui.chord(' ', 0), ev) { return .Some(.Step) }
+    if tui.matches_chord(tui.chord('m', 0), ev) { return .Some(.CycleMaterial) }
+    if tui.matches_chord(tui.chord('t', 0), ev) { return .Some(.CycleToneMap) }
+    if tui.matches_chord(tui.chord('a', 0), ev) { return .Some(.OrbitLeft) }
+    if tui.matches_chord(tui.chord('d', 0), ev) { return .Some(.OrbitRight) }
+    if tui.matches_chord(tui.chord('r', 0), ev) { return .Some(.Reset) }
+    .None
+}
+
+/// Blit a ray-traced `optics.Image` into `g` using upper half-blocks (`▀`)
+/// so every terminal cell renders 2 vertical 24-bit RGB pixels.
+pub fn paint_viewport(frame: optics.Image, area: ui.tokens.Area, mut g: terminal.Grid) {
+    let w = std.num.min(area.w.to_u64(), frame.width)
+    let rows = std.num.min(area.h.to_u64(), frame.height / 2)
+    if w == 0 || rows == 0 { return }
+    let px = frame.pixels
+    let fw = frame.width
+    let x0 = area.x.to_u64()
+    let y0 = area.y.to_u64()
+    let half = std.text.Char(0x2580u32)
+    for cy in 0..rows {
+        let top_row = (2 * cy) * fw * 3
+        let bot_row = (2 * cy + 1) * fw * 3
+        for cx in 0..w {
+            let t = top_row + 3 * cx
+            let b = bot_row + 3 * cx
+            let fg = terminal.rgb(px[t], px[t + 1], px[t + 2])
+            let bg = terminal.rgb(px[b], px[b + 1], px[b + 2])
+            terminal.put_char(mut g, x0 + cx, y0 + cy, half, terminal.style_fg_bg(fg, bg))
+        }
+    }
+}
+
+/// Ensure the studio's cached frame matches the current viewport dimensions
+/// (full terminal width, height minus the 4 chrome rows, x2 vertical pixels).
+pub fn Studio.prepare_viewport(mut s: Studio, cols: u16, rows: u16) needs { std.tasks.Tasks } {
+    let w = cols.to_u64()
+    let vh = if rows > 4 { (rows - 4).to_u64() * 2 } else { 2 }
+    s.render_frame(w, vh)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let config = tui.RunConfig { title: "Deluge Studio" }
+        let h = tui.open_host(config)
+        let state = Studio.new()
+        if !h.is_tty() {
+            // Headless / piped invocation: render one preview frame and exit cleanly.
+            state.advance(1)
+            state.render_frame(40, 24)
+            let _ = terminal.Host.close(move h)
+            return if state.frame.pixels.len() == 40 * 24 * 3 { 0 } else { 1 }
+        }
+        let ws = h.size()
+        let cols = if ws.ws_col > 0 { ws.ws_col } else { 80u16 }
+        let rows = if ws.ws_row > 0 { ws.ws_row } else { 24u16 }
+        let rt = tui.Runtime.new<Msg>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wch = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wch)
+        let scratch: [u8; 4096] = [0; 4096]
+        let events = Vec.with_capacity<terminal.Event>(32u64)
+        let quit = false
+        while !quit && h.is_tty() {
+            if rt.is_dirty() {
+                state.prepare_viewport(rt.cols, rt.rows)
+                let now = h.now()
+                let _ = rt.render_with_canvas(
+                    now,
+                    { mut v => draw(state, mut v) },
+                    { d, l, mut g =>
+                        tui.paint_each_canvas(d, l, mut g) { _slot, area, mut g =>
+                            paint_viewport(state.frame, area, mut g)
+                        }
+                    },
+                )
+                if !rt.flush(mut h) { break }
+            }
+            let dl = rt.keys.wait_deadline(0u64)
+            rt.compact_rx()
+            let ready = rt.poll_host(mut h, wch, dl, mut scratch)
+            if ready < 0 { break }
+            events.clear()
+            rt.step_bytes(b"", h.now(), mut events)
+            for ev in events {
+                if ev is .Resize { cols: nc, rows: nr } {
+                    rt.resize(nc.to_u16(), nr.to_u16())
+                    rt.mark_dirty()
+                } else if rt.route_event(ev) is .Some(mi) {
+                    let act = update(mut state, rt.view.msgs[mi.to_u64()])
+                    if act is .Quit { quit = true; break }
+                    if act is .Redraw { rt.mark_dirty() }
+                } else if key_to_msg(ev) is .Some(msg) {
+                    let act = update(mut state, msg)
+                    if act is .Quit { quit = true; break }
+                    if act is .Redraw { rt.mark_dirty() }
+                }
+            }
+        }
+        let rc = terminal.Host.close(move h)
+        if rc == 0 { 0 } else { 1 }
+    }
+}

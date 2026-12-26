@@ -1,0 +1,51 @@
+namespace optics
+
+priv fn bench_field() -> deluge.Field {
+    let grid = deluge.Grid.new(0.8,0.8,0.6,0.05)
+    let sim = deluge.Solver.new(grid,0,deluge.Options {})
+    sim.fill(deluge.bounds(0.0,0.4,0.25,0.4,0.4,0.4),0.0,0.0,0.0)
+    let frame = sim.snapshot()
+    let .Ok(field) = try deluge.reconstruct(frame.xyz,frame.h,deluge.SurfaceOptions { samples_per_cell:2.0 }) else {
+        return deluge.Field { nx:2,ny:2,nz:2,plane:4,dx:0.1,x0:0.0,y0:0.0,z0:0.0,iso:0.5,density:Vec.filled<f32>(8,0.0),support:[] }
+    }
+    field
+}
+
+pub fn bench_volume_index(mut b: std.perf.Bencher) -> u64 {
+    let base = bench_field()
+    let sum = 0u64
+    while b.step() {
+        let v = Volume.new(base.clone())
+        sum = sum.wrapping_add(v.leaf.len())
+    }
+    sum
+}
+
+pub fn bench_expose_serial(mut b: std.perf.Bencher) -> u64 {
+    let lens = Lens.look_at(v3(0.9,-1.2,0.7),v3(0.0,0.4,0.25),v3(0.0,0.0,1.0),90.0,48.0,30.0)
+    let projection = Projection { lens,frame_width:96.0,frame_height:60.0 }
+    let scene = Environment { projection,sky:rgb8(50,80,115) }
+    scene.objects.push(block(deluge.bounds(0.0,0.4,-0.05,4.0,4.0,0.1),rgb8(180,190,200)))
+    let field = bench_field()
+    let volume = Volume.new(field)
+    let light = Irradiance.new(volume.field,ScatterLights {})
+    let view = View { volume,liquid:Liquid.from_transmission(v3(0.3,0.7,0.9),0.05),scene,light }
+    let ex = Exposure { width:96,height:60,samples:2 }
+    let sum = 0u64
+    while b.step() {
+        let px = view.expose_serial(ex)
+        sum = sum.wrapping_add(std.f32.to_bits(px[3*(30*96+48)]).to_u64())
+    }
+    sum
+}
+
+pub fn bench_png_encode(mut b: std.perf.Bencher) -> u64 {
+    let img = Image.black(320,200,3)
+    for i in 0..img.pixels.len() { img.pixels[i] = ((i*37+i/13)%256).to_u8() }
+    let sum = 0u64
+    while b.step() {
+        let bytes = img.png()
+        sum = sum.wrapping_add(bytes.len())
+    }
+    sum
+}

@@ -5,6 +5,7 @@
 namespace deluge
 
 @inline(always)
+@overflow(wrap)
 priv fn affine_scatter(mut g: [f32], mut m: [f32], c: [f32], r: u64, axis: u64, row: u64, slab: u64, value: f32, x: f32, y: f32, z: f32) {
     let i = x.to_u64()
     let j = y.to_u64()
@@ -36,6 +37,7 @@ priv fn affine_scatter(mut g: [f32], mut m: [f32], c: [f32], r: u64, axis: u64, 
     }
 }
 
+@overflow(wrap)
 priv fn deposit_affine(pts: [Particle], c: [f32], mut velocity: [f32], mut mass: [f32], mut occ: [u8], grid: Grid) {
     let row = grid.nx*3
     let slab = grid.slab*3
@@ -54,6 +56,7 @@ priv fn deposit_affine(pts: [Particle], c: [f32], mut velocity: [f32], mut mass:
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn gradient(g: [f32], mut c: [f32], r: u64, axis: u64, row: u64, slab: u64, x: f32, y: f32, z: f32) {
     let i = x.to_u64()
     let j = y.to_u64()
@@ -79,6 +82,7 @@ priv fn gradient(g: [f32], mut c: [f32], r: u64, axis: u64, row: u64, slab: u64,
     c[r+2] = (1.0-dy)*(cx-ax)+dy*(ex-bx)
 }
 
+@overflow(wrap)
 priv fn affine_gradients(pts: [Particle], velocity: [f32], mut c: [f32], grid: Grid) {
     let row = grid.nx*3
     let slab = grid.slab*3

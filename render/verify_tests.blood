@@ -1,0 +1,135 @@
+namespace optics
+
+priv fn tape_f32(mut t: std.Tape, lo: f32, hi: f32) -> f32 {
+    let raw = t.uint_span(0u64, 65535u64)
+    lo + (hi - lo) * (raw.to_f32() / 65535.0)
+}
+
+priv fn eval_cubic(p: Cubic, t: f32) -> f32 { ((p.a * t + p.b) * t + p.c) * t + p.d }
+
+test "verify property: first_root finds accurate earliest roots across random cubics" {
+    verify.property(verify.TrialOptions { seed: 505, trials: 250, name: "cubic_first_root" }) { mut t =>
+        let c = Cubic {
+            a: tape_f32(mut t, -4.0, 4.0),
+            b: tape_f32(mut t, -4.0, 4.0),
+            c: tape_f32(mut t, -4.0, 4.0),
+            d: tape_f32(mut t, -2.0, 2.0),
+        }
+        let root = first_root(c)
+        if root >= 0.0 {
+            if root > 1.0001 { return false }
+            let val = eval_cubic(c, root)
+            if std.f32.abs(val) > 0.005 { return false }
+        } else {
+            // If no root reported, dense interior samples must not cross sign cleanly.
+            let s0 = eval_cubic(c, 0.0)
+            for k in 1..=64u64 {
+                let s1 = eval_cubic(c, k.to_f32() / 64.0)
+                if (s0 > 0.001 && s1 < -0.001) || (s0 < -0.001 && s1 > 0.001) { return false }
+            }
+        }
+        true
+    }
+}
+
+test "verify property: fresnel and Beer-Lambert transmittance satisfy energy laws" {
+    verify.property(verify.TrialOptions { seed: 606, trials: 200, name: "fresnel_beer" }) { mut t =>
+        let cos_i = tape_f32(mut t, 0.01, 1.0)
+        let eta = tape_f32(mut t, 0.5, 2.0)
+        let (r, ct) = fresnel(cos_i, eta)
+        if !(r >= 0.0 && r <= 1.00001) { return false }
+        if ct < 0.0 && r != 1.0 { return false }
+        let sigma = v3(tape_f32(mut t, 0.0, 20.0), tape_f32(mut t, 0.0, 20.0), tape_f32(mut t, 0.0, 20.0))
+        let d1 = tape_f32(mut t, 0.0, 0.25)
+        let d2 = tape_f32(mut t, 0.0, 0.25)
+        let lhs = transmittance(sigma, d1).hadamard(transmittance(sigma, d2))
+        let rhs = transmittance(sigma, d1 + d2)
+        lhs.sub(rhs).dot(lhs.sub(rhs)) < 0.00001
+    }
+}
+
+test "verify property: PNG round-trips arbitrary small images and never traps on garbage" {
+    verify.property(verify.TrialOptions { seed: 707, trials: 80, name: "png_property" }) { mut t =>
+        let w = t.uint_span(1u64, 19u64)
+        let h = t.uint_span(1u64, 15u64)
+        let ch_i = t.uint_span(0u64, 2u64)
+        let ch = if ch_i == 0 { 1u64 } else if ch_i == 1 { 3u64 } else { 4u64 }
+        let px = Vec.with_capacity<u8>(w * h * ch)
+        for _ in 0..w * h * ch { px.push(t.uint_span(0u64, 255u64).to_u8()) }
+        let wire = png_encode(px, w, h, ch)
+        let .Ok(dec) = try png_decode(wire) else { return false }
+        if dec.width != w || dec.height != h || dec.channels != ch || dec.pixels != px { return false }
+        // Corrupt a random byte inside wire and confirm decoder does not trap.
+        let flip = t.uint_span(0u64, wire.len() - 1)
+        wire[flip] ^= 0xffu8
+        let _ = try png_decode(wire)
+        true
+    }
+}
+
+test "verify property: all ToneMap modes map positive HDR radiance into [0,1]" {
+    verify.property(verify.TrialOptions { seed: 808, trials: 200, name: "tonemap_bounds" }) { mut t =>
+        let c = v3(tape_f32(mut t, 0.0, 50.0), tape_f32(mut t, 0.0, 50.0), tape_f32(mut t, 0.0, 50.0))
+        let modes: [ToneMap; 4] = [.Clamp, .Reinhard, .Aces, .AgX]
+        for mode in modes {
+            let m = tonemap_rgb(c, mode)
+            if !(m.min() >= 0.0 && m.max() <= 1.0 && std.f32.is_finite(m.x + m.y + m.z)) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "verify compare: SIMD mask4 matches scalar mixed across random fields" {
+    verify.compare(
+        verify.TrialOptions { seed: 909, trials: 100, name: "mask4_vs_mixed" },
+        { mut t =>
+            let nx = t.uint_span(5u64, 12u64)
+            let ny = t.uint_span(2u64, 6u64)
+            let nz = t.uint_span(2u64, 5u64)
+            let out = Vec.with_capacity<u32>(3 + nx * ny * nz)
+            out.push(nx.to_u32())
+            out.push(ny.to_u32())
+            out.push(nz.to_u32())
+            for _ in 0..nx * ny * nz {
+                out.push(std.f32.to_bits(tape_f32(mut t, 0.0, 1.0)))
+            }
+            out
+        },
+        { inp =>
+            let nx = inp[0].to_u64()
+            let ny = inp[1].to_u64()
+            let nz = inp[2].to_u64()
+            let plane = nx * ny
+            let d = Vec.with_capacity<f32>(plane * nz)
+            for k in 0..plane * nz { d.push(std.f32.from_bits(inp[3 + k])) }
+            let f = deluge.Field { nx, ny, nz, plane, dx: 0.1, x0: 0.0, y0: 0.0, z0: 0.0, iso: 0.5, density: d, support: [] }
+            let v = Volume.new(f)
+            let bits = Vec.with_capacity<u64>(v.leaf.len())
+            for m in v.leaf { bits.push(m) }
+            bits
+        },
+        { inp =>
+            let nx = inp[0].to_u64()
+            let ny = inp[1].to_u64()
+            let nz = inp[2].to_u64()
+            let plane = nx * ny
+            let d = Vec.with_capacity<f32>(plane * nz)
+            for k in 0..plane * nz { d.push(std.f32.from_bits(inp[3 + k])) }
+            let row = (nx + 2) / 4
+            let slab = row * ((ny + 2) / 4)
+            let leaf = Vec.filled<u64>(slab * ((nz + 2) / 4), 0u64)
+            for z in 0..nz - 1 {
+                for y in 0..ny - 1 {
+                    for x in 0..nx - 1 {
+                        if mixed(d, x + y * nx + z * plane, nx, plane, 0.5) {
+                            leaf[x / 4 + (y / 4) * row + (z / 4) * slab] |= bit(x, y, z)
+                        }
+                    }
+                }
+            }
+            leaf
+        },
+    )
+}

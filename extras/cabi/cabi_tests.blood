@@ -1,0 +1,22 @@
+namespace deluge.cabi
+
+test "C ABI exports simulate, reconstruct, and render cleanly and emit C11 headers" {
+    assert deluge_abi_version() == 0x0002_0000u32
+    let hdr = c_types_header()
+    assert hdr.contains("DELUGE_CABI_TYPES_H") && hdr.contains("SimConfigC") && hdr.contains("RenderConfigC")
+    let cfg = SimConfigC {
+        width: 0.4, depth: 0.4, height: 0.4, cell_h: 0.08,
+        viscosity: 0.001, dt: 0.005, steps: 4, transfer_mode: 2
+    }
+    let xyz = Vec.filled<f32>(3 * 512, 0.0)
+    let count = deluge_simulate_column_xyz(cfg, mut xyz)
+    assert count > 0
+    let rcfg = RenderConfigC { width: 16, height: 12, samples: 1, tonemap: 3, samples_per_cell: 1.0, cell_h: 0.08 }
+    let liq = LiquidC { ior: 1.333, roughness: 0.04, ext_r: 1.5, ext_g: 0.4, ext_b: 0.2, ret_r: 0.0, ret_g: 0.0, ret_b: 0.0 }
+    let rgb = Vec.filled<u8>(16 * 12 * 3, 0u8)
+    let rc = deluge_render_rgb8(xyz[..3 * count.to_u64()], rcfg, liq, mut rgb)
+    assert rc == 0
+    // Invalid dimensions return negative status instead of trapping.
+    let bad = SimConfigC { width: 0.0, depth: 0.4, height: 0.4, cell_h: 0.0, viscosity: 0.0, dt: 0.01, steps: 1, transfer_mode: 0 }
+    assert deluge_simulate_column_xyz(bad, mut xyz) < 0
+}

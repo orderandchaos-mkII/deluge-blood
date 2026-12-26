@@ -54,3 +54,43 @@ test "both implicit viscosity models reuse the warmed pressure and diffusion wor
         assert tank.viscous_stats.iterations > 0 && std.f32.is_finite(tank.viscous_stats.final_rms)
     }
 }
+
+test "scoped tasks run independent solvers concurrently with identical results" {
+    let a = pool_case(.Pic)
+    a.step(0.002)
+    let b = provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork {
+                let s = pool_case(.Pic)
+                s.step_parallel(0.002)
+                s
+            }
+            t.join_ok()
+        }
+    }
+    assert a.stats.final_rms == b.stats.final_rms
+    for j in 0..a.particles.len() {
+        assert std.f32.to_bits(a.particles[j].x) == std.f32.to_bits(b.particles[j].x)
+        assert std.f32.to_bits(a.particles[j].z) == std.f32.to_bits(b.particles[j].z)
+    }
+}
+
+test "parallel grid faces and projection match serial bits on larger grids" {
+    let g = Grid.new(1.5,1.5,1.5,0.0625)
+    assert g.size >= 16384
+    let left = Solver.new(g,g.capacity(0.6),Options { transfer:.Flip { fraction:0.98 } })
+    let right = Solver.new(g,g.capacity(0.6),Options { transfer:.Flip { fraction:0.98 } })
+    left.fill(bounds(0.0,0.5,0.5,1.0,0.75,0.75),0.2,0.1,-0.05)
+    right.fill(bounds(0.0,0.5,0.5,1.0,0.75,0.75),0.2,0.1,-0.05)
+    left.step(0.003)
+    provide { std.tasks.PoolTasks } { right.step_parallel(0.003) }
+    assert left.stats.final_rms == right.stats.final_rms
+    for j in 0..left.particles.len() {
+        assert std.f32.to_bits(left.particles[j].x) == std.f32.to_bits(right.particles[j].x)
+        assert std.f32.to_bits(left.particles[j].y) == std.f32.to_bits(right.particles[j].y)
+        assert std.f32.to_bits(left.particles[j].z) == std.f32.to_bits(right.particles[j].z)
+        assert std.f32.to_bits(left.particles[j].vx) == std.f32.to_bits(right.particles[j].vx)
+        assert std.f32.to_bits(left.particles[j].vy) == std.f32.to_bits(right.particles[j].vy)
+        assert std.f32.to_bits(left.particles[j].vz) == std.f32.to_bits(right.particles[j].vz)
+    }
+}

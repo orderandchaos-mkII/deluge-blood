@@ -2,12 +2,13 @@ namespace deluge
 
 /// Component diffusion trades shear coupling for a smaller workspace.
 /// Strain solves for all three velocity components together.
-@derive(Copy)
+@derive(Copy, std.Json)
 pub enum ViscosityModel { Component, Strain }
 
 // Explicit face-centred Laplacian for low kinematic viscosities in m²/s.
 // Neumann at a missing sample, zero normal speed at an immobile solid.
 // Diffuse in a separate array so exchange between valid faces is symmetric.
+@overflow(wrap)
 priv fn diffuse(mut v: [f32], mut delta: [f32], mass: [f32], solid: [u8], nx: u64, slab: u64, nu_dt_h2: f32) {
     assert nu_dt_h2 >= 0.0 && nu_dt_h2 <= 0.166667
     std.slice.fill(mut delta,0.0)
@@ -29,7 +30,7 @@ priv fn diffuse(mut v: [f32], mut delta: [f32], mass: [f32], solid: [u8], nx: u6
             }
         }
     }
-    for i in 0..v.len() { v[i] += delta[i] }
+    simd_add_inplace(mut v,delta)
 }
 
 // For a = nu*dt/h² and graph Laplacian L, solve
@@ -37,6 +38,7 @@ priv fn diffuse(mut v: [f32], mut delta: [f32], mass: [f32], solid: [u8], nx: u6
 // keeps a uniform field exactly constant, even when a is very small.
 // Unoccupied neighbours carry no traction. On a flat stationary wall
 // the tangential sample is half a cell away, hence 2*wall_friction.
+@overflow(wrap)
 priv fn viscous_component(mut s: Solver, axis: u64, a: f32) -> Residual {
     let g = s.grid
     let strides = [1u64,g.nx,g.slab]
@@ -77,10 +79,15 @@ priv fn viscous_component(mut s: Solver, axis: u64, a: f32) -> Residual {
 }
 
 priv fn apply_viscosity(mut s: Solver, a: f32) {
+    apply_viscosity_dt(mut s, a, 1.0)
+}
+
+priv fn apply_viscosity_dt(mut s: Solver, a: f32, dt: f32) {
     assert a >= 0.0 && std.f32.is_finite(a)
-    if a == 0.0 { return }
-    if s.config.viscosity_model is .Strain {
-        s.viscous_stats = solve_strain(mut s.strain,mut s.velocity,s.mass,s.occupied,s.solid,s.grid,s.config,a)
+    let non_newtonian = !(s.config.rheology is .Newtonian)
+    if a == 0.0 && !non_newtonian { return }
+    if s.config.viscosity_model is .Strain || non_newtonian {
+        s.viscous_stats = solve_strain(mut s.strain,mut s.velocity,s.mass,s.occupied,s.solid,s.grid,s.config,a,dt)
         return
     }
     // Forward Euler has a six-neighbour stability bound of 1/6.

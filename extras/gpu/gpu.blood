@@ -1,0 +1,170 @@
+// Single-source-of-truth GPU buffer layouts (C11, Metal, WGSL, HLSL) via
+// Blood's `abi` derivers and capability-safe linear GPU compute dispatch via `gpu.Gpu`.
+namespace deluge.gpu
+
+@repr(C)
+@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct GpuParticle {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub pad0: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub pad1: f32
+}
+
+@repr(C)
+@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct GpuVolumeHeader {
+    pub nx: u32
+    pub ny: u32
+    pub nz: u32
+    pub plane: u32
+    pub x0: f32
+    pub y0: f32
+    pub z0: f32
+    pub dx: f32
+    pub iso: f32
+    pub pad0: f32
+    pub pad1: f32
+    pub pad2: f32
+}
+
+@repr(C)
+@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl, Copy)
+pub struct GpuLiquid {
+    pub ior: f32
+    pub roughness: f32
+    pub pad0: f32
+    pub pad1: f32
+    pub ext_r: f32
+    pub ext_g: f32
+    pub ext_b: f32
+    pub pad2: f32
+    pub ret_r: f32
+    pub ret_g: f32
+    pub ret_b: f32
+    pub pad3: f32
+}
+
+pub fn metal_shader_header() -> str {
+    abi.metal_header([
+        abi.Metal.metal_decl(Option<GpuParticle>.None),
+        abi.Metal.metal_decl(Option<GpuVolumeHeader>.None),
+        abi.Metal.metal_decl(Option<GpuLiquid>.None),
+    ])
+}
+
+pub fn wgsl_shader_header() -> str {
+    abi.wgsl_header([
+        abi.Wgsl.wgsl_decl(Option<GpuParticle>.None),
+        abi.Wgsl.wgsl_decl(Option<GpuVolumeHeader>.None),
+        abi.Wgsl.wgsl_decl(Option<GpuLiquid>.None),
+    ])
+}
+
+pub fn hlsl_shader_header() -> str {
+    abi.hlsl_header([
+        abi.Hlsl.hlsl_decl(Option<GpuParticle>.None),
+        abi.Hlsl.hlsl_decl(Option<GpuVolumeHeader>.None),
+        abi.Hlsl.hlsl_decl(Option<GpuLiquid>.None),
+    ])
+}
+
+/// Complete WGSL compute shader for 4x4x4 volume surface-cell bitmask
+/// classification, using the exact Blood-generated `GpuVolumeHeader` layout.
+pub fn wgsl_classify_shader() -> str {
+    let hdr = wgsl_shader_header()
+    let body = "\n@group(0) @binding(0) var<uniform> vol: GpuVolumeHeader;\n@group(0) @binding(1) var<storage, read> density: array<f32>;\n@group(0) @binding(2) var<storage, read_write> leaf: array<u32>;\n@compute @workgroup_size(4, 4, 4)\nfn classify_leaf(@builtin(global_invocation_id) gid: vec3<u32>) {\n  if (gid.x + 1u >= vol.nx || gid.y + 1u >= vol.ny || gid.z + 1u >= vol.nz) { return; }\n  let i = gid.x + gid.y * vol.nx + gid.z * vol.plane;\n  let s = density[i] >= vol.iso;\n  let mix_ = ((density[i + 1u] >= vol.iso) != s) || ((density[i + vol.nx] >= vol.iso) != s);\n  if (mix_) { leaf[gid.x / 4u] = 1u; }\n}\n"
+    let out = hdr.clone()
+    out.push(body)
+    out
+}
+
+priv fn pack_volume_header(f: deluge.Field) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(48)
+    out.push_u32_le(f.nx.to_u32())
+    out.push_u32_le(f.ny.to_u32())
+    out.push_u32_le(f.nz.to_u32())
+    out.push_u32_le(f.plane.to_u32())
+    out.push_u32_le(std.f32.to_bits(f.x0))
+    out.push_u32_le(std.f32.to_bits(f.y0))
+    out.push_u32_le(std.f32.to_bits(f.z0))
+    out.push_u32_le(std.f32.to_bits(f.dx))
+    out.push_u32_le(std.f32.to_bits(f.iso))
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out
+}
+
+/// Capability-safe GPU compute dispatch host: uploads a `deluge.Field` into
+/// linear `gpu.Buffer` handles, compiles the WGSL classifier, binds all three
+/// buffers, dispatches workgroups, waits on the fence, and releases all linear
+/// handles deterministically via `defer`.
+pub fn dispatch_classify(f: deluge.Field) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let hdr_bytes = pack_volume_header(f)
+    let density_bytes = Vec.with_capacity<u8>(f.density.len() * 4)
+    for v in f.density { density_bytes.push_u32_le(std.f32.to_bits(v)) }
+    let leaf_cells = ((f.nx + 2) / 4) * ((f.ny + 2) / 4) * ((f.nz + 2) / 4)
+    let leaf_bytes = std.num.max(16u64, leaf_cells * 8)
+
+    let uniform_usage = gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
+    let storage_in = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    let storage_out = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+
+    let ubuf = gpu.Gpu.create_buffer(gpu.BufferDesc { size: hdr_bytes.len(), usage: uniform_usage, memory: .HostVisible })?
+    defer gpu.Gpu.destroy_buffer(move ubuf)
+    let dbuf = gpu.Gpu.create_buffer(gpu.BufferDesc { size: density_bytes.len(), usage: storage_in, memory: .DevicePrivate })?
+    defer gpu.Gpu.destroy_buffer(move dbuf)
+    let lbuf = gpu.Gpu.create_buffer(gpu.BufferDesc { size: leaf_bytes, usage: storage_out, memory: .DevicePrivate })?
+    defer gpu.Gpu.destroy_buffer(move lbuf)
+
+    gpu.Gpu.write_buffer(mut ubuf, 0, hdr_bytes)?
+    gpu.Gpu.write_buffer(mut dbuf, 0, density_bytes)?
+
+    let wgsl = wgsl_classify_shader()
+    let wgsl_bytes = Vec.with_capacity<u8>(wgsl.len())
+    wgsl_bytes.push_str(wgsl)
+    let shader = gpu.Gpu.compile_shader(.Wgsl, wgsl_bytes)?
+    defer gpu.Gpu.destroy_shader(move shader)
+    let pipe = gpu.Gpu.create_compute_pipeline(shader, "classify_leaf")?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let bind_err: Option<gpu.Error> = try {
+        gpu.Gpu.bind_buffer(mut bgb, 0, ubuf, 0, hdr_bytes.len())?
+        gpu.Gpu.bind_buffer(mut bgb, 1, dbuf, 0, density_bytes.len())?
+        gpu.Gpu.bind_buffer(mut bgb, 2, lbuf, 0, leaf_bytes)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    if bind_err is .Some(err) {
+        gpu.Gpu.discard_bind_group(move bgb)
+        fail err
+    }
+    let bg = gpu.Gpu.build_bind_group(move bgb)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let pass = gpu.Gpu.begin_compute(move enc)?
+    let gx = ((f.nx + 3) / 4).to_u32()
+    let gy = ((f.ny + 3) / 4).to_u32()
+    let gz = ((f.nz + 3) / 4).to_u32()
+    let pass_err: Option<gpu.Error> = try {
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0, bg)?
+        gpu.Gpu.dispatch(mut pass, gx, gy, gz)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    let enc2 = gpu.Gpu.end_compute(move pass)?
+    if pass_err is .Some(err) {
+        gpu.Gpu.discard_encoder(move enc2)
+        fail err
+    }
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+    fence
+}

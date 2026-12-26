@@ -1,0 +1,143 @@
+// Filmic tone mapping (Clamp, Reinhard, ACES, AgX) and HDR PFM export.
+namespace optics
+
+@derive(Copy, std.Json)
+pub enum ToneMap {
+    Clamp
+    Reinhard
+    Aces
+    AgX
+}
+
+@inline(always)
+priv fn aces_channel(x: f32) -> f32 {
+    let v = std.num.max(x, 0.0f32)
+    saturate((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14))
+}
+
+// AgX log2-inset + 6th-order sigmoid contrast approximation (Troy Sobotka / Blender).
+@inline(always)
+priv fn agx_contrast(x: f32) -> f32 {
+    let x2 = x * x
+    let x4 = x2 * x2
+    15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232
+}
+
+@inline(always)
+priv fn agx_log(x: f32) -> f32 {
+    let v = std.num.max(x, 1.0e-10f32)
+    let ev = deluge.cap(std.f32.log2(v), -12.47393, 4.026069)
+    (ev + 12.47393) / (4.026069 + 12.47393)
+}
+
+@inline(always)
+pub fn tonemap_rgb(c: V3, mode: ToneMap) -> V3 {
+    match mode {
+        .Clamp => v3(saturate(c.x), saturate(c.y), saturate(c.z)),
+        .Reinhard => {
+            let r = std.num.max(c.x, 0.0f32)
+            let g = std.num.max(c.y, 0.0f32)
+            let b = std.num.max(c.z, 0.0f32)
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            let s = 1.0 / (1.0 + lum)
+            v3(saturate(r * s), saturate(g * s), saturate(b * s))
+        },
+        .Aces => v3(aces_channel(c.x), aces_channel(c.y), aces_channel(c.z)),
+        .AgX => {
+            let r = std.num.max(c.x, 0.0f32)
+            let g = std.num.max(c.y, 0.0f32)
+            let b = std.num.max(c.z, 0.0f32)
+            // Inset matrix moves primaries inside the gamut before sigmoid compression.
+            let ir = 0.84247906 * r + 0.07843360 * g + 0.07922375 * b
+            let ig = 0.04232824 * r + 0.87846864 * g + 0.07916613 * b
+            let ib = 0.04237565 * r + 0.07843360 * g + 0.87914297 * b
+            let sr = agx_contrast(agx_log(ir))
+            let sg = agx_contrast(agx_log(ig))
+            let sb = agx_contrast(agx_log(ib))
+            // Outset matrix restores saturation cleanly while rolling highlights to white.
+            let or_ = saturate(1.19687900 * sr - 0.09802088 * sg - 0.09902975 * sb)
+            let og = saturate(-0.05289685 * sr + 1.15190313 * sg - 0.09896118 * sb)
+            let ob = saturate(-0.05297163 * sr - 0.09804345 * sg + 1.15107368 * sb)
+            // AgX polynomial output is 2.2-encoded; convert back to display-linear RGB
+            // so downstream sRGB/16-bit encoders match Clamp, Reinhard, and ACES.
+            v3(std.f32.pow(or_, 2.2), std.f32.pow(og, 2.2), std.f32.pow(ob, 2.2))
+        },
+    }
+}
+
+@overflow(wrap)
+pub fn develop_with(linear: [f32], width: u64, height: u64, mode: ToneMap) -> Image {
+    assert linear.len() == width * height * 3
+    let pixels = Vec.filled<u8>(linear.len(), 0)
+    let count = width * height
+    for i in 0..count {
+        let p = 3 * i
+        let m = tonemap_rgb(v3(linear[p], linear[p + 1], linear[p + 2]), mode)
+        pixels[p] = (255.0 * saturate(linear_to_srgb(m.x)) + 0.5).to_u8()
+        pixels[p + 1] = (255.0 * saturate(linear_to_srgb(m.y)) + 0.5).to_u8()
+        pixels[p + 2] = (255.0 * saturate(linear_to_srgb(m.z)) + 0.5).to_u8()
+    }
+    Image { width, height, channels: 3, pixels }
+}
+
+@overflow(wrap)
+pub fn develop_with_parallel(linear: [f32], width: u64, height: u64, mode: ToneMap) -> Image needs { std.tasks.Tasks } {
+    assert linear.len() == width * height * 3
+    if std.tasks.Tasks.width() < 2 || linear.len() < 49152 {
+        return develop_with(linear, width, height, mode)
+    }
+    let pixels = Vec.filled<u8>(linear.len(), 0)
+    let chunk = width * 3 * 4
+    std.tasks.par_for_chunks_mut(mut pixels, chunk) { idx, mut dst =>
+        let start = idx * chunk
+        let count = dst.len() / 3
+        for k in 0..count {
+            let p = 3 * k
+            let s = start + p
+            let m = tonemap_rgb(v3(linear[s], linear[s + 1], linear[s + 2]), mode)
+            dst[p] = (255.0 * saturate(linear_to_srgb(m.x)) + 0.5).to_u8()
+            dst[p + 1] = (255.0 * saturate(linear_to_srgb(m.y)) + 0.5).to_u8()
+            dst[p + 2] = (255.0 * saturate(linear_to_srgb(m.z)) + 0.5).to_u8()
+        }
+    }
+    Image { width, height, channels: 3, pixels }
+}
+
+/// 16-bit-per-channel image for wide-gamut / grading output.
+pub struct Image16 {
+    pub width: u64
+    pub height: u64
+    pub channels: u64
+    pub pixels: Vec<u16>
+}
+
+@overflow(wrap)
+pub fn develop_16(linear: [f32], width: u64, height: u64, mode: ToneMap) -> Image16 {
+    assert linear.len() == width * height * 3
+    let pixels = Vec.filled<u16>(linear.len(), 0u16)
+    let count = width * height
+    for i in 0..count {
+        let p = 3 * i
+        let m = tonemap_rgb(v3(linear[p], linear[p + 1], linear[p + 2]), mode)
+        pixels[p] = (65535.0 * saturate(linear_to_srgb(m.x)) + 0.5).to_u16()
+        pixels[p + 1] = (65535.0 * saturate(linear_to_srgb(m.y)) + 0.5).to_u16()
+        pixels[p + 2] = (65535.0 * saturate(linear_to_srgb(m.z)) + 0.5).to_u16()
+    }
+    Image16 { width, height, channels: 3, pixels }
+}
+
+/// Lossless IEEE-754 HDR Portable FloatMap (PFM, little-endian) export.
+pub fn encode_pfm(linear: [f32], width: u64, height: u64) -> Vec<u8> {
+    assert width > 0 && height > 0 && linear.len() == width * height * 3
+    let out = Vec.with_capacity<u8>(32 + linear.len() * 4)
+    out.push_str("PF\n$width $height\n-1.0\n")
+    // PFM scans bottom-to-top.
+    for row in 0..height {
+        let y = height - 1 - row
+        let base = y * width * 3
+        for x in 0..width * 3 {
+            out.push_u32_le(std.f32.to_bits(linear[base + x]))
+        }
+    }
+    out
+}

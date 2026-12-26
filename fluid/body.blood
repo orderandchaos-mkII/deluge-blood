@@ -23,6 +23,8 @@ pub struct Pivot {
     pub lower: f32 = -3.141593
     pub upper: f32 = 3.141593
     pub max_speed: f32 = 6.0
+    /// Optional added-mass rotational stabilization (0 disables, 0.5-1.0 stabilizes light bodies).
+    pub added_mass_factor: f32 = 0.0
     pub last_impulse: f32 = 0.0
     priv marked: Vec<u32> = []
     priv first_face: u64 = 0
@@ -46,11 +48,11 @@ priv fn clear_mask(mut body: Pivot,mut solid: [u8]) {
 
 /// Update a moving mask without erasing any static cells. Clear only cells
 /// this instance marked at its previous pose. Box coordinates are at rest.
+@overflow(wrap)
 pub fn Pivot.raster(mut body: Pivot,g: Grid,mut solid: [u8]) {
     assert solid.len() == g.size
     clear_mask(mut body,mut solid)
-    let c = std.f32.cos(body.angle)
-    let s = std.f32.sin(body.angle)
+    let (s,c) = std.f32.sin_cos(body.angle)
     let h = g.h
     let half = g.nx.to_f32()*0.5
     for b in body.pieces {
@@ -176,15 +178,23 @@ priv fn append_faces(mut body: Pivot,mut sim: Solver) {
 pub fn Pivot.advance(mut body: Pivot,sim: Solver,dt: f32) {
     assert dt > 0.0 && body.inertia > 0.0 && body.damping >= 0.0 && body.friction >= 0.0 && body.lower < body.upper
     let impulse: f64 = 0.0
+    let added_inertia: f64 = 0.0
     if sim.wet > 0 {
-        for face in sim.moving[body.first_face..body.end_face] { impulse += (sim.pressure[face.fluid]*face.arm).to_f64() }
+        for face in sim.moving[body.first_face..body.end_face] {
+            impulse += (sim.pressure[face.fluid]*face.arm).to_f64()
+            if body.added_mass_factor > 0.0 && sim.occupied[face.fluid] != 0 {
+                added_inertia += (face.arm*face.arm).to_f64()
+            }
+        }
     }
     let h = sim.grid.h
-    body.last_impulse = impulse.to_f32()*body.density*h*h*h
-    let v = body.omega*body.inertia+body.last_impulse
+    let vol = body.density*h*h*h
+    body.last_impulse = impulse.to_f32()*vol
+    let eff_inertia = body.inertia + body.added_mass_factor*vol*added_inertia.to_f32()
+    let v = body.omega*eff_inertia+body.last_impulse
     let drag = dt*body.friction
     let net = if v < 0.0 { std.num.min(v+drag,0.0f32) } else { std.num.max(v-drag,0.0f32) }
-    body.omega = cap(net/(body.inertia+dt*body.damping),-body.max_speed,body.max_speed)
+    body.omega = cap(net/(eff_inertia+dt*body.damping),-body.max_speed,body.max_speed)
     body.angle += dt*body.omega
     if body.angle < body.lower { body.angle = body.lower
         body.omega = 0.0 }

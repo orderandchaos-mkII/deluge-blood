@@ -97,15 +97,50 @@ pub fn card(position: V3,right: V3,up: V3,color: V3,feather: f32) -> Card {
            normal:right.cross(up).unit(),color,feather }
 }
 
+/// Equirectangular linear RGB environment map sampled when rays miss geometry.
+pub struct SkyMap {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub pixels: Vec<V3> = []
+}
+
+pub fn SkyMap.sample(sky: SkyMap, dir: V3) -> V3 {
+    if sky.width == 0 || sky.height == 0 || sky.pixels.len() != sky.width * sky.height { return ZERO }
+    let d = dir.unit()
+    let phi = std.f32.atan2(d.y, d.x)
+    let u = (phi + std.f32.PI) / std.f32.TAU
+    let v = (std.f32.HALF_PI - std.f32.asin(deluge.cap(d.z, -1.0, 1.0))) / std.f32.PI
+    let x = deluge.cap(u * sky.width.to_f32() - 0.5, 0.0, (sky.width - 1).to_f32())
+    let y = deluge.cap(v * sky.height.to_f32() - 0.5, 0.0, (sky.height - 1).to_f32())
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    let x1 = (x0 + 1) % sky.width
+    let y1 = std.num.min(y0 + 1, sky.height - 1)
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let r0 = y0 * sky.width
+    let r1 = y1 * sky.width
+    sky.pixels[r0 + x0].mix(sky.pixels[r0 + x1], fx).mix(sky.pixels[r1 + x0].mix(sky.pixels[r1 + x1], fx), fy)
+}
+
 pub struct Environment {
     /// Maximum distance per ray segment in metres.
     pub far_clip: f32 = 100.0
     pub sky: V3 = V3 { x:0.18,y:0.18,z:0.18 }
+    pub sky_map: Option<SkyMap> = .None
     pub projection: Projection
     pub objects: Vec<Object> = []
     pub cards: Vec<Card> = []
     pub instances: Vec<Instance> = []
     pub paint: Paint = Paint {}
+    pub bvh: Bvh = Bvh {}
+    /// When true, matte objects also accumulate diffuse illumination from cards.
+    pub direct_cards: bool = false
+}
+
+/// Build the AABB BVH acceleration structure over `env.objects`.
+pub fn Environment.build_bvh(mut env: Environment) {
+    env.bvh = Bvh.build(env.objects)
 }
 
 @derive(Copy)
@@ -136,21 +171,40 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
     let normal = ZERO
     let t = env.far_clip
     let id: u64 = 0
-    for i in 0..env.objects.len() {
-        let obj = env.objects[i]
-        let (a,b) = r.interval(obj.lo,obj.hi)
-        if a > 0.00001 && a < t && a <= b {
-            id = i+1
-            t = a
+    if !env.bvh.is_empty() {
+        let (bid, bt) = env.bvh.intersect(env.objects, r, t)
+        id = bid
+        t = bt
+    } else {
+        for i in 0..env.objects.len() {
+            let obj = env.objects[i]
+            let (a,b) = r.interval(obj.lo,obj.hi)
+            if a > 0.00001 && a < t && a <= b {
+                id = i+1
+                t = a
+            }
         }
     }
-    let c = env.sky
+    let c = if env.sky_map is .Some(map) { map.sample(r.direction) } else { env.sky }
     let strength: f32 = 0.0
     if id != 0 {
         let obj = env.objects[id-1]
         let pos = r.at(t)
         normal = box_normal(pos,obj.lo,obj.hi)
         c = if obj.pattern == 0 { obj.color } else { shader.albedo(obj.pattern,pos,normal,obj.color) }
+        if env.direct_cards && !env.cards.is_empty() {
+            let lighting = env.sky
+            for card in env.cards {
+                let to_light = card.center.sub(pos)
+                let dist2 = to_light.dot(to_light) + 0.25
+                let ldir = to_light.unit()
+                let ndl = saturate(normal.dot(ldir))
+                if ndl > 0.0 {
+                    lighting = lighting.mad(card.color, ndl / dist2)
+                }
+            }
+            c = c.hadamard(lighting)
+        }
         let p = env.projection
         strength = obj.reflection
         let camera = if p.capture is .Some(original) { original } else { p.lens }

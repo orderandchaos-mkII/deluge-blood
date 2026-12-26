@@ -1,0 +1,91 @@
+namespace deluge
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_reconstruct(mut ws: SurfaceWorkspace, xyz: [f32], h: f32, opt: SurfaceOptions, mut field: Field) fails { SurfaceError } {
+    ws.reconstruct_into(xyz, h, opt, mut field)?
+}
+
+test "warmed SurfaceWorkspace reconstructs with zero heap allocations and matches reconstruct bit-for-bit" {
+    let g = Grid.new(0.6,0.6,0.6,0.05)
+    let sim = Solver.new(g,g.capacity(0.1),Options {})
+    sim.fill(bounds(0.0,0.3,0.2,0.3,0.3,0.3),0.0,0.0,0.0)
+    let frame = sim.snapshot()
+    let opt = SurfaceOptions { samples_per_cell:1.5, radius:1.05 }
+    let ref = reconstruct(frame.xyz,frame.h,opt)?
+    let ws = SurfaceWorkspace.new()
+    let field = Field { nx:0,ny:0,nz:0,plane:0,dx:0.0,x0:0.0,y0:0.0,z0:0.0,iso:0.0,density:[],support:[] }
+    ws.reconstruct_into(frame.xyz,frame.h,opt,mut field)?
+    warmed_reconstruct(mut ws,frame.xyz,frame.h,opt,mut field)?
+    assert field.density.len() == ref.density.len()
+    for i in 0..ref.density.len() {
+        assert std.f32.to_bits(field.density[i]) == std.f32.to_bits(ref.density[i])
+    }
+    provide { std.tasks.PoolTasks } {
+        ws.reconstruct_parallel_into(frame.xyz,frame.h,opt,mut field)?
+        for i in 0..ref.density.len() {
+            assert std.f32.to_bits(field.density[i]) == std.f32.to_bits(ref.density[i])
+        }
+    }
+}
+
+test "DLG2 zstd frame codec compresses, round-trips losslessly and catches bit flips" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let sim = Solver.new(g,g.capacity(0.2),Options {})
+    sim.fill(bounds(0.0,0.5,0.25,0.5,0.5,0.4),0.0,0.0,0.0)
+    let raw = pack_frame(sim,19)
+    let zstd = pack_frame_zstd(sim,19)
+    assert zstd.len() < raw.len()
+    let f1 = unpack_frame(raw)?
+    let f2 = unpack_frame(zstd)?
+    assert f1.number == f2.number && f1.h == f2.h && f1.xyz.len() == f2.xyz.len()
+    for i in 0..f1.xyz.len() {
+        assert std.f32.to_bits(f1.xyz[i]) == std.f32.to_bits(f2.xyz[i])
+    }
+    zstd[zstd.len()-1] ^= 1
+    assert (try unpack_frame(zstd)).is_err()
+}
+
+test "WET2 zstd coating codec round-trips identically to WET1" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let walls = Walls {}
+    walls.add(-0.5,0.0,0.5,0.0,.Left,0.4)
+    let film = Film.new(g,walls,1.0,100.0)
+    film.deposit(Impact { u:0.8,z:0.5,normal:5.0,along:2.0,up:0.5,id:7,panel:0,scale:0.02 })
+    for _ in 0..8u64 { film.advance(0.005) }
+    let drop = Droplet { body:Particle { x:0.0,y:0.5,z:0.5,vy:1.0 },radius:0.002,id:42 }
+    let frame = Frame { number:5,h:0.05,time:0.04,xyz:[] }
+    let w1 = unpack_wet(film.pack([drop],frame))?
+    let packed2 = film.pack_zstd([drop],frame)
+    let w2 = unpack_wet(packed2)?
+    assert w1.coating.pixels == w2.coating.pixels && w2.drops.len() == 1 && w2.drops[0].id == 42
+    packed2[packed2.len()-1] ^= 1
+    assert (try unpack_wet(packed2)).is_err()
+}
+
+test "Options, SurfaceOptions and Residual round-trip through std.json" {
+    let opt = (Options { transfer:.Apic, seeding:.Stratified { seed:99, jitter:0.5 } })
+        .with_viscosity(.Strain { nu:0.012, wall_friction:0.75 })
+    let encoded = opt.to_json()
+    let decoded = Options.from_json(encoded)?
+    assert decoded.viscosity == opt.viscosity && decoded.wall_friction == opt.wall_friction
+    assert decoded.transfer.is_affine()
+    let surf = SurfaceOptions { samples_per_cell:2.5, floor:true }
+    let surf2 = std.json.decode<SurfaceOptions>(std.json.encode(surf))?
+    assert surf2.samples_per_cell == 2.5 && surf2.floor
+}
+
+test "typed validation constructors reject bad inputs without trapping" {
+    assert (try Grid.from_dimensions(1.0,1.0,1.0,0.0)) is .Err(Error { kind:.InvalidGrid })
+    assert (try Grid.from_dimensions(0.01,1.0,1.0,0.1)) is .Err(Error { kind:.InvalidGrid })
+    let g = Grid.from_dimensions(1.0,1.0,1.0,0.1)?
+    assert (try Solver.from_options(g,0,Options { viscosity:-1.0 })) is .Err(Error { kind:.InvalidOptions })
+    assert (try Pivot.from_inertia(0.0,0.0,0.0)) is .Err(Error { kind:.InvalidBody })
+    let sim = Solver.from_options(g,4,Options {})?
+    assert !sim.try_add(99.0,0.5,0.5,0.0,0.0,0.0)
+    assert sim.try_add(0.0,0.5,0.5,0.0,0.0,0.0)
+    provide { Observer.Null } {
+        assert (try sim.step_observed(0.0)) is .Err(Error { kind:.InvalidStep })
+        sim.step_observed(0.005)?
+    }
+    assert sim.tick == 1
+}

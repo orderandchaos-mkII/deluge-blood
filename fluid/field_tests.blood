@@ -58,3 +58,60 @@ test "an allocation-free plan predicts the exact lattice and guards the byte lim
     assert plan.nx == field.nx && plan.ny == field.ny && plan.nz == field.nz
     assert plan.origin[0] == field.x0 && plan.origin[1] == field.y0 && plan.origin[2] == field.z0
 }
+
+test "SIMD splat matches scalar accumulation across arbitrary bounds" {
+    let n = 4097u64
+    let xyz = Vec.filled<f32>(3*n,0.0)
+    let state = 919u64
+    for i in 0..xyz.len() {
+        state = advance(state)
+        xyz[i] = 0.41*uniform(state)-0.19
+    }
+    let options = SurfaceOptions { samples_per_cell:2.1, radius:1.15 }
+    let (f_simd,cloud) = prepare_cloud(xyz,0.04,options)?
+    let f_ref = Vec.filled<f32>(f_simd.density.len(),0.0)
+    let shapes = Vec.filled<Kernel>(cloud.ids.len(),Kernel {})
+    fit(cloud.ordered,cloud.offsets,cloud.search,0,mut shapes)
+    splat_simd(shapes,cloud.search,0,mut f_simd.density)
+    splat_scalar(shapes,cloud.search,0,mut f_ref)
+    for i in 0..f_ref.len() {
+        assert std.f32.to_bits(f_simd.density[i]) == std.f32.to_bits(f_ref[i])
+    }
+}
+
+test "SIMD vector helpers match scalar arithmetic across unaligned lengths" {
+    for n in [1u64, 3, 4, 5, 11, 16, 19] {
+        let a = Vec.filled<f32>(n+1,0.0)
+        let b = Vec.filled<f32>(n+1,0.0)
+        let d_simd = Vec.filled<f32>(n+1,0.0)
+        let d_ref = Vec.filled<f32>(n+1,0.0)
+        let out_simd = Vec.filled<f32>(n+1,0.0)
+        let out_ref = Vec.filled<f32>(n+1,0.0)
+        let s = 413u64
+        for i in 0..=n {
+            s = advance(s)
+            a[i] = uniform(s)*2.0-1.0
+            s = advance(s)
+            b[i] = uniform(s)*2.0-1.0
+            d_simd[i] = a[i]
+            d_ref[i] = a[i]
+        }
+        simd_comb_1(mut d_simd,b,0.37,n)
+        for i in 1..=n { d_ref[i] = b[i] + 0.37*d_ref[i] }
+        for i in 1..=n { assert std.f32.to_bits(d_simd[i]) == std.f32.to_bits(d_ref[i]) }
+        let peak_ref = 0.0f32
+        for i in 1..=n { peak_ref = std.num.max(peak_ref,std.f32.abs(a[i])) }
+        assert simd_max_abs_1(a,n) == peak_ref
+        simd_mul_1(a,b,mut out_simd,n)
+        for i in 1..=n { out_ref[i] = a[i]*b[i] }
+        for i in 1..=n { assert std.f32.to_bits(out_simd[i]) == std.f32.to_bits(out_ref[i]) }
+        let add_simd = a.clone()
+        let add_ref = a.clone()
+        simd_add_inplace(mut add_simd,b)
+        for i in 0..=n { add_ref[i] += b[i] }
+        for i in 0..=n { assert std.f32.to_bits(add_simd[i]) == std.f32.to_bits(add_ref[i]) }
+        let l_simd = Vec.filled<f32>(n+1,0.0)
+        simd_lerp_slice(a,b,0.25,mut l_simd,n+1)
+        for i in 0..=n { assert std.f32.abs(l_simd[i]-std.f32.lerp(a[i],b[i],0.25)) < 0.000001 }
+    }
+}

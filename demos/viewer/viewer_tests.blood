@@ -1,0 +1,52 @@
+namespace viewer
+
+test "Deluge Studio renders truecolor half-block canvas and responds to controls in TestApp" {
+    provide { std.tasks.PoolTasks } {
+        let state = Studio.new()
+        let app = tui.TestApp.new<Msg>(80, 20)
+        state.prepare_viewport(80, 20)
+        let bytes = app.rt.render_with_canvas(
+            0u64,
+            { mut v => draw(state, mut v) },
+            { d, l, mut g =>
+                tui.paint_each_canvas(d, l, mut g) { _slot, area, mut g =>
+                    paint_viewport(state.frame, area, mut g)
+                }
+            },
+        )
+        assert bytes > 0
+        assert app.contains("DELUGE STUDIO")
+        assert app.contains("Water") && app.contains("AgX")
+        assert state.frame_w == 80 && state.frame_h > 0
+        assert state.frame.pixels.len() == state.frame_w * state.frame_h * 3
+        // Layout audit must report zero structural defects.
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0
+
+        // Step physics, switch material and tonemapper, orbit camera.
+        assert update(mut state, .Step) is .Redraw
+        assert state.step_count == 2
+        assert update(mut state, .CycleMaterial) is .Redraw
+        assert state.preset == .Wine
+        assert update(mut state, .CycleToneMap) is .Redraw
+        assert state.tonemap is .Clamp
+        assert update(mut state, .OrbitRight) is .Redraw
+        assert state.azimuth_deg == -20
+
+        state.prepare_viewport(80, 20)
+        let bytes2 = app.rt.render_with_canvas(
+            16_000_000u64,
+            { mut v => draw(state, mut v) },
+            { d, l, mut g =>
+                tui.paint_each_canvas(d, l, mut g) { _slot, area, mut g =>
+                    paint_viewport(state.frame, area, mut g)
+                }
+            },
+        )
+        assert bytes2 > 0
+        assert app.contains("Wine") && app.contains("Step 2")
+
+        // Reset restores step_count to 0.
+        assert update(mut state, .Reset) is .Redraw
+        assert state.step_count == 0
+    }
+}

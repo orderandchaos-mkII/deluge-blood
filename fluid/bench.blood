@@ -25,3 +25,33 @@ pub fn bench_flip(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_apic(mut b: std.perf.Bencher) -> u64 {
     measure_step(mut b,.Apic)
 }
+
+pub fn bench_strain(mut b: std.perf.Bencher) -> u64 {
+    let grid = Grid.new(1.0,1.0,1.0,0.0625)
+    let s = Solver.new(grid,grid.capacity(0.4),Options { transfer:.Apic,viscosity:0.05,viscosity_model:.Strain,wall_friction:0.5 })
+    s.fill(bounds(0.0,0.5,0.25,0.75,0.75,0.5),0.4,-0.2,0.0)
+    let input = s.particles.clone()
+    let sum = 0u64
+    while b.step() {
+        std.slice.copy_from(mut s.particles,input)
+        std.slice.fill(mut s.pressure,0.0)
+        std.slice.fill(mut s.gradients,0.0)
+        s.step(0.003)
+        sum = sum.wrapping_add(s.viscous_stats.iterations)
+    }
+    sum
+}
+
+pub fn bench_reconstruct(mut b: std.perf.Bencher) -> u64 {
+    let grid = Grid.new(0.8,0.8,0.6,0.04)
+    let s = Solver.new(grid,grid.capacity(0.15),Options {})
+    s.fill(bounds(0.0,0.4,0.2,0.4,0.4,0.3),0.0,0.0,0.0)
+    let frame = s.snapshot()
+    let opt = SurfaceOptions { samples_per_cell:2.0, radius:1.05 }
+    let sum = 0u64
+    while b.step() {
+        let .Ok(f) = try reconstruct(frame.xyz,frame.h,opt) else { continue }
+        sum = sum.wrapping_add(f.density.len())
+    }
+    sum
+}

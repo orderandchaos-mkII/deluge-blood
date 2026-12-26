@@ -1,0 +1,333 @@
+// Matrix-free 3D geometric V-cycle multigrid preconditioner (MGPCG) for the
+// pressure Poisson system, following McAdams et al. (SCA 2010).
+// Uses symmetric Red-Black Gauss-Seidel smoothing so the V-cycle operator is
+// symmetric positive definite and safe as a PCG preconditioner.
+namespace deluge
+
+@derive(Copy, std.Json)
+pub enum Preconditioner { Mic, Multigrid }
+
+priv struct MgLevel {
+    nx: u64
+    ny: u64
+    nz: u64
+    slab: u64
+    // 0 = solid/inactive, 1 = air (Dirichlet 0), 2 = active fluid
+    kind: Vec<u8>
+    diag: Vec<f32>
+    rhs: Vec<f32>
+    x: Vec<f32>
+    res: Vec<f32>
+}
+
+pub struct Multigrid {
+    priv levels: Vec<MgLevel> = []
+}
+
+pub fn Multigrid.new() -> Multigrid {
+    Multigrid {}
+}
+
+priv fn build_level(nx: u64, ny: u64, nz: u64) -> MgLevel {
+    let slab = nx * ny
+    let size = slab * nz
+    MgLevel {
+        nx, ny, nz, slab,
+        kind: Vec.filled<u8>(size, 0u8),
+        diag: Vec.filled<f32>(size, 0.0),
+        rhs: Vec.filled<f32>(size, 0.0),
+        x: Vec.filled<f32>(size, 0.0),
+        res: Vec.filled<f32>(size, 0.0),
+    }
+}
+
+@overflow(wrap)
+priv fn compute_diag(mut lvl: MgLevel) {
+    let nx = lvl.nx
+    let slab = lvl.slab
+    for k in 1..lvl.nz - 1 {
+        for j in 1..lvl.ny - 1 {
+            let row = k * slab + j * nx
+            for i in 1..nx - 1 {
+                let idx = row + i
+                if lvl.kind[idx] != 2u8 {
+                    lvl.diag[idx] = 0.0
+                    continue
+                }
+                let open = 0.0f32
+                if lvl.kind[idx - 1] != 0u8 { open += 1.0 }
+                if lvl.kind[idx + 1] != 0u8 { open += 1.0 }
+                if lvl.kind[idx - nx] != 0u8 { open += 1.0 }
+                if lvl.kind[idx + nx] != 0u8 { open += 1.0 }
+                if lvl.kind[idx - slab] != 0u8 { open += 1.0 }
+                if lvl.kind[idx + slab] != 0u8 { open += 1.0 }
+                lvl.diag[idx] = open
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn coarsen_kind(fine: MgLevel, mut coarse: MgLevel) {
+    std.slice.fill(mut coarse.kind, 0u8)
+    let fnx = fine.nx
+    let fslab = fine.slab
+    let cnx = coarse.nx
+    let cslab = coarse.slab
+    for ck in 1..coarse.nz - 1 {
+        let fk0 = 1 + 2 * (ck - 1)
+        for cj in 1..coarse.ny - 1 {
+            let fj0 = 1 + 2 * (cj - 1)
+            for ci in 1..cnx - 1 {
+                let fi0 = 1 + 2 * (ci - 1)
+                let has_fluid = false
+                let has_air = false
+                for dz in 0..2u64 {
+                    let fk = fk0 + dz
+                    if fk >= fine.nz - 1 { continue }
+                    for dy in 0..2u64 {
+                        let fj = fj0 + dy
+                        if fj >= fine.ny - 1 { continue }
+                        for dx in 0..2u64 {
+                            let fi = fi0 + dx
+                            if fi >= fnx - 1 { continue }
+                            let k = fine.kind[fi + fj * fnx + fk * fslab]
+                            if k == 2u8 { has_fluid = true }
+                            else if k == 1u8 { has_air = true }
+                        }
+                    }
+                }
+                let cidx = ci + cj * cnx + ck * cslab
+                // Air dominates on coarsening (Dirichlet boundary preservation)
+                // unless strictly interior fluid; keep at least fluid where present
+                // when no air boundary touches it, or mark fluid if majority/any.
+                if has_fluid { coarse.kind[cidx] = 2u8 }
+                else if has_air { coarse.kind[cidx] = 1u8 }
+                else { coarse.kind[cidx] = 0u8 }
+            }
+        }
+    }
+    compute_diag(mut coarse)
+}
+
+@overflow(wrap)
+priv fn smooth_rb(mut lvl: MgLevel, parity: u64) {
+    let nx = lvl.nx
+    let slab = lvl.slab
+    for k in 1..lvl.nz - 1 {
+        for j in 1..lvl.ny - 1 {
+            let row = k * slab + j * nx
+            let start = 1 + ((k + j + parity) & 1)
+            let i = start
+            while i < nx - 1 {
+                let idx = row + i
+                let d = lvl.diag[idx]
+                if d > 0.0 {
+                    let sum = lvl.x[idx - 1] + lvl.x[idx + 1] +
+                              lvl.x[idx - nx] + lvl.x[idx + nx] +
+                              lvl.x[idx - slab] + lvl.x[idx + slab]
+                    lvl.x[idx] = (lvl.rhs[idx] + sum) / d
+                }
+                i += 2
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn compute_residual(mut lvl: MgLevel) {
+    let nx = lvl.nx
+    let slab = lvl.slab
+    std.slice.fill(mut lvl.res, 0.0)
+    for k in 1..lvl.nz - 1 {
+        for j in 1..lvl.ny - 1 {
+            let row = k * slab + j * nx
+            for i in 1..nx - 1 {
+                let idx = row + i
+                let d = lvl.diag[idx]
+                if d > 0.0 {
+                    let sum = lvl.x[idx - 1] + lvl.x[idx + 1] +
+                              lvl.x[idx - nx] + lvl.x[idx + nx] +
+                              lvl.x[idx - slab] + lvl.x[idx + slab]
+                    lvl.res[idx] = lvl.rhs[idx] + sum - d * lvl.x[idx]
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn restrict_res(fine: MgLevel, mut coarse: MgLevel) {
+    std.slice.fill(mut coarse.rhs, 0.0)
+    std.slice.fill(mut coarse.x, 0.0)
+    let fnx = fine.nx
+    let fslab = fine.slab
+    let cnx = coarse.nx
+    let cslab = coarse.slab
+    for ck in 1..coarse.nz - 1 {
+        let fk0 = 1 + 2 * (ck - 1)
+        for cj in 1..coarse.ny - 1 {
+            let fj0 = 1 + 2 * (cj - 1)
+            for ci in 1..cnx - 1 {
+                let cidx = ci + cj * cnx + ck * cslab
+                if coarse.kind[cidx] != 2u8 { continue }
+                let acc = 0.0f32
+                for dz in 0..2u64 {
+                    let fk = fk0 + dz
+                    if fk >= fine.nz - 1 { continue }
+                    for dy in 0..2u64 {
+                        let fj = fj0 + dy
+                        if fj >= fine.ny - 1 { continue }
+                        for dx in 0..2u64 {
+                            let fi = 1 + 2 * (ci - 1) + dx
+                            if fi >= fnx - 1 { continue }
+                            acc += fine.res[fi + fj * fnx + fk * fslab]
+                        }
+                    }
+                }
+                // Galerkin scaling for 3D cell-centered 2x coarsening (P^T A P = 4 A_c).
+                coarse.rhs[cidx] = 0.25 * acc
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn prolong_add(coarse: MgLevel, mut fine: MgLevel) {
+    let fnx = fine.nx
+    let fslab = fine.slab
+    let cnx = coarse.nx
+    let cslab = coarse.slab
+    for ck in 1..coarse.nz - 1 {
+        let fk0 = 1 + 2 * (ck - 1)
+        for cj in 1..coarse.ny - 1 {
+            let fj0 = 1 + 2 * (cj - 1)
+            for ci in 1..cnx - 1 {
+                let cidx = ci + cj * cnx + ck * cslab
+                let val = coarse.x[cidx]
+                if val == 0.0 { continue }
+                for dz in 0..2u64 {
+                    let fk = fk0 + dz
+                    if fk >= fine.nz - 1 { continue }
+                    for dy in 0..2u64 {
+                        let fj = fj0 + dy
+                        if fj >= fine.ny - 1 { continue }
+                        for dx in 0..2u64 {
+                            let fi = 1 + 2 * (ci - 1) + dx
+                            if fi >= fnx - 1 { continue }
+                            let fidx = fi + fj * fnx + fk * fslab
+                            if fine.kind[fidx] == 2u8 {
+                                fine.x[fidx] += val
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn empty_level() -> MgLevel {
+    MgLevel { nx: 0, ny: 0, nz: 0, slab: 0, kind: [], diag: [], rhs: [], x: [], res: [] }
+}
+
+@overflow(wrap)
+priv fn mg_setup(mut mg: Multigrid, g: Grid, solid: [u8], occupied: [u8]) {
+    let inx = g.nx - 4
+    let iny = g.ny - 4
+    let inz = g.nz - 4
+    let need_alloc = mg.levels.is_empty() ||
+        mg.levels[0].nx != inx + 2 || mg.levels[0].ny != iny + 2 || mg.levels[0].nz != inz + 2
+    if need_alloc {
+        mg.levels.clear()
+        let lx = inx
+        let ly = iny
+        let lz = inz
+        loop {
+            mg.levels.push(build_level(lx + 2, ly + 2, lz + 2))
+            if lx <= 4 && ly <= 4 && lz <= 4 { break }
+            lx = std.num.max(2u64, (lx + 1) / 2)
+            ly = std.num.max(2u64, (ly + 1) / 2)
+            lz = std.num.max(2u64, (lz + 1) / 2)
+        }
+    }
+    let fnx = mg.levels[0].nx
+    let fslab = mg.levels[0].slab
+    std.slice.fill(mut mg.levels[0].kind, 0u8)
+    for k in 0..inz {
+        for j in 0..iny {
+            let src_row = (k + 2) * g.slab + (j + 2) * g.nx + 2
+            let dst_row = (k + 1) * fslab + (j + 1) * fnx + 1
+            for i in 0..inx {
+                let s = src_row + i
+                mg.levels[0].kind[dst_row + i] = if solid[s] != 0 { 0u8 } else if occupied[s] != 0 { 2u8 } else { 1u8 }
+            }
+        }
+    }
+    compute_diag(mut mg.levels[0])
+    for l in 1..mg.levels.len() {
+        let fine = std.Vec.replace(mut mg.levels, l - 1, empty_level()) ?? empty_level()
+        coarsen_kind(fine, mut mg.levels[l])
+        let _ = std.Vec.replace(mut mg.levels, l - 1, move fine) ?? empty_level()
+    }
+}
+
+@overflow(wrap)
+priv fn mg_vcycle(mut mg: Multigrid, g: Grid, active: [u32], r: [f32], mut z: [f32]) -> f64 {
+    let n = active.len()
+    let fnx = mg.levels[0].nx
+    let fslab = mg.levels[0].slab
+    std.slice.fill(mut mg.levels[0].rhs, 0.0)
+    std.slice.fill(mut mg.levels[0].x, 0.0)
+    for j in 0..n {
+        let cell = active[j].to_u64()
+        let i = cell % g.nx - 2
+        let y = (cell / g.nx) % g.ny - 2
+        let k = cell / g.slab - 2
+        mg.levels[0].rhs[(i + 1) + (y + 1) * fnx + (k + 1) * fslab] = r[j + 1]
+    }
+    let depth = mg.levels.len()
+    // Downward sweep: pre-smooth Red->Black, compute residual, restrict (zero-copy via Vec.replace).
+    for l in 0..depth - 1 {
+        smooth_rb(mut mg.levels[l], 0)
+        smooth_rb(mut mg.levels[l], 1)
+        smooth_rb(mut mg.levels[l], 0)
+        smooth_rb(mut mg.levels[l], 1)
+        compute_residual(mut mg.levels[l])
+        let fine = std.Vec.replace(mut mg.levels, l, empty_level()) ?? empty_level()
+        restrict_res(fine, mut mg.levels[l + 1])
+        let _ = std.Vec.replace(mut mg.levels, l, move fine) ?? empty_level()
+    }
+    // Coarsest level symmetric relaxation.
+    let last = depth - 1
+    for _ in 0..8u64 {
+        smooth_rb(mut mg.levels[last], 0)
+        smooth_rb(mut mg.levels[last], 1)
+    }
+    for _ in 0..8u64 {
+        smooth_rb(mut mg.levels[last], 1)
+        smooth_rb(mut mg.levels[last], 0)
+    }
+    // Upward sweep: prolong, post-smooth Black->Red (exact transpose of pre-smooth).
+    for step in 0..depth - 1 {
+        let l = depth - 2 - step
+        let coarse = std.Vec.replace(mut mg.levels, l + 1, empty_level()) ?? empty_level()
+        prolong_add(coarse, mut mg.levels[l])
+        let _ = std.Vec.replace(mut mg.levels, l + 1, move coarse) ?? empty_level()
+        smooth_rb(mut mg.levels[l], 1)
+        smooth_rb(mut mg.levels[l], 0)
+        smooth_rb(mut mg.levels[l], 1)
+        smooth_rb(mut mg.levels[l], 0)
+    }
+    let dot = 0.0f64
+    for j in 0..n {
+        let cell = active[j].to_u64()
+        let i = cell % g.nx - 2
+        let y = (cell / g.nx) % g.ny - 2
+        let k = cell / g.slab - 2
+        let val = mg.levels[0].x[(i + 1) + (y + 1) * fnx + (k + 1) * fslab]
+        z[j + 1] = val
+        dot += (val * r[j + 1]).to_f64()
+    }
+    dot
+}

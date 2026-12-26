@@ -58,12 +58,41 @@ pub fn Film.pack(f: Film,drops: [Droplet],frame: Frame) -> Vec<u8> {
     out
 }
 
+/// Zstandard-compressed wall coating companion ("WET2"), decoded transparently
+/// alongside legacy zlib "WET1" by unpack_wet.
+pub fn Film.pack_zstd(f: Film,drops: [Droplet],frame: Frame) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(36*drops.len()+4096)
+    out.push_str("WET2")
+    out.push_u32_le(frame.number.to_u32())
+    out.push_u32_le(std.f32.to_bits(frame.time))
+    out.push_u32_le(std.f32.to_bits(frame.h))
+    out.push_u32_le(f.width.to_u32())
+    out.push_u32_le(f.height.to_u32())
+    out.push_u32_le(std.f32.to_bits(f.ppm))
+    out.push_u32_le(std.f32.to_bits(f.base))
+    out.push_u32_le(drops.len().to_u32())
+    for drop in drops {
+        let p = drop.body
+        for value in [p.x,p.y,p.z,p.vx,p.vy,p.vz,drop.radius] {
+            out.push_u32_le(std.f32.to_bits(value))
+        }
+        out.push_u64_le(drop.id)
+    }
+    let _ = std.compress.zstd.compress_into(f.pixels, mut out)
+    let checksum = std.hash.crc32(out)
+    out.push_u32_le(checksum)
+    out
+}
+
 priv fn scalar(bytes: [u8], i: u64) -> f32 {
     std.f32.from_bits(std.bytes.load_u32_le(bytes,i))
 }
 
 pub fn unpack_wet(data: [u8]) -> WetFrame fails { std.Malformed } {
-    if data.len() < 40 || load32(data,0) != 0x31544557 { fail std.Malformed { at:0 } }
+    if data.len() < 40 { fail std.Malformed { at:0 } }
+    let magic = load32(data,0)
+    let is_zstd = magic == 0x32544557
+    if magic != 0x31544557 && !is_zstd { fail std.Malformed { at:0 } }
     let end = data.len()-4
     if std.hash.crc32(data[..end]) != load32(data,end) { fail std.Malformed { at:end } }
     let number = load32(data,4).to_u64()
@@ -89,9 +118,17 @@ pub fn unpack_wet(data: [u8]) -> WetFrame fails { std.Malformed } {
     }
     let start = 36+n*36
     let total = width*height
-    let options = std.compress.deflate.Options { max_out:total,size_hint:total }
-    let .Ok(pixels) = try std.compress.deflate.inflate_zlib(data[start..end],options) else {
-        fail std.Malformed { at:start }
+    let pixels = if is_zstd {
+        let .Ok(decoded) = try std.compress.zstd.decompress(data[start..end],total) else {
+            fail std.Malformed { at:start }
+        }
+        decoded
+    } else {
+        let options = std.compress.deflate.Options { max_out:total,size_hint:total }
+        let .Ok(decoded) = try std.compress.deflate.inflate_zlib(data[start..end],options) else {
+            fail std.Malformed { at:start }
+        }
+        decoded
     }
     if pixels.len() != total { fail std.Malformed { at:start } }
     WetFrame { number,time,h,coating:Coating { width,height,ppm,base,pixels },drops }

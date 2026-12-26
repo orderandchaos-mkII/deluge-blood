@@ -135,3 +135,37 @@ test "the far distance and one pixel wide plates work in world space" {
     let hit = env.look(r,true)
     assert hit.id == 1 && hit.t == 150.0 && hit.color.min() == 0.5
 }
+
+test "work-stealing tiled exposure, parallel irradiance and parallel develop match serial bit-for-bit" {
+    let g = deluge.Grid.new(0.8,0.8,0.6,0.05)
+    let sim = deluge.Solver.new(g,0,deluge.Options {})
+    sim.fill(deluge.bounds(0.0,0.4,0.25,0.4,0.4,0.4),0.0,0.0,0.0)
+    let f = sim.snapshot()
+    let mode = RenderSettings.new(.Standard,80,64)
+    let serial_view = mode.prepare_serial(f.xyz,f.h,Liquid.from_transmission(v3(0.3,0.7,0.9),0.05),ramp_scene(),[])?
+    let serial_px = serial_view.expose_serial_with(mode.exposure,Ramp {})
+    let serial_img = develop(serial_px,80,64)
+    provide { std.tasks.PoolTasks } {
+        let pooled_view = mode.prepare(f.xyz,f.h,Liquid.from_transmission(v3(0.3,0.7,0.9),0.05),ramp_scene(),[])?
+        let pooled_px = pooled_view.expose_with(mode.exposure,Ramp {})
+        let pooled_img = develop_parallel(pooled_px,80,64)
+        assert pooled_px.len() == serial_px.len()
+        for i in 0..serial_px.len() {
+            assert std.f32.to_bits(pooled_px[i]) == std.f32.to_bits(serial_px[i])
+        }
+        assert pooled_img.pixels == serial_img.pixels
+    }
+}
+
+test "cancelled scope skips tiled exposure cleanly" {
+    let mode = RenderSettings.new(.Preview,80,64)
+    provide { std.tasks.PoolTasks } {
+        let view = mode.prepare([],0.05,Liquid {},test_scene(),[])?
+        let out = scope {
+            std.tasks.scope_token().cancel()
+            view.expose(mode.exposure)
+        }
+        assert out.len() == 3*80*64
+        for v in out { assert v == 0.0 }
+    }
+}

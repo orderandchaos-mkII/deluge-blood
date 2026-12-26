@@ -45,7 +45,7 @@ pub fn Grid.boundary(g: Grid) -> Vec<u8> {
     solid
 }
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct Box3 {
     pub x: f32
     pub y: f32

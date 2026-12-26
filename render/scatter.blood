@@ -2,7 +2,7 @@
 // makes the constant-illumination Beer integral an independent control.
 namespace optics
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub struct ScatterLights {
     pub ambient: f32 = 0.5
     pub top: f32 = 1.3
@@ -22,6 +22,7 @@ pub struct Irradiance {
 
 /// Integrate optical depth along -z and +y. The incident field is sampled
 /// at cell centres. Dense voxels contribute half a cell to their own depth.
+@overflow(wrap)
 pub fn Irradiance.new(f: deluge.Field, lights: ScatterLights) -> Irradiance {
     assert lights.extinction >= 0.0 && lights.ambient >= 0.0 && lights.top >= 0.0 && lights.rear >= 0.0
     if f.nx < 6 || f.ny < 6 || f.nz < 6 { return Irradiance {} }
@@ -56,6 +57,135 @@ pub fn Irradiance.new(f: deluge.Field, lights: ScatterLights) -> Irradiance {
     }
     let lo = v3(f.x0,f.y0,f.z0).mad(ONE,0.5*f.dx)
     Irradiance { data:cells,lo,inv:0.5/f.dx,nx,ny,nz,lights }
+}
+
+/// Parallel irradiance build partitioning independent x-column bands across workers.
+/// Bit-identical to Irradiance.new.
+@overflow(wrap)
+pub fn Irradiance.new_parallel(f: deluge.Field, lights: ScatterLights) -> Irradiance needs { std.tasks.Tasks } {
+    assert lights.extinction >= 0.0 && lights.ambient >= 0.0 && lights.top >= 0.0 && lights.rear >= 0.0
+    if f.nx < 6 || f.ny < 6 || f.nz < 6 { return Irradiance {} }
+    let nx = f.nx/2
+    let ny = f.ny/2
+    let nz = f.nz/2
+    let plane = nx*ny
+    if std.tasks.Tasks.width() < 2 || plane*nz < 8192 {
+        return Irradiance.new(f,lights)
+    }
+    let scale = lights.extinction*f.dx*2.0
+    let norm = 1.0/(8.0*f.iso)
+    let workers = std.num.min(std.tasks.Tasks.width()*2, nx)
+    let bands = Vec.with_capacity<(u64,u64)>(workers)
+    for w in 0..workers {
+        let x0 = (w*nx)/workers
+        let x1 = ((w+1)*nx)/workers
+        if x1 > x0 { bands.push((x0,x1)) }
+    }
+    let strips = std.tasks.par_map_dynamic(bands,1) { band =>
+        let (x0,x1) = band
+        let span = x1-x0
+        let out = Vec.filled<f32>(span*ny*nz,0.0)
+        let overhead = Vec.filled<f32>(span*ny,0.0)
+        let rear = Vec.filled<f32>(span,0.0)
+        for level in 0..nz {
+            let z = nz-1-level
+            std.slice.fill(mut rear,0.0)
+            for y in 0..ny {
+                let base = 2*(z*f.plane+y*f.nx)
+                let dst_row = (z*ny+y)*span
+                let ov_row = y*span
+                for dx in 0..span {
+                    let x = x0+dx
+                    let i = base+2*x
+                    let j = i+f.plane
+                    let d = f.density[i]+f.density[i+1]+f.density[i+f.nx]+f.density[i+f.nx+1]+
+                            f.density[j]+f.density[j+1]+f.density[j+f.nx]+f.density[j+f.nx+1]
+                    let tau = scale*deluge.ease((d*norm-0.42)/1.16)
+                    let sky = std.f32.exp(-overhead[ov_row+dx]-0.5*tau)
+                    let wall = std.f32.exp(-rear[dx]-0.5*tau)
+                    out[dst_row+dx] = lights.ambient+lights.top*sky+lights.rear*wall
+                    rear[dx] += tau
+                    overhead[ov_row+dx] += tau
+                }
+            }
+        }
+        out
+    }
+    let cells = Vec.filled<f32>(plane*nz,0.0)
+    for b in 0..bands.len() {
+        let (x0,x1) = bands[b]
+        let span = x1-x0
+        let strip = strips[b].view_of()
+        for z in 0..nz {
+            for y in 0..ny {
+                let src = (z*ny+y)*span
+                let dst = z*plane+y*nx+x0
+                std.slice.copy_from(mut cells.slice_mut(dst,dst+span),strip[src..src+span])
+            }
+        }
+    }
+    let lo = v3(f.x0,f.y0,f.z0).mad(ONE,0.5*f.dx)
+    Irradiance { data:cells,lo,inv:0.5/f.dx,nx,ny,nz,lights }
+}
+
+@overflow(wrap)
+/// Generalized directional optical-depth grid for arbitrary 3D light directions.
+/// Each entry in `sources` is `(unit_direction_toward_light, intensity)`.
+@overflow(wrap)
+pub fn Irradiance.from_directions(f: deluge.Field, ambient: f32, extinction: f32, sources: [(V3, f32)]) -> Irradiance {
+    assert extinction >= 0.0 && ambient >= 0.0
+    if f.nx < 6 || f.ny < 6 || f.nz < 6 { return Irradiance {} }
+    let nx = f.nx / 2
+    let ny = f.ny / 2
+    let nz = f.nz / 2
+    let plane = nx * ny
+    let tau = Vec.filled<f32>(plane * nz, 0.0)
+    let scale = extinction * f.dx * 2.0
+    let norm = 1.0 / (8.0 * f.iso)
+    for z in 0..nz {
+        for y in 0..ny {
+            let base = 2 * (z * f.plane + y * f.nx)
+            let dst = z * plane + y * nx
+            for x in 0..nx {
+                let i = base + 2 * x
+                let j = i + f.plane
+                let d = f.density[i] + f.density[i + 1] + f.density[i + f.nx] + f.density[i + f.nx + 1] +
+                        f.density[j] + f.density[j + 1] + f.density[j + f.nx] + f.density[j + f.nx + 1]
+                tau[dst + x] = scale * deluge.ease((d * norm - 0.42) / 1.16)
+            }
+        }
+    }
+    let cells = Vec.filled<f32>(plane * nz, ambient)
+    let total_intensity = 0.0f32
+    for src in sources {
+        let dir = src.0.unit()
+        let intensity = src.1
+        total_intensity += intensity
+        for z in 0..nz {
+            for y in 0..ny {
+                let dst = z * plane + y * nx
+                for x in 0..nx {
+                    let depth = 0.5 * tau[dst + x]
+                    let px = x.to_f32() + 0.5
+                    let py = y.to_f32() + 0.5
+                    let pz = z.to_f32() + 0.5
+                    for _ in 0..nx + ny + nz {
+                        px += dir.x
+                        py += dir.y
+                        pz += dir.z
+                        if px < 0.0 || py < 0.0 || pz < 0.0 ||
+                           px >= nx.to_f32() || py >= ny.to_f32() || pz >= nz.to_f32() { break }
+                        depth += tau[px.to_u64() + py.to_u64() * nx + pz.to_u64() * plane]
+                        if depth > 12.0 { break }
+                    }
+                    cells[dst + x] += intensity * std.f32.exp(-depth)
+                }
+            }
+        }
+    }
+    let lo = v3(f.x0, f.y0, f.z0).mad(ONE, 0.5 * f.dx)
+    Irradiance { data: cells, lo, inv: 0.5 / f.dx, nx, ny, nz,
+        lights: ScatterLights { ambient, top: total_intensity, rear: 0.0, extinction } }
 }
 
 priv fn illumination(q: Irradiance,p: V3) -> f32 {

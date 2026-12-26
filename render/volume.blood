@@ -22,11 +22,13 @@ pub struct Crossing {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn bit(x: u64,y: u64,z: u64) -> u64 {
     1u64 << ((x&3)+4*(y&3)+16*(z&3))
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn mixed(d: [f32], i: u64, nx: u64, slab: u64, iso: f32) -> bool {
     let s = d[i] >= iso
     return (d[i+1]>=iso) != s || (d[i+nx]>=iso) != s || (d[i+nx+1]>=iso) != s ||
@@ -76,6 +78,7 @@ priv fn index_layers(field: deluge.Field,row: u64,slab: u64,mut leaf: [u64]) nee
     } else { classify(field,row,slab,0,mut leaf) }
 }
 
+@overflow(wrap)
 priv fn collect_leaves(mut v: Volume) {
     let slab = v.lslab
     let row = v.lrow
@@ -90,6 +93,7 @@ priv fn collect_leaves(mut v: Volume) {
 priv fn lerp(a: f32,b: f32,u: f32) -> f32 { a+u*(b-a) }
 
 @inline(always)
+@overflow(wrap)
 priv fn sample(d: [f32], i: u64, nx: u64, slab: u64, x: f32,y: f32,z: f32) -> f32 {
     let j = i+slab
     let low = lerp(lerp(d[i],d[i+1],x),lerp(d[i+nx],d[i+nx+1],x),y)
@@ -108,16 +112,57 @@ pub fn Volume.value(v: Volume, point: V3) -> f32 {
     sample(f.density,x+y*f.nx+z*f.plane,f.nx,f.plane,local.x-x.to_f32(),local.y-y.to_f32(),local.z-z.to_f32())
 }
 
-priv fn outward(f: deluge.Field,i: u64,p: V3) -> V3 {
+// Interior central differences reuse the 8 center-cell corners across all
+// three axes (32 unique loads vs 48) and skip boundary divisions/branches.
+@inline
+@overflow(wrap)
+priv fn outward_interior(d: [f32], i: u64, n: u64, m: u64, p: V3) -> V3 {
+    let x = p.x
+    let y = p.y
+    let z = p.z
+    let in_ = i + n
+    let im = i + m
+    let imn = im + n
+    let c000 = d[i]
+    let c100 = d[i+1]
+    let c010 = d[in_]
+    let c110 = d[in_+1]
+    let c001 = d[im]
+    let c101 = d[im+1]
+    let c011 = d[imn]
+    let c111 = d[imn+1]
+    let x00 = lerp(d[i-1],c000,x)-lerp(c100,d[i+2],x)
+    let x10 = lerp(d[in_-1],c010,x)-lerp(c110,d[in_+2],x)
+    let x01 = lerp(d[im-1],c001,x)-lerp(c101,d[im+2],x)
+    let x11 = lerp(d[imn-1],c011,x)-lerp(c111,d[imn+2],x)
+    let dx = lerp(lerp(x00,x10,y),lerp(x01,x11,y),z)
+    let l0 = lerp(d[i-n],d[i-n+1],x)
+    let l1 = lerp(c000,c100,x)
+    let l2 = lerp(c010,c110,x)
+    let l3 = lerp(d[in_+n],d[in_+n+1],x)
+    let h0 = lerp(d[im-n],d[im-n+1],x)
+    let h1 = lerp(c001,c101,x)
+    let h2 = lerp(c011,c111,x)
+    let h3 = lerp(d[imn+n],d[imn+n+1],x)
+    let dy = lerp(lerp(l0,l1,y)-lerp(l2,l3,y),lerp(h0,h1,y)-lerp(h2,h3,y),z)
+    let zn = i-m
+    let zp = im+m
+    let z_neg = lerp(lerp(d[zn],d[zn+1],x),lerp(d[zn+n],d[zn+n+1],x),y)
+    let z_mid0 = lerp(l1,l2,y)
+    let z_mid1 = lerp(h1,h2,y)
+    let z_pos = lerp(lerp(d[zp],d[zp+1],x),lerp(d[zp+n],d[zp+n+1],x),y)
+    let dz = lerp(z_neg,z_mid0,z)-lerp(z_mid1,z_pos,z)
+    v3(dx,dy,dz).unit()
+}
+
+@cold
+@overflow(wrap)
+priv fn outward_boundary(f: deluge.Field,i: u64,ix: u64,iy: u64,iz: u64,p: V3) -> V3 {
     let n = f.nx
     let m = f.plane
     let x = p.x
     let y = p.y
     let z = p.z
-    // One-sided differences at an unpadded user field boundary.
-    let ix = i%n
-    let iy = i%m/n
-    let iz = i/m
     let lx = if ix > 0 { 1u64 } else { 0u64 }
     let ly = if iy > 0 { n } else { 0u64 }
     let lz = if iz > 0 { m } else { 0u64 }
@@ -134,6 +179,15 @@ priv fn outward(f: deluge.Field,i: u64,p: V3) -> V3 {
     if ly*hy == 0 { dy *= 2.0 }
     if lz*hz == 0 { dz *= 2.0 }
     v3(dx,dy,dz).unit()
+}
+
+@inline
+@overflow(wrap)
+priv fn outward(f: deluge.Field,i: u64,ix: u64,iy: u64,iz: u64,p: V3) -> V3 {
+    if ix > 0 && ix+2 < f.nx && iy > 0 && iy+2 < f.ny && iz > 0 && iz+2 < f.nz {
+        return outward_interior(f.density,i,f.nx,f.plane,p)
+    }
+    outward_boundary(f,i,ix,iy,iz,p)
 }
 
 @derive(Copy)
@@ -202,6 +256,7 @@ priv fn first_root(p: Cubic) -> f32 {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn restrict_ray(f: deluge.Field,i: u64, p: V3,v: V3) -> Cubic {
     let j = i+f.plane
     let n = f.nx
@@ -223,15 +278,20 @@ priv fn restrict_ray(f: deluge.Field,i: u64, p: V3,v: V3) -> Cubic {
 }
 
 @inline(always)
-priv fn exit_time(cell: u64, p: f32, inv: f32, size: u64) -> f32 {
+@overflow(wrap)
+priv fn block_exit(cell: u64, p: f32, inv: f32, shift: u64) -> f32 {
     if std.f32.abs(inv) > 1.0e17 { return 1.0e25 }
-    let base = cell-(cell%size)
-    let edge = if inv < 0.0 { base } else { base+size }
-    (edge.to_f32()-p)*inv
+    let mask = (1u64 << shift) - 1u64
+    let base = cell & (0xffff_ffff_ffff_ffffu64 ^ mask)
+    let edge = if inv < 0.0 { base } else { base + (1u64 << shift) }
+    (edge.to_f32() - p) * inv
 }
 
 /// Distances are in metres. Ray directions must be normalized. The outside
 /// of the liquid is the lower-density side of each crossing.
+/// Uses exact hierarchical integer DDA (16 / 4 / 1 cell blocks) without
+/// floating-point voxel nudging.
+@overflow(wrap)
 pub fn Volume.intersect(v: Volume, r: Ray, near: f32, far: f32) -> Option<Crossing> {
     let (enter,exit) = r.interval(v.lo,v.hi)
     let t0 = std.num.max(enter,near)
@@ -242,38 +302,89 @@ pub fn Volume.intersect(v: Volume, r: Ray, near: f32, far: f32) -> Option<Crossi
     let inv = r.inverse
     let origin = r.at(t0).sub(v.lo).scale(1.0/f.dx)
     let limit = (t1-t0)/f.dx
+    let max_x = f.nx - 2
+    let max_y = f.ny - 2
+    let max_z = f.nz - 2
+    let ix = deluge.cap(std.f32.floor(origin.x),0.0,max_x.to_f32()).to_u64()
+    let iy = deluge.cap(std.f32.floor(origin.y),0.0,max_y.to_f32()).to_u64()
+    let iz = deluge.cap(std.f32.floor(origin.z),0.0,max_z.to_f32()).to_u64()
+    let sx: i64 = if dir.x < 0.0 { -1 } else { 1 }
+    let sy: i64 = if dir.y < 0.0 { -1 } else { 1 }
+    let sz: i64 = if dir.z < 0.0 { -1 } else { 1 }
     let t: f32 = 0.0
     while t < limit {
-        let pos = origin.mad(dir,t+0.00035)
-        let i = deluge.cap(pos.x,0.0,(f.nx-2).to_f32()).to_u64()
-        let j = deluge.cap(pos.y,0.0,(f.ny-2).to_f32()).to_u64()
-        let k = deluge.cap(pos.z,0.0,(f.nz-2).to_f32()).to_u64()
-        let active = v.coarse[i/16+v.crow*(j/16)+v.cslab*(k/16)] != 0
-        let span: u64 = 16
+        let active = v.coarse[(ix >> 4) + v.crow * (iy >> 4) + v.cslab * (iz >> 4)] != 0
+        let shift: u64 = 4
         let possible = false
         if active {
-            let flags = v.leaf[i/4+v.lrow*(j/4)+v.lslab*(k/4)]
-            span = if flags == 0 { 4u64 } else { 1u64 }
-            possible = flags & bit(i,j,k) != 0
+            let flags = v.leaf[(ix >> 2) + v.lrow * (iy >> 2) + v.lslab * (iz >> 2)]
+            if flags == 0 {
+                shift = 2
+            } else {
+                shift = 0
+                possible = (flags & bit(ix,iy,iz)) != 0
+            }
         }
-        let x = exit_time(i,origin.x,inv.x,span)
-        let y = exit_time(j,origin.y,inv.y,span)
-        let z = exit_time(k,origin.z,inv.z,span)
-        let end = std.num.min(limit,std.num.min(x,std.num.min(y,z)))
+        let tx = block_exit(ix,origin.x,inv.x,shift)
+        let ty = block_exit(iy,origin.y,inv.y,shift)
+        let tz = block_exit(iz,origin.z,inv.z,shift)
+        let next_t = std.num.min(tx,std.num.min(ty,tz))
+        let end = std.num.min(limit,next_t)
         if possible && end > t {
-            let base = i+j*f.nx+k*f.plane
-            let p = origin.mad(dir,t).sub(v3(i.to_f32(),j.to_f32(),k.to_f32()))
+            let base = ix+iy*f.nx+iz*f.plane
+            let p = origin.mad(dir,t).sub(v3(ix.to_f32(),iy.to_f32(),iz.to_f32()))
             let off = dir.scale(end-t)
             let curve = restrict_ray(f,base,p,off)
             let root = first_root(curve)
             if root >= 0.0 {
                 let distance = t0+lerp(t,end,root)*f.dx
                 let entering = curve.d < 0.0
-                let normal = outward(f,base,p.mad(off,root))
+                let normal = outward(f,base,ix,iy,iz,p.mad(off,root))
                 return .Some(Crossing { t: distance, normal, entering })
             }
         }
-        t = std.num.max(end,t+0.00035)
+        if next_t >= limit { break }
+        t = std.num.max(t, next_t)
+        // Exact monotonic integer step across the exited block face(s).
+        // Manhattan distance along (sx, sy, sz) strictly increases every iteration.
+        if shift == 0 {
+            if tx <= ty && tx <= tz {
+                if sx < 0 { if ix == 0 { break } else { ix -= 1 } }
+                else { if ix >= max_x { break } else { ix += 1 } }
+            } else if ty <= tz {
+                if sy < 0 { if iy == 0 { break } else { iy -= 1 } }
+                else { if iy >= max_y { break } else { iy += 1 } }
+            } else {
+                if sz < 0 { if iz == 0 { break } else { iz -= 1 } }
+                else { if iz >= max_z { break } else { iz += 1 } }
+            }
+        } else {
+            let span = 1u64 << shift
+            let mask = span - 1u64
+            let pos = origin.mad(dir,t)
+            let nx_i = deluge.cap(std.f32.floor(pos.x),0.0,max_x.to_f32()).to_u64()
+            let ny_i = deluge.cap(std.f32.floor(pos.y),0.0,max_y.to_f32()).to_u64()
+            let nz_i = deluge.cap(std.f32.floor(pos.z),0.0,max_z.to_f32()).to_u64()
+            if tx <= ty && tx <= tz {
+                let base_x = ix & (0xffff_ffff_ffff_ffffu64 ^ mask)
+                if sx < 0 { if base_x == 0 { break } else { ix = base_x - 1 } }
+                else { if base_x + span > max_x { break } else { ix = base_x + span } }
+                iy = if sy > 0 { std.num.max(iy, ny_i) } else { std.num.min(iy, ny_i) }
+                iz = if sz > 0 { std.num.max(iz, nz_i) } else { std.num.min(iz, nz_i) }
+            } else if ty <= tz {
+                let base_y = iy & (0xffff_ffff_ffff_ffffu64 ^ mask)
+                if sy < 0 { if base_y == 0 { break } else { iy = base_y - 1 } }
+                else { if base_y + span > max_y { break } else { iy = base_y + span } }
+                ix = if sx > 0 { std.num.max(ix, nx_i) } else { std.num.min(ix, nx_i) }
+                iz = if sz > 0 { std.num.max(iz, nz_i) } else { std.num.min(iz, nz_i) }
+            } else {
+                let base_z = iz & (0xffff_ffff_ffff_ffffu64 ^ mask)
+                if sz < 0 { if base_z == 0 { break } else { iz = base_z - 1 } }
+                else { if base_z + span > max_z { break } else { iz = base_z + span } }
+                ix = if sx > 0 { std.num.max(ix, nx_i) } else { std.num.min(ix, nx_i) }
+                iy = if sy > 0 { std.num.max(iy, ny_i) } else { std.num.min(iy, ny_i) }
+            }
+        }
     }
     .None
 }

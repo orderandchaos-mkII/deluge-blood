@@ -16,6 +16,7 @@ pub fn Image.black(width: u64,height: u64,channels: u64) -> Image {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn be32(data: [u8], i: u64) -> u32 {
     (data[i].to_u32()<<24) | (data[i+1].to_u32()<<16) | (data[i+2].to_u32()<<8) | data[i+3].to_u32()
 }
@@ -31,6 +32,7 @@ priv fn chunk(mut out: Vec<u8>, tag: str, data: [u8]) {
 
 priv const MAGIC: [u8;8] = [137,80,78,71,13,10,26,10]
 
+@overflow(wrap)
 pub fn png_encode(pixels: [u8], width: u64, height: u64, channels: u64) -> Vec<u8> {
     assert width > 0 && height > 0 && (channels == 1 || channels == 3 || channels == 4)
     let row = width*channels
@@ -50,8 +52,16 @@ pub fn png_encode(pixels: [u8], width: u64, height: u64, channels: u64) -> Vec<u
         let b = j*(row+1)
         data[b] = 1
         for x in 0..channels { data[b+1+x] = pixels[r+x] }
-        for x in channels..row {
+        let x = channels
+        while x+16 <= row {
+            let cur = std.simd.u8x16.load_slice(pixels,r+x)
+            let prev = std.simd.u8x16.load_slice(pixels,r+x-channels)
+            std.simd.u8x16.store_slice(std.simd.u8x16.wrapping_sub(cur,prev),mut data,b+1+x)
+            x += 16
+        }
+        while x < row {
             data[b+1+x] = ((256u32+pixels[r+x].to_u32()-pixels[r+x-channels].to_u32()) & 255).to_u8()
+            x += 1
         }
     }
     let deflated = std.compress.deflate.deflate_zlib_level(data,2)
@@ -60,22 +70,130 @@ pub fn png_encode(pixels: [u8], width: u64, height: u64, channels: u64) -> Vec<u
     out
 }
 
+/// Reusable deflate/filter workspace for zero-allocation multi-frame PNG encoding.
+pub struct PngScratch {
+    priv filtered: Vec<u8> = []
+    priv deflated: Vec<u8> = []
+    priv compress: std.compress.deflate.CompressScratch
+    priv inflate: std.compress.deflate.InflateScratch
+}
+
+pub fn PngScratch.new() -> PngScratch {
+    PngScratch {
+        compress: std.compress.deflate.CompressScratch.new(),
+        inflate: std.compress.deflate.InflateScratch.new()
+    }
+}
+
+@overflow(wrap)
+pub fn png_encode_into(pixels: [u8], width: u64, height: u64, channels: u64, mut scratch: PngScratch, mut out: Vec<u8>) {
+    assert width > 0 && height > 0 && (channels == 1 || channels == 3 || channels == 4)
+    let row = width*channels
+    assert pixels.len() == row*height
+    out.clear()
+    out.reserve(pixels.len()/2+256)
+    out.push_bytes(MAGIC)
+    let header: [u8; 13] = [
+        ((width >> 24) & 255).to_u8(), ((width >> 16) & 255).to_u8(),
+        ((width >> 8) & 255).to_u8(), (width & 255).to_u8(),
+        ((height >> 24) & 255).to_u8(), ((height >> 16) & 255).to_u8(),
+        ((height >> 8) & 255).to_u8(), (height & 255).to_u8(),
+        8u8, if channels == 1 { 0u8 } else if channels == 3 { 2u8 } else { 6u8 },
+        0u8, 0u8, 0u8
+    ]
+    chunk(mut out,"IHDR",header)
+    let total = (row+1)*height
+    if scratch.filtered.len() < total {
+        scratch.filtered.reserve(total - scratch.filtered.len())
+        while scratch.filtered.len() < total { scratch.filtered.push(0u8) }
+    } else if scratch.filtered.len() > total {
+        scratch.filtered.truncate(total)
+    }
+    for j in 0..height {
+        let r = j*row
+        let b = j*(row+1)
+        scratch.filtered[b] = 1
+        for x in 0..channels { scratch.filtered[b+1+x] = pixels[r+x] }
+        let x = channels
+        while x+16 <= row {
+            let cur = std.simd.u8x16.load_slice(pixels,r+x)
+            let prev = std.simd.u8x16.load_slice(pixels,r+x-channels)
+            std.simd.u8x16.store_slice(std.simd.u8x16.wrapping_sub(cur,prev),mut scratch.filtered,b+1+x)
+            x += 16
+        }
+        while x < row {
+            scratch.filtered[b+1+x] = ((256u32+pixels[r+x].to_u32()-pixels[r+x-channels].to_u32()) & 255).to_u8()
+            x += 1
+        }
+    }
+    scratch.deflated.clear()
+    scratch.compress.reset()
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(scratch.filtered,2,mut scratch.compress,mut scratch.deflated)
+    chunk(mut out,"IDAT",scratch.deflated)
+    chunk(mut out,"IEND",b"")
+}
+
+pub fn png_encode_16(pixels: [u16], width: u64, height: u64, channels: u64) -> Vec<u8> {
+    assert width > 0 && height > 0 && (channels == 1 || channels == 3 || channels == 4)
+    let row_elems = width * channels
+    assert pixels.len() == row_elems * height
+    let row_bytes = row_elems * 2
+    let out = Vec.with_capacity<u8>(row_bytes * height / 2 + 256)
+    out.push_bytes(MAGIC)
+    let header: [u8; 13] = [
+        ((width >> 24) & 255).to_u8(), ((width >> 16) & 255).to_u8(),
+        ((width >> 8) & 255).to_u8(), (width & 255).to_u8(),
+        ((height >> 24) & 255).to_u8(), ((height >> 16) & 255).to_u8(),
+        ((height >> 8) & 255).to_u8(), (height & 255).to_u8(),
+        16u8, if channels == 1 { 0u8 } else if channels == 3 { 2u8 } else { 6u8 },
+        0u8, 0u8, 0u8
+    ]
+    chunk(mut out, "IHDR", header)
+    let data = Vec.filled<u8>((row_bytes + 1) * height, 0u8)
+    for j in 0..height {
+        let b = j * (row_bytes + 1)
+        data[b] = 0u8
+        let r = j * row_elems
+        for x in 0..row_elems {
+            let v = pixels[r + x]
+            data[b + 1 + 2 * x] = (v >> 8).to_u8()
+            data[b + 2 + 2 * x] = (v & 255).to_u8()
+        }
+    }
+    let deflated = std.compress.deflate.deflate_zlib_level(data, 2)
+    chunk(mut out, "IDAT", deflated)
+    chunk(mut out, "IEND", b"")
+    out
+}
+
+pub fn Image16.png(img: Image16) -> Vec<u8> {
+    png_encode_16(img.pixels, img.width, img.height, img.channels)
+}
+
 pub fn Image.png(img: Image) -> Vec<u8> {
     png_encode(img.pixels,img.width,img.height,img.channels)
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn paeth(a: u32,b: u32,c: u32) -> u32 {
-    let p = a.to_i32()+b.to_i32()-c.to_i32()
-    let da = std.f32.abs((p-a.to_i32()).to_f32())
-    let db = std.f32.abs((p-b.to_i32()).to_f32())
-    let dc = std.f32.abs((p-c.to_i32()).to_f32())
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    let ci = c.to_i32()
+    let p = ai+bi-ci
+    let pa = p-ai
+    let pb = p-bi
+    let pc = p-ci
+    let da = if pa < 0 { -pa } else { pa }
+    let db = if pb < 0 { -pb } else { pb }
+    let dc = if pc < 0 { -pc } else { pc }
     if da <= db && da <= dc { return a }
     if db <= dc { return b }
     c
 }
 
 /// Decode the image into the original byte order, preserving source alpha.
+@overflow(wrap)
 pub fn png_decode(data: [u8]) -> Image fails { std.Malformed } {
     if data.len() < 45 { fail std.Malformed { at: 0 } }
     for i in 0..8u64 { if data[i] != MAGIC[i] { fail std.Malformed { at: i } } }

@@ -1,10 +1,11 @@
 namespace optics
 
-@derive(Copy)
+@derive(Copy, std.Json)
 pub enum Quality { Preview, Standard, Final }
 
 /// Independent knobs for surface reconstruction, ray sampling and lighting.
 /// The presets are ordinary editable values. No setting changes a solver.
+@derive(std.Json)
 pub struct RenderSettings {
     pub surface: deluge.SurfaceOptions
     pub exposure: Exposure
@@ -43,7 +44,22 @@ pub fn RenderSettings.prepare(settings: RenderSettings,xyz: [f32],spacing: f32,l
                               move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
                               needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
     let field = deluge.reconstruct_parallel(xyz,spacing,settings.surface)?
-    assemble_view(settings,Volume.new_parallel(field),liquid,scene,drops)
+    let volume = Volume.new_parallel(field)
+    let light = if settings.scatter is .Some(lights) { Irradiance.new_parallel(volume.field,lights) } else { Irradiance {} }
+    let beads = if settings.spray { drops } else { Vec.new<deluge.Droplet>() }
+    View { volume,scene,liquid,light,drops:beads,transport:settings.transport }
+}
+
+/// Like `prepare`, reusing a caller-owned `deluge.SurfaceWorkspace` across frames.
+pub fn RenderSettings.prepare_into(settings: RenderSettings,mut ws: deluge.SurfaceWorkspace,xyz: [f32],spacing: f32,
+                                   liquid: Liquid,move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
+                                   needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let field = deluge.Field { nx:0, ny:0, nz:0, plane:0, dx:0.0, x0:0.0, y0:0.0, z0:0.0, iso:0.0, density:[], support:[] }
+    ws.reconstruct_parallel_into(xyz,spacing,settings.surface,mut field)?
+    let volume = Volume.new_parallel(field)
+    let light = if settings.scatter is .Some(lights) { Irradiance.new_parallel(volume.field,lights) } else { Irradiance {} }
+    let beads = if settings.spray { drops } else { Vec.new<deluge.Droplet>() }
+    View { volume,scene,liquid,light,drops:beads,transport:settings.transport }
 }
 
 /// Identical geometry and lighting for clients without a task provider.

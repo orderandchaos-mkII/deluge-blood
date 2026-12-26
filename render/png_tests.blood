@@ -18,3 +18,30 @@ test "PNG encodes all channel counts losslessly and rejects a corrupt stream" {
         assert bad.is_err()
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_png_encode(pixels: [u8], width: u64, height: u64, channels: u64, mut scratch: PngScratch, mut out: Vec<u8>) {
+    png_encode_into(pixels,width,height,channels,mut scratch,mut out)
+}
+
+test "warmed PngScratch encodes PNGs with zero heap allocations and matches png_encode" {
+    let img = Image.black(64,48,3)
+    for i in 0..img.pixels.len() { img.pixels[i] = ((i*31+i/7)%256).to_u8() }
+    let ref = img.png()
+    let scratch = PngScratch.new()
+    let out = Vec.with_capacity<u8>(ref.len()+256)
+    png_encode_into(img.pixels,64,48,3,mut scratch,mut out)
+    warmed_png_encode(img.pixels,64,48,3,mut scratch,mut out)
+    assert out == ref
+}
+
+test "optics RenderSettings and Liquid round-trip JSON and validate errors" {
+    let settings = RenderSettings.new(.Standard,320,200)
+    settings.exposure = settings.exposure.with_sampling(.Adaptive { min:8, max:16, noise_limit:0.01 })
+    let decoded = std.json.decode<RenderSettings>(std.json.encode(settings))?
+    assert decoded.exposure.samples == 16 && decoded.exposure.min_samples == 8 && decoded.exposure.noise_limit == 0.01
+    assert (try Lens.from_look_at(ZERO,ZERO,v3(0.0,0.0,1.0),100.0,16.0,16.0)) is .Err(Error { kind:.InvalidLens })
+    assert (try Liquid.from_linear_transmission(v3(1.5,0.5,0.5),0.1)) is .Err(Error { kind:.InvalidLiquid })
+    let ex = Exposure { width:0, height:10, samples:1 }
+    assert (try ex.validate()) is .Err(Error { kind:.InvalidExposure })
+}

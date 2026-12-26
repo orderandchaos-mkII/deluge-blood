@@ -1,0 +1,203 @@
+// Shared HDR SkyMaps, procedural PBR-style textures, and filmic compositing
+// helpers for the Deluge + Optics showcase reels.
+namespace showcase
+
+/// Coastal golden-hour HDR equirectangular SkyMap with a bright solar disc
+/// so specular water glints and filmic AgX/ACES rolloff stand out clearly.
+pub fn sunset_sky() -> optics.SkyMap {
+    let w = 256u64
+    let h = 128u64
+    let pixels = Vec.filled<optics.V3>(w * h, optics.ZERO)
+    let sun_dir = optics.v3(-0.62, 0.72, 0.31).unit()
+    let fill_dir = optics.v3(0.75, 0.35, 0.55).unit()
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) / h.to_f32()
+        let theta = v * std.f32.PI
+        let (st, ct) = std.f32.sin_cos(theta)
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) / w.to_f32()
+            let phi = u * std.f32.TAU - std.f32.PI
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let dir = optics.v3(st * cp, st * sp, ct)
+            let elev = dir.z
+            let base = if elev >= 0.0 {
+                let horizon = std.f32.pow(1.0 - deluge.cap(elev, 0.0, 1.0), 3.2)
+                let zenith = optics.v3(0.035, 0.11, 0.32)
+                let mid = optics.v3(0.28, 0.36, 0.52)
+                let warm = optics.v3(2.2, 0.82, 0.28)
+                zenith.mix(mid, std.f32.sqrt(horizon)).mix(warm, horizon * horizon)
+            } else {
+                let dep = deluge.cap(-elev * 2.5, 0.0, 1.0)
+                optics.v3(0.45, 0.22, 0.12).mix(optics.v3(0.02, 0.04, 0.08), dep)
+            }
+            let sd = std.num.max(0.0f32, dir.dot(sun_dir))
+            let halo = std.f32.pow(sd, 14.0) * 1.6 + std.f32.pow(sd, 96.0) * 5.0
+            let disc = if sd > 0.9965 { 22.0f32 } else { 0.0f32 }
+            let fd = std.num.max(0.0f32, dir.dot(fill_dir))
+            let sky_fill = std.f32.pow(fd, 8.0) * 0.65
+            let col = base
+                .mad(optics.v3(1.0, 0.62, 0.28), halo)
+                .mad(optics.v3(1.0, 0.85, 0.55), disc)
+                .mad(optics.v3(0.45, 0.72, 1.0), sky_fill)
+            pixels[y * w + x] = col
+        }
+    }
+    optics.SkyMap { width: w, height: h, pixels }
+}
+
+/// High-contrast architectural softbox dome for fluid crowns and rheology studies.
+pub fn studio_sky() -> optics.SkyMap {
+    let w = 256u64
+    let h = 128u64
+    let pixels = Vec.filled<optics.V3>(w * h, optics.ZERO)
+    let key_dir = optics.v3(-0.55, 0.55, 0.63).unit()
+    let rim_dir = optics.v3(0.68, 0.58, 0.44).unit()
+    let top_dir = optics.v3(0.0, 0.15, 0.99).unit()
+    for y in 0..h {
+        let v = (y.to_f32() + 0.5) / h.to_f32()
+        let theta = v * std.f32.PI
+        let (st, ct) = std.f32.sin_cos(theta)
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) / w.to_f32()
+            let phi = u * std.f32.TAU - std.f32.PI
+            let (sp, cp) = std.f32.sin_cos(phi)
+            let dir = optics.v3(st * cp, st * sp, ct)
+            let elev = deluge.cap(dir.z * 0.5 + 0.5, 0.0, 1.0)
+            let base = optics.v3(0.015, 0.022, 0.036).mix(optics.v3(0.06, 0.095, 0.16), elev)
+            let k = std.num.max(0.0f32, dir.dot(key_dir))
+            let r = std.num.max(0.0f32, dir.dot(rim_dir))
+            let t = std.num.max(0.0f32, dir.dot(top_dir))
+            let k_panel = if k > 0.88 { 5.2 * deluge.ease((k - 0.88) / 0.06) } else { 0.0 }
+            let r_panel = if r > 0.90 { 4.4 * deluge.ease((r - 0.90) / 0.05) } else { 0.0 }
+            let t_panel = if t > 0.92 { 2.6 * deluge.ease((t - 0.92) / 0.05) } else { 0.0 }
+            let col = base
+                .mad(optics.v3(1.0, 0.95, 0.88), k_panel + std.f32.pow(k, 10.0) * 0.45)
+                .mad(optics.v3(0.68, 0.86, 1.0), r_panel + std.f32.pow(r, 12.0) * 0.35)
+                .mad(optics.v3(0.92, 0.96, 1.0), t_panel)
+            pixels[y * w + x] = col
+        }
+    }
+    optics.SkyMap { width: w, height: h, pixels }
+}
+
+/// Multi-pattern procedural shader for studio tile floors, wood/brass rigid
+/// bodies, and architectural concrete breakwaters.
+@derive(Copy)
+pub struct ShowcaseTex {}
+
+impl optics.Texture for ShowcaseTex {
+    fn albedo(shader: ShowcaseTex, pattern: u64, p: optics.V3, n: optics.V3, base: optics.V3) -> optics.V3 {
+        if pattern == 1 {
+            // Studio tiled slate floor with warm light pool and clean grout lines.
+            let x = std.f32.floor(8.0 * p.x)
+            let y = std.f32.floor(8.0 * p.y)
+            let a = 8.0 * p.x - x
+            let b = 8.0 * p.y - y
+            let grout = std.num.min(a, b) < 0.022 || std.num.max(a, b) > 0.978
+            let checker = ((x + 200.0).to_u64() + (y + 200.0).to_u64()) % 2 == 0
+            let shade = if grout { 0.42f32 } else if checker { 0.88f32 } else { 1.0f32 }
+            let r2 = p.x * p.x + (p.y - 0.42) * (p.y - 0.42)
+            let pool = 0.48 + 0.72 * std.f32.exp(-1.15 * r2)
+            let fade = deluge.cap((r2 - 0.5) * 0.25, 0.0, 1.0)
+            return base.mix(optics.v3(0.015, 0.025, 0.045), deluge.ease(fade)).scale(shade * pool)
+        }
+        if pattern == 2 {
+            // Warm teak wood grain in rigid-body local coordinates.
+            let ring = std.f32.sin(85.0 * p.x + 6.0 * std.f32.sin(18.0 * p.y + 12.0 * p.z))
+            let grain = 0.78 + 0.22 * (0.5 + 0.5 * ring)
+            let plank = if std.f32.abs(p.y) < 0.004 || std.f32.abs(p.z) < 0.004 { 0.55f32 } else { 1.0f32 }
+            return base.scale(grain * plank)
+        }
+        if pattern == 3 {
+            // Brushed brass trim with subtle directional sheen.
+            let brush = 0.90 + 0.10 * std.f32.sin(140.0 * p.x + 40.0 * p.y)
+            return base.scale(brush)
+        }
+        if pattern == 4 {
+            // Architectural poured concrete with form-line strata.
+            let strata = 0.92 + 0.08 * std.f32.sin(52.0 * p.z + 3.0 * std.f32.sin(9.0 * p.x))
+            let seam = if std.f32.abs(p.z - std.f32.floor(p.z * 8.0 + 0.5) / 8.0) < 0.005 { 0.72f32 } else { 1.0f32 }
+            let top_boost = if n.z > 0.7 { 1.12f32 } else { 0.95f32 }
+            return base.scale(strata * seam * top_boost)
+        }
+        base
+    }
+}
+
+/// Build an orientation quaternion from ZYX Euler angles (yaw, pitch, roll) in radians.
+pub fn quat_euler(yaw: f32, pitch: f32, roll: f32) -> deluge.Quat {
+    let (sy, cy) = std.f32.sin_cos(yaw * 0.5)
+    let (sp, cp) = std.f32.sin_cos(pitch * 0.5)
+    let (sr, cr) = std.f32.sin_cos(roll * 0.5)
+    deluge.Quat {
+        w: cr * cp * cy + sr * sp * sy,
+        x: sr * cp * cy - cr * sp * sy,
+        y: cr * sp * cy + sr * cp * sy,
+        z: cr * cp * sy - sr * sp * cy,
+    }.normalize()
+}
+
+/// Composite two equal-sized images side-by-side (`left | right`) with a crisp 2px center divider.
+pub fn hstack_images(left: optics.Image, right: optics.Image) -> optics.Image {
+    assert left.width == right.width && left.height == right.height && left.channels == 3 && right.channels == 3
+    let hw = left.width
+    let w = hw * 2
+    let h = left.height
+    let pixels = Vec.filled<u8>(w * h * 3, 0u8)
+    for y in 0..h {
+        let lrow = y * hw * 3
+        let drow = y * w * 3
+        for x in 0..hw {
+            let lp = lrow + 3 * x
+            let dp = drow + 3 * x
+            pixels[dp] = left.pixels[lp]
+            pixels[dp + 1] = left.pixels[lp + 1]
+            pixels[dp + 2] = left.pixels[lp + 2]
+            let rp = drow + 3 * (hw + x)
+            pixels[rp] = right.pixels[lp]
+            pixels[rp + 1] = right.pixels[lp + 1]
+            pixels[rp + 2] = right.pixels[lp + 2]
+        }
+        // Subtle 2-pixel crisp neutral divider seam down the middle.
+        for dx in 0..2u64 {
+            let dp = drow + 3 * (hw - 1 + dx)
+            pixels[dp] = 28u8
+            pixels[dp + 1] = 32u8
+            pixels[dp + 2] = 38u8
+        }
+    }
+    optics.Image { width: w, height: h, channels: 3, pixels }
+}
+
+/// Develop a linear HDR buffer with a vertical split wipe at column `split_x`:
+/// `left_mode` on `x < split_x`, `right_mode` on `x > split_x`, and a 2px bright hairline divider.
+pub fn develop_wipe(linear: [f32], width: u64, height: u64, split_x: u64,
+                    left_mode: optics.ToneMap, right_mode: optics.ToneMap) -> optics.Image {
+    let pixels = Vec.filled<u8>(width * height * 3, 0u8)
+    for y in 0..height {
+        let row = y * width * 3
+        for x in 0..width {
+            let p = row + 3 * x
+            if split_x > 0 && split_x < width && (x == split_x || x + 1 == split_x) {
+                pixels[p] = 240u8
+                pixels[p + 1] = 242u8
+                pixels[p + 2] = 246u8
+                continue
+            }
+            let mode = if x < split_x { left_mode } else { right_mode }
+            let m = optics.tonemap_rgb(optics.v3(linear[p], linear[p + 1], linear[p + 2]), mode)
+            pixels[p] = (255.0 * optics.saturate(optics.linear_to_srgb(m.x)) + 0.5).to_u8()
+            pixels[p + 1] = (255.0 * optics.saturate(optics.linear_to_srgb(m.y)) + 0.5).to_u8()
+            pixels[p + 2] = (255.0 * optics.saturate(optics.linear_to_srgb(m.z)) + 0.5).to_u8()
+        }
+    }
+    optics.Image { width, height, channels: 3, pixels }
+}
+
+/// Zero-pad a 4-digit frame number like `0001`.
+pub fn pad4(n: u64) -> str {
+    if n < 10 { "000$n" }
+    else if n < 100 { "00$n" }
+    else if n < 1000 { "0$n" }
+    else { "$n" }
+}

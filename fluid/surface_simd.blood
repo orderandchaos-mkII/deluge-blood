@@ -1,0 +1,72 @@
+// Kernel: splat_simd evaluates four contiguous density voxels per step with f32x4.
+// Reference: fluid/surface.blood#splat_scalar
+// Test: fluid/field_tests.blood#SIMD splat matches scalar accumulation across arbitrary bounds
+namespace deluge
+
+@overflow(wrap)
+priv fn splat_simd(kernels: [Kernel], cfg: Search, first: u64, mut field: [f32]) {
+    let nx = cfg.nx
+    let plane = cfg.plane
+    let end = first + field.len() / plane
+    let v_zero = std.simd.f32x4.splat(0.0)
+    let v_step = std.simd.f32x4.from_array([0.0f32, 1.0, 2.0, 3.0])
+    let v_four = std.simd.f32x4.splat(4.0)
+    for shape in kernels {
+        if shape.gain == 0.0 { continue }
+        let cz = shape.cz
+        let lo = std.num.max(first, (cz - shape.rz).to_u64() + 1)
+        let hi = std.num.min(end, (cz + shape.rz).to_u64() + 1)
+        if hi <= lo { continue }
+        let cx = shape.cx
+        let cy = shape.cy
+        let rx = shape.rx
+        let ry = shape.ry
+        let ax = shape.ax
+        let ay = shape.ay
+        let az = shape.az
+        let axy = shape.axy
+        let axz = shape.axz
+        let ayz = shape.ayz
+        let gain = shape.gain
+        let j0 = (cy - ry).to_u64() + 1
+        let j1 = (cy + ry).to_u64() + 1
+        let i0 = (cx - rx).to_u64() + 1
+        let i1 = (cx + rx).to_u64() + 1
+        let v_ax = std.simd.f32x4.splat(ax)
+        let v_cx = std.simd.f32x4.splat(cx)
+        let v_gain = std.simd.f32x4.splat(gain)
+        for k in lo..hi {
+            let dz = k.to_f32() - cz
+            let base = 1.0 - az * dz * dz
+            let z_off = (k - first) * plane
+            for j in j0..j1 {
+                let dy = j.to_f32() - cy
+                let offset = z_off + j * nx
+                let c = base - (ay * dy + ayz * dz) * dy
+                let line = axy * dy + axz * dz
+                let v_c = std.simd.f32x4.splat(c)
+                let v_line = std.simd.f32x4.splat(line)
+                let i = i0
+                let v_i = std.simd.f32x4.add(std.simd.f32x4.splat(i.to_f32()), v_step)
+                while i + 4 <= i1 {
+                    let v_dx = std.simd.f32x4.sub(v_i, v_cx)
+                    let q = std.simd.f32x4.mul(std.simd.f32x4.add(std.simd.f32x4.mul(v_ax, v_dx), v_line), v_dx)
+                    let f = std.simd.f32x4.max(std.simd.f32x4.sub(v_c, q), v_zero)
+                    let delta = std.simd.f32x4.mul(std.simd.f32x4.mul(std.simd.f32x4.mul(v_gain, f), f), f)
+                    let cur = std.simd.f32x4.load_slice(field, offset + i)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.add(cur, delta), mut field, offset + i)
+                    v_i = std.simd.f32x4.add(v_i, v_four)
+                    i += 4
+                }
+                while i < i1 {
+                    let dx = i.to_f32() - cx
+                    let falloff = c - (ax * dx + line) * dx
+                    if falloff > 0.0 {
+                        field[offset + i] += gain * falloff * falloff * falloff
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+}

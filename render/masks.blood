@@ -4,6 +4,7 @@
 namespace optics
 
 @inline(always)
+@overflow(wrap)
 priv fn mask4(d: [f32], i: u64, nx: u64, plane: u64, iso: f32) -> u64 {
     let cut = std.simd.f32x4.splat(iso)
     let a = std.simd.f32x4.load_slice(d,i) >= cut
@@ -19,6 +20,7 @@ priv fn mask4(d: [f32], i: u64, nx: u64, plane: u64, iso: f32) -> u64 {
     std.simd.boolx4.bitmask(wet ^ full).to_u64()
 }
 
+@overflow(wrap)
 priv fn classify(field: deluge.Field, row: u64, slab: u64, begin: u64, mut leaf: [u64]) {
     let nx = field.nx
     let ny = field.ny

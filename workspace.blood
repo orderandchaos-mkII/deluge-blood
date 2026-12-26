@@ -1,3 +1,6 @@
 Workspace {
-    members: ["fluid", "render", "demos/*"]
+    members: ["fluid", "render", "demos/*", "extras/*"]
+    grants: [
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
 }

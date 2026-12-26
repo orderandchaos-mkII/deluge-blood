@@ -3,6 +3,7 @@
 namespace deluge
 
 @inline(always)
+@overflow(wrap)
 priv fn scatter(mut g: [f32], mut mass: [f32], b: u64, row: u64, slab: u64, u: f32, x: f32, y: f32, z: f32) {
     let ix = x.to_u64()
     let iy = y.to_u64()
@@ -29,6 +30,7 @@ priv fn scatter(mut g: [f32], mut mass: [f32], b: u64, row: u64, slab: u64, u: f
     }
 }
 
+@overflow(wrap)
 priv fn deposit(pts: [Particle], mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, slab: u64, inv: f32) {
     let row3 = 3 * nx
     let slab3 = 3 * slab
@@ -49,40 +51,37 @@ priv fn deposit(pts: [Particle], mut g: [f32], mut mass: [f32], mut occupied: [u
 
 // Keep the unprojected field for FLIP differences. For faces at a solid,
 // substitute the normal speed of that solid (or prescribed boundary flux).
+@overflow(wrap)
 priv fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u64, slab: u64, dt: f32, cfg: Options) {
     let a = cfg.acceleration
+    let keep = old.len() == g.len()
     for i in slab..solid.len() {
         let b = 3 * i
         let edge = solid[i] == 1
         let w = mass[b]
         if w > 0.000001 {
-            old[b] = g[b] / w
-            g[b] = old[b] + dt * a[0]
-            if edge || solid[i - 1] == 1 {
-                g[b] = 0.0
-            }
+            let v = g[b] / w
+            if keep { old[b] = v }
+            g[b] = if edge || solid[i - 1] == 1 { 0.0f32 } else { v + dt * a[0] }
         }
         w = mass[b + 1]
         if w > 0.000001 {
-            old[b + 1] = g[b + 1] / w
-            g[b + 1] = old[b + 1] + dt * a[1]
-            if edge || solid[i - nx] == 1 {
-                g[b + 1] = 0.0
-            }
+            let v = g[b + 1] / w
+            if keep { old[b + 1] = v }
+            g[b + 1] = if edge || solid[i - nx] == 1 { 0.0f32 } else { v + dt * a[1] }
         }
         w = mass[b + 2]
         if w > 0.000001 {
-            old[b + 2] = g[b + 2] / w
-            g[b + 2] = old[b + 2] - dt * (cfg.gravity-a[2])
-            if edge || solid[i - slab] == 1 {
-                g[b + 2] = 0.0
-            }
+            let v = g[b + 2] / w
+            if keep { old[b + 2] = v }
+            g[b + 2] = if edge || solid[i - slab] == 1 { 0.0f32 } else { v - dt * (cfg.gravity-a[2]) }
         }
     }
 }
 
 // Gauge pressure in velocity units dt/(rho*h). Dirichlet on the free
 // surface, Neumann against walls. Warm-start in cells that stay wet.
+@overflow(wrap)
 priv fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f32], mut stencil: [f32], mut cells: [u32], nx: u64, slab: u64, drift: f32) -> u64 {
     let n: u64 = 0
     for i in 0..solid.len() {
@@ -109,7 +108,7 @@ priv fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f
         let density = (mass[b] + mass[right] + mass[b + 1] + mass[front] + mass[b + 2] + mass[top]) / 48.0
         let correction = drift * cap(density - 1.045, 0.0, 0.75)
         stencil[2 * n] = correction - div
-        stencil[2 * n + 1] = 1.0 / (6.0 - closed.to_f32())
+        stencil[2 * n + 1] = 6.0 - closed.to_f32()
         cells[n] = i.to_u32()
         n += 1
     }
@@ -118,6 +117,7 @@ priv fn rhs(g: [f32], mass: [f32], solid: [u8], occupied: [u8], mut pressure: [f
 
 // Sparse symmetric successive over-relaxation. The alternating order avoids
 // biasing the solution toward a particular grid direction.
+@overflow(wrap)
 priv fn relax(mut pressure: [f32], stencil: [f32], cells: [u32], nx: u64, slab: u64, passes: u64, omega: f32) {
     for pass in 0..passes {
         let reverse = pass % 2 == 1
@@ -127,16 +127,94 @@ priv fn relax(mut pressure: [f32], stencil: [f32], cells: [u32], nx: u64, slab: 
                 j = cells.len() - 1 - a
             }
             let i = cells[j].to_u64()
+            let diag = stencil[2 * j + 1]
+            if diag == 0.0 { continue }
             let lr = pressure[i - 1] + pressure[i + 1]
             let fb = pressure[i - nx] + pressure[i + nx]
             let ud = pressure[i - slab] + pressure[i + slab]
-            let target = (lr + fb + ud + stencil[2 * j]) * stencil[2 * j + 1]
+            let target = (lr + fb + ud + stencil[2 * j]) / diag
             pressure[i] += omega * (target - pressure[i])
         }
     }
 }
 
+@overflow(wrap)
+priv fn faces_parallel(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u64, slab: u64, dt: f32, cfg: Options) needs { std.tasks.Tasks } {
+    let a = cfg.acceleration
+    let keep = old.len() == g.len()
+    let slab3 = 3 * slab
+    if keep {
+        std.tasks.par_for_chunks_mut(mut old, slab3) { z, mut dst =>
+            if z == 0 { return }
+            let start = z * slab
+            for local in 0..slab {
+                let i = start + local
+                let b = 3 * i
+                let lb = 3 * local
+                if mass[b] > 0.000001 { dst[lb] = g[b] / mass[b] }
+                if mass[b + 1] > 0.000001 { dst[lb + 1] = g[b + 1] / mass[b + 1] }
+                if mass[b + 2] > 0.000001 { dst[lb + 2] = g[b + 2] / mass[b + 2] }
+            }
+        }
+    }
+    std.tasks.par_for_chunks_mut(mut g, slab3) { z, mut dst =>
+        if z == 0 { return }
+        let start = z * slab
+        for local in 0..slab {
+            let i = start + local
+            let b = 3 * i
+            let lb = 3 * local
+            let edge = solid[i] == 1
+            let w = mass[b]
+            if w > 0.000001 {
+                dst[lb] = if edge || solid[i - 1] == 1 { 0.0f32 } else { dst[lb] / w + dt * a[0] }
+            }
+            w = mass[b + 1]
+            if w > 0.000001 {
+                dst[lb + 1] = if edge || solid[i - nx] == 1 { 0.0f32 } else { dst[lb + 1] / w + dt * a[1] }
+            }
+            w = mass[b + 2]
+            if w > 0.000001 {
+                dst[lb + 2] = if edge || solid[i - slab] == 1 { 0.0f32 } else { dst[lb + 2] / w - dt * (cfg.gravity - a[2]) }
+            }
+        }
+    }
+}
+
+// Gather-based parallel pressure gradient update across Z-slabs.
+// Matches sequential cell-scatter floating-point order bit-for-bit.
+@overflow(wrap)
+priv fn project_parallel(mut g: [f32], pressure: [f32], solid: [u8], nx: u64, slab: u64) needs { std.tasks.Tasks } {
+    let slab3 = 3 * slab
+    std.tasks.par_for_chunks_mut(mut g, slab3) { z, mut dst =>
+        if z == 0 { return }
+        let start = z * slab
+        for local in 0..slab {
+            let i = start + local
+            if solid[i] != 0 { continue }
+            let lb = 3 * local
+            let pi = pressure[i]
+            if solid[i - 1] == 0 {
+                let lo = pressure[i - 1]
+                if lo != 0.0 { dst[lb] += lo }
+                if pi != 0.0 { dst[lb] -= pi }
+            }
+            if solid[i - nx] == 0 {
+                let lo = pressure[i - nx]
+                if lo != 0.0 { dst[lb + 1] += lo }
+                if pi != 0.0 { dst[lb + 1] -= pi }
+            }
+            if solid[i - slab] == 0 {
+                let lo = pressure[i - slab]
+                if lo != 0.0 { dst[lb + 2] += lo }
+                if pi != 0.0 { dst[lb + 2] -= pi }
+            }
+        }
+    }
+}
+
 // Apply each pressure impulse once to all its non-solid faces.
+@overflow(wrap)
 priv fn project(mut g: [f32], pressure: [f32], cells: [u32], solid: [u8], nx: u64, slab: u64) {
     for a in 0..cells.len() {
         let i = cells[a].to_u64()
@@ -164,6 +242,7 @@ priv fn project(mut g: [f32], pressure: [f32], cells: [u32], solid: [u8], nx: u6
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn sample_field(g: [f32], b: u64, row: u64, slab: u64, x: f32, y: f32, z: f32) -> f32 {
     let ix = x.to_u64()
     let iy = y.to_u64()
@@ -180,6 +259,47 @@ priv fn sample_field(g: [f32], b: u64, row: u64, slab: u64, x: f32, y: f32, z: f
     return (1.0 - dz) * low + dz * high
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn step_particle(mut pts: [Particle], p: u64, solid: [u8], nx: u64, slab: u64, half: f32, inv: f32, dt: f32, limit: f32, radius: f32, pad: f32, half_x: f32, reach: f32, ceil_z: f32, floor_drag: f32, restitution: [f32; 3], x: f32, y: f32, z: f32, u: f32, v: f32, w: f32) {
+    // Test face crossings in each direction.
+    let tx = pts[p].x + dt * cap(u, -limit, limit)
+    let ty = pts[p].y + dt * cap(v, -limit, limit)
+    let tz = pts[p].z + dt * cap(w, -limit, limit)
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let iz = z.to_u64()
+    let xp = tx * inv + half
+    let yp = ty * inv + 2.0
+    let zp = tz * inv + 2.0
+    let cx = xp.to_u64()
+    let cy = yp.to_u64()
+    let cz = zp.to_u64()
+    if cx != ix && solid[cx + nx * iy + slab * iz] == 1 {
+        tx = (ix.to_f32() - half + cap(xp - ix.to_f32(), 0.025, 0.975)) / inv
+        pts[p].vx *= -restitution[0]
+        cx = ix
+    }
+    if cy != iy && solid[cx + nx * cy + slab * iz] == 1 {
+        ty = (iy.to_f32() - 2.0 + cap(yp - iy.to_f32(), 0.025, 0.975)) / inv
+        pts[p].vy *= -restitution[1]
+        cy = iy
+    }
+    if cz != iz && solid[cx + nx * cy + slab * cz] == 1 {
+        tz = (iz.to_f32() - 2.0 + cap(zp - iz.to_f32(), 0.025, 0.975)) / inv
+        pts[p].vz *= -restitution[2]
+    }
+    if tz < radius {
+        tz = radius
+        pts[p].vx *= 1.0 - floor_drag * 0.01282
+        pts[p].vy *= 1.0 - floor_drag * 0.01282
+    }
+    pts[p].x = cap(tx, -half_x, half_x)
+    pts[p].y = cap(ty, pad, reach - pad)
+    pts[p].z = std.num.min(tz, ceil_z)
+}
+
+@overflow(wrap)
 priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32, restitution: [f32; 3]) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
@@ -187,64 +307,140 @@ priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u6
     let n = pts.len()
     let limit = 0.97 / (dt * inv)
     let radius = 0.165 / inv
-    for a in 0..n {
-        let p = a
+    let pad = 0.005 / inv
+    let half_x = (0.5 * (nx - 4).to_f32()) / inv - pad
+    let nz = solid.len() / slab
+    let ceil_z = (nz - 4).to_f32() / inv - pad
+    if blend > 0.0 && old.len() == g.len() {
+        for p in 0..n {
+            let x = pts[p].x * inv + half
+            let y = pts[p].y * inv + 2.0
+            let z = pts[p].z * inv + 2.0
+            let u = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
+            let v = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
+            let w = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
+            let du = pts[p].vx - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
+            let dv = pts[p].vy - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
+            let dw = pts[p].vz - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
+            let free = if floor_drag > 0.0 { cap((pts[p].z * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
+            let mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
+            pts[p].vx = cap(u + mix * du, -limit, limit)
+            pts[p].vy = cap(v + mix * dv, -limit, limit)
+            pts[p].vz = cap(w + mix * dw, -limit, limit)
+            u += advect * free * mix * du
+            v += advect * free * mix * dv
+            w += advect * free * mix * dw
+            step_particle(mut pts, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
+        }
+    } else {
+        for p in 0..n {
+            let x = pts[p].x * inv + half
+            let y = pts[p].y * inv + 2.0
+            let z = pts[p].z * inv + 2.0
+            let u = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
+            let v = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
+            let w = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
+            pts[p].vx = cap(u, -limit, limit)
+            pts[p].vy = cap(v, -limit, limit)
+            pts[p].vz = cap(w, -limit, limit)
+            step_particle(mut pts, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
+        }
+    }
+}
+
+// Second-order midpoint (RK2) particle advection. Samples the MAC field at
+// the half-step position to cut rotational dissipation in vortex flows.
+@overflow(wrap)
+priv fn transport_midpoint(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32, restitution: [f32; 3]) {
+    let half = nx.to_f32() * 0.5
+    let row3 = nx * 3
+    let slab3 = slab * 3
+    let n = pts.len()
+    let limit = 0.97 / (dt * inv)
+    let radius = 0.165 / inv
+    let pad = 0.005 / inv
+    let half_x = (0.5 * (nx - 4).to_f32()) / inv - pad
+    let nz = solid.len() / slab
+    let ceil_z = (nz - 4).to_f32() / inv - pad
+    let use_flip = blend > 0.0 && old.len() == g.len()
+    let max_x = (nx - 2).to_f32() - 0.01
+    let max_y = (slab / nx - 2).to_f32() - 0.01
+    let max_z = (nz - 2).to_f32() - 0.01
+    for p in 0..n {
         let x = pts[p].x * inv + half
         let y = pts[p].y * inv + 2.0
         let z = pts[p].z * inv + 2.0
-        let u = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
-        let v = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
-        let w = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
-        let du = pts[p].vx - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
-        let dv = pts[p].vy - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
-        let dw = pts[p].vz - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
-        // Sub-voxel drift at solid boundaries destabilizes thin floor
-        // layers. Use a more PIC-like transfer in that small boundary band.
-        let free = if floor_drag > 0.0 { cap((pts[p].z * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
-        let mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
-        pts[p].vx = cap(u + mix * du, -limit, limit)
-        pts[p].vy = cap(v + mix * dv, -limit, limit)
-        pts[p].vz = cap(w + mix * dw, -limit, limit)
-        // Retain a fraction of the sub-grid residual during transport to
-        // avoid overdamping free sheets. The MAC field supplies the rest.
-        u += advect * free * mix * du
-        v += advect * free * mix * dv
-        w += advect * free * mix * dw
-        // Test face crossings in each direction.
-        let tx = pts[p].x + dt * cap(u, -limit, limit)
-        let ty = pts[p].y + dt * cap(v, -limit, limit)
-        let tz = pts[p].z + dt * cap(w, -limit, limit)
-        let ix = x.to_u64()
-        let iy = y.to_u64()
-        let iz = z.to_u64()
-        let xp = tx * inv + half
-        let yp = ty * inv + 2.0
-        let zp = tz * inv + 2.0
-        let cx = xp.to_u64()
-        let cy = yp.to_u64()
-        let cz = zp.to_u64()
-        if cx != ix && solid[cx + nx * iy + slab * iz] == 1 {
-            tx = (ix.to_f32() - half + cap(xp - ix.to_f32(), 0.025, 0.975)) / inv
-            pts[p].vx *= -restitution[0]
-            cx = ix
+        let u0 = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
+        let v0 = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
+        let w0 = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
+        let du = 0.0f32
+        let dv = 0.0f32
+        let dw = 0.0f32
+        let free = 1.0f32
+        let mix = 0.0f32
+        if use_flip {
+            du = pts[p].vx - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
+            dv = pts[p].vy - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
+            dw = pts[p].vz - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
+            free = if floor_drag > 0.0 { cap((pts[p].z * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
+            mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
+            pts[p].vx = cap(u0 + mix * du, -limit, limit)
+            pts[p].vy = cap(v0 + mix * dv, -limit, limit)
+            pts[p].vz = cap(w0 + mix * dw, -limit, limit)
+        } else {
+            pts[p].vx = cap(u0, -limit, limit)
+            pts[p].vy = cap(v0, -limit, limit)
+            pts[p].vz = cap(w0, -limit, limit)
         }
-        if cy != iy && solid[cx + nx * cy + slab * iz] == 1 {
-            ty = (iy.to_f32() - 2.0 + cap(yp - iy.to_f32(), 0.025, 0.975)) / inv
-            pts[p].vy *= -restitution[1]
-            cy = iy
+        let mx = cap(x + 0.5 * dt * cap(u0, -limit, limit) * inv, 1.5, max_x)
+        let my = cap(y + 0.5 * dt * cap(v0, -limit, limit) * inv, 1.5, max_y)
+        let mz = cap(z + 0.5 * dt * cap(w0, -limit, limit) * inv, 1.5, max_z)
+        let u = sample_field(g, 0, row3, slab3, mx, my - 0.5, mz - 0.5) + advect * free * mix * du
+        let v = sample_field(g, 1, row3, slab3, mx - 0.5, my, mz - 0.5) + advect * free * mix * dv
+        let w = sample_field(g, 2, row3, slab3, mx - 0.5, my - 0.5, mz) + advect * free * mix * dw
+        step_particle(mut pts, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
+    }
+}
+
+// Ghost-fluid free-surface pressure scaling and CSF curvature surface tension.
+// Estimates cell fill fraction phi in [0,1] from deposited face mass weights.
+@overflow(wrap)
+priv fn apply_surface_terms(mass: [f32], solid: [u8], occupied: [u8], mut stencil: [f32], cells: [u32], g: Grid, dt: f32, ghost: bool, sigma: f32) {
+    let nx = g.nx
+    let slab = g.slab
+    let n = cells.len()
+    if n == 0 { return }
+    let phi = Vec.filled<f32>(g.size, 0.0)
+    for j in 0..n {
+        let i = cells[j].to_u64()
+        let b = 3 * i
+        let sum = mass[b] + mass[b + 3] + mass[b + 1] + mass[b + 3 * nx + 1] + mass[b + 2] + mass[b + 3 * slab + 2]
+        phi[i] = cap(sum / 48.0, 0.0, 1.0)
+    }
+    let strides = [1u64, nx, slab]
+    let scale = sigma * dt / (g.h * g.h)
+    for j in 0..n {
+        let i = cells[j].to_u64()
+        let air_faces = 0u64
+        for d in strides {
+            if solid[i - d] == 0 && occupied[i - d] == 0 { air_faces += 1 }
+            if solid[i + d] == 0 && occupied[i + d] == 0 { air_faces += 1 }
         }
-        if cz != iz && solid[cx + nx * cy + slab * cz] == 1 {
-            tz = (iz.to_f32() - 2.0 + cap(zp - iz.to_f32(), 0.025, 0.975)) / inv
-            pts[p].vz *= -restitution[2]
+        if air_faces == 0 { continue }
+        if ghost {
+            // Sub-cell air interface distance theta in [0.15, 1.0] tightens
+            // the Dirichlet pressure gradient on partially filled surface cells.
+            let theta = cap(phi[i], 0.15, 1.0)
+            let extra = air_faces.to_f32() * (1.0 / theta - 1.0)
+            stencil[2 * j + 1] += extra
         }
-        if tz < radius {
-            tz = radius
-            pts[p].vx *= 1.0 - floor_drag * 0.01282
-            pts[p].vy *= 1.0 - floor_drag * 0.01282
+        if sigma > 0.0 {
+            // Discrete 7-point Laplacian of smoothed fill fraction approximates
+            // negative mean curvature; positive curvature pulls surface inward.
+            let lap = (phi[i - 1] + phi[i + 1] + phi[i - nx] + phi[i + nx] + phi[i - slab] + phi[i + slab]) - 6.0 * phi[i]
+            let kappa = cap(-lap * 0.5, -2.0, 2.0)
+            stencil[2 * j] -= scale * kappa * air_faces.to_f32()
         }
-        pts[p].x = tx
-        pts[p].y = cap(ty, 0.005 / inv, reach - 0.005 / inv)
-        pts[p].z = tz
     }
 }
 
@@ -252,8 +448,10 @@ priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u6
 // its cell without support. Using zero there spuriously compresses a
 // translating free surface. Extend the same component across that cell,
 // including its pre-force value so the FLIP difference remains correct.
+@overflow(wrap)
 priv fn complete_faces(mut v: [f32], mut old: [f32], mass: [f32], occupied: [u8], solid: [u8], nx: u64, slab: u64) {
     let stride = [1u64,nx,slab]
+    let keep = old.len() == v.len()
     for i in slab..occupied.len()-slab {
         if occupied[i] == 0 || solid[i] != 0 { continue }
         for axis in 0..3u64 {
@@ -262,11 +460,11 @@ priv fn complete_faces(mut v: [f32], mut old: [f32], mass: [f32], occupied: [u8]
             let b = a+3*d
             if mass[a] <= 0.000001 && mass[b] > 0.000001 && solid[i-d] == 0 && occupied[i-d] == 0 {
                 v[a] = v[b]
-                old[a] = old[b]
+                if keep { old[a] = old[b] }
             }
             if mass[b] <= 0.000001 && mass[a] > 0.000001 && solid[i+d] == 0 && occupied[i+d] == 0 {
                 v[b] = v[a]
-                old[b] = old[a]
+                if keep { old[b] = old[a] }
             }
         }
     }
@@ -279,12 +477,15 @@ priv fn complete_faces(mut v: [f32], mut old: [f32], mass: [f32], occupied: [u8]
 // both fields so the same boundary rule applies to PIC and FLIP. At an
 // inside corner use a diagonal sample only if no direct neighbour exists.
 @inline(always)
+@overflow(wrap)
 priv fn slip_candidate(i: u64, step: u64, solid: [u8]) -> bool {
     solid[i] == 0 && solid[i-step] == 0
 }
 
+@overflow(wrap)
 priv fn free_slip(mut v: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u64, slab: u64) {
     let pitch = [1u64,nx,slab]
+    let keep = old.len() == v.len()
     for i in slab+nx+1..solid.len()-slab-nx-1 {
         if solid[i] == 0 { continue }
         for axis in 0..3u64 {
@@ -298,7 +499,7 @@ priv fn free_slip(mut v: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u6
             for other in near {
                 if slip_candidate(other,normal,solid) {
                     let j = 3*other+axis
-                    old[face] = old[j]
+                    if keep { old[face] = old[j] }
                     v[face] = v[j]
                     break
                 }

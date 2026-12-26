@@ -12,6 +12,13 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 [Getting started](#getting-started) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Quality settings](#control-cost-and-appearance) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work)
 
 <details>
+<summary>Showcase contact sheet: 6-DOF rigid splash, non-Newtonian rheology, surface tension and HDR SkyMap / AgX tonemapping</summary>
+
+![Twelve rendered frames showing 6-DOF rigid-body splash coupling, Carreau vs Bingham rheology, surface-tension crown breakup, and HDR sunset SkyMap tonemap wipes.](docs/showcase-contact.jpg)
+
+</details>
+
+<details>
 <summary>Contact sheet of a free-surface flow with spray and wall deposits</summary>
 
 ![Nine rendered frames showing a liquid sheet breaking into droplets, spreading over a floor and splashing against walls.](docs/contact-sheet.jpg)
@@ -36,10 +43,12 @@ The [standalone demos and run instructions](demos/README.md) come with the full 
 
 | Package | Provides | Dependencies |
 | --- | --- | --- |
-| [`deluge`](fluid/) | Particle transfer, pressure projection, diffusion, moving boundaries, spray, wall films and surface reconstruction | Blood standard library |
-| [`optics`](render/) | Ray traversal, dielectric transport, lighting, camera sampling and PNG I/O | `deluge` and the Blood standard library |
+| [`deluge`](fluid/) | PIC/FLIP/APIC transfer, MIC(0)/Multigrid pressure projection, Newtonian & non-Newtonian strain viscosity, surface tension, 1-DOF `Pivot` & 6-DOF `RigidBody` coupling, spray, wall films, SIMD surface reconstruction, Marching Tetrahedra OBJ export, `DLG2`/`WET2` zstd codecs and typed errors/effects | Blood standard library (`verify` test-only) |
+| [`optics`](render/) | Exact hierarchical integer DDA volume traversal, AABB BVH, dielectric transport, equirectangular `SkyMap`, direct card lighting, work-stealing tiled camera sampling, `Clamp`/`Reinhard`/`Aces`/`AgX` tonemapping, 8/16-bit PNG & HDR PFM export | `deluge` and the Blood standard library (`verify` test-only) |
+| [`deluge.cabi`](extras/cabi/) | C11 (`--emit cdylib --emit-header`) and Wasm32 SIMD128 ABI surface | `deluge`, `optics`, `abi` |
+| [`deluge.gpu`](extras/gpu/) | Single-source Metal/WGSL/HLSL GPU buffer layouts (`@derive(abi.*)`) and linear-handle `gpu.Gpu` compute dispatch | `deluge`, `abi`, `gpu` |
 
-Deluge models a single incompressible liquid on a uniform Cartesian grid. Kinematic viscosity is spatially uniform and Newtonian. Set it independently of colour or opacity. A liquid with a known dynamic viscosity μ and density ρ has kinematic viscosity ν = μ/ρ. This release does not model surface tension, mixing between immiscible liquids or non-Newtonian stresses.
+Deluge models a single incompressible liquid on a uniform Cartesian grid with optional ghost free-surface tightening, capillary surface tension (`surface_tension`), RK2 midpoint advection (`Advection.Midpoint`), geometric V-cycle multigrid preconditioning (`Preconditioner.Multigrid`), and Newtonian or non-Newtonian (`PowerLaw`, `Carreau`, `Bingham`) rheology in the coupled strain solver. Set rheology and viscosity independently of colour or opacity. A liquid with a known dynamic viscosity μ and density ρ has kinematic viscosity ν = μ/ρ. This release does not model mixing between immiscible liquids.
 
 ### Use the solver independently
 
@@ -94,11 +103,16 @@ Run `blood run --release tank.main` in the new workspace. If you use the compile
 | --- | --- | --- |
 | `seeding` | `.Lattice` | Regular placement or `.Stratified { seed, jitter }` with a repeatable seed and jitter from 0 to 1 |
 | `transfer` | `.Flip { fraction: 0.98 }` | Blend 98% FLIP with 2% PIC. Select `.Pic` or `.Apic` for the other transfer modes. |
+| `advection` | `.Euler` | First-order particle advection or `.Midpoint` (RK2) |
+| `preconditioner` | `.Mic` | Modified incomplete Cholesky or `.Multigrid` (3D geometric V-cycle) |
 | `gravity` | `9.81` | Downward acceleration in m/s² |
 | `acceleration` | `[0, 0, 0]` | Additional body acceleration along x, y and z in m/s² |
 | `restitution` | `[0, 0, 0]` | Fraction of normal marker speed retained on rebound along each axis |
+| `surface_tension` | `0.0` | Kinematic surface tension $\gamma/\rho$ in m³/s² |
+| `ghost_surface` | `false` | Ghost-fluid free-surface diagonal tightening from local fill fraction |
 | `viscosity` | `0.0` | Uniform kinematic viscosity in m²/s |
 | `viscosity_model` | `.Component` | Independent velocity diffusion or `.Strain` for a coupled implicit solve |
+| `rheology` | `.Newtonian` | Non-Newtonian constitutive model (`.PowerLaw`, `.Carreau`, `.Bingham`) for `.Strain` |
 | `wall_friction` | `0.0` | Tangential stationary-wall penalty from free slip (0) to a fixed wall (1) during diffusion |
 | `compression` | `0.0` | Strength of the density correction in the pressure solve |
 | `residual_advection` | `0.0` | Fraction of the subgrid velocity residual used for advection |
@@ -162,7 +176,7 @@ Start with an editable [render preset](render/settings.blood). All three accept 
 - Bound the **transmitted light path** with `settings.transport.interfaces` and `cutoff`. Set `settings.scatter` to `.None` to skip the lighting grid. The [camera](render/camera.blood) accepts a world-space eye, target and up vector. Focal length and principal point use projection pixels. `scene.far_clip` limits each ray segment in metres.
 - For the **optical material**, `optics.Liquid {}` gives a clear dielectric with refractive index 1.333. `Liquid.from_transmission(rgb, depth)` takes linear RGB fractions in [0, 1] measured through a thickness in metres. Zero transmission maps to one part per million. Edit `ior`, `roughness` and `return_color` separately. Reuse a prepared view by changing `view.liquid` and exposing it again.
 
-For repeated rendering, [`pack_frame`](fluid/frames.blood) records particle positions at 16 bits per axis. A [separate cache](fluid/wet_cache.blood) stores wall coverage and airborne droplets. [Interpolation](fluid/interpolate.blood) operates before surface reconstruction. `sample_frame` interpolates append-only markers with birth positions on any axis-aligned plane or at the first recorded location. `sample_spray` matches drops by increasing ID.
+For repeated rendering, [`pack_frame`](fluid/frames.blood) (`DLG1`) and `pack_frame_zstd` (`DLG2`, zstd + CRC32) record particle positions at 16 bits per axis; `unpack_frame` decodes both transparently. A [separate cache](fluid/wet_cache.blood) (`WET1`/`WET2`) stores wall coverage and airborne droplets. Reuse [`deluge.SurfaceWorkspace`](fluid/field.blood) (`RenderSettings.prepare_into`) and [`optics.PngScratch`](render/png.blood) (`png_encode_into`) for zero-allocation frame pipelines, [`deluge.extract_mesh`](fluid/mesh.blood) for watertight Marching Tetrahedra OBJ export, and [`optics.develop_with`](render/tonemap.blood) / `develop_16` / `encode_pfm` for filmic `Clamp`/`Reinhard`/`Aces`/`AgX` tonemapping, 16-bit PNGs and lossless IEEE-754 HDR output. [Interpolation](fluid/interpolate.blood) operates before surface reconstruction. `sample_frame` interpolates append-only markers with birth positions on any axis-aligned plane or at the first recorded location. `sample_spray` matches drops by increasing ID.
 
 ## 2. Numerical methods
 
@@ -220,7 +234,7 @@ $$
 
 where $x_0$ is the pivot, $x_f$ is the face centre and $n_f$ points from liquid to solid. The integrator applies dry friction, angular damping and travel limits. The next placement updates the occupied cells and moves trapped markers outside the solid.
 
-For several independent pivots, call `deluge.place_pivots(mut bodies, mut water)` before the pressure solve and advance each body afterward. Use a persistent group of nonintersecting bodies. Each has one rotational degree of freedom. [Tests](fluid/body_tests.blood) cover signed torque, opposing tractions, prescribed face speed, static cells and friction. For a variational treatment of joint fluid and rigid-body dynamics, see [Batty, Bertails and Bridson, 2007](https://uwspace.uwaterloo.ca/items/f5cb877f-1b56-4ff5-81d9-f7473a5e7f1a).
+For several independent pivots, call `deluge.place_pivots(mut bodies, mut water)` before the pressure solve and advance each body afterward. For full 3D translation and quaternion rotation, [`deluge.RigidBody`](fluid/rigid.blood) couples fluid pressure forces, torques, buoyancy, particle evacuation and wetted added-mass stabilization to `optics.Instance.from_quat`. [Tests](fluid/body_tests.blood) and [physics tests](fluid/physics_tests.blood) cover signed torque, opposing tractions, prescribed face speed, static cells, friction and 6-DOF buoyancy. For a variational treatment of joint fluid and rigid-body dynamics, see [Batty, Bertails and Bridson, 2007](https://uwspace.uwaterloo.ca/items/f5cb877f-1b56-4ff5-81d9-f7473a5e7f1a).
 
 ## 3. Validation against a collapsing column
 
@@ -246,7 +260,7 @@ The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a 
 
 ## 4. Performance and related work
 
-Blood’s tagged transfer modes keep incompatible parameters out of the same value. The parallel step borrows disjoint particle batches after projection. A separate barrier finishes affine gradients before the positions move. Reconstruction assigns disjoint output slabs and preserves accumulation order. Four-lane SIMD classifies voxel corners. The [regression tests](fluid/concurrency_tests.blood) give a warmed serial APIC step a budget of zero heap allocations and zero buffer copies for explicit diffusion and both implicit viscosity models. Growing the active set can require additional storage.
+Blood’s tagged transfer modes keep incompatible parameters out of the same value. `Particle` and pressure `Row` use `@derive(std.SoA)`, hot reconstruction and linear-algebra kernels use `std.simd.f32x4` (`u8x16` in PNG Sub filtering), and work-stealing `std.tasks.par_map_dynamic` drives 16×16 tiled camera exposure, parallel irradiance and Z-slab grid projection with cooperative cancellation. The [regression](fluid/concurrency_tests.blood), [workspace](fluid/workspace_tests.blood) and [`verify`](fluid/verify_tests.blood) suites check zero-allocation `@budget` bounds on warmed solver steps, surface workspaces and PNG encoding alongside randomized property, differential and exhaustive state-space model tests (`118` native tests total). On Apple Silicon (`tools/blood bench --samples 7`, `-O3`), the SIMD/SoA and trap-elimination pass lowered `deluge.bench_apic` from `4.33 ms` to `3.07 ms` (**−29%**) and `deluge.bench_flip` from `3.65 ms` to `2.46 ms` (**−33%**) while raising hot-kernel loop-proof coverage from `45.9%` to `67.8%`.
 
 ### 4.1 Parallel execution
 

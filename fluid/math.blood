@@ -29,10 +29,13 @@ pub fn pulse(phase: f32) -> f32 {
 }
 
 // Park-Miller stream. All products fit checked u64 arithmetic.
+@inline(always)
+@overflow(wrap)
 pub fn advance(a: u64) -> u64 {
     return (a * 48271) % 2147483647
 }
 
+@inline(always)
 pub fn uniform(a: u64) -> f32 {
     return a.to_f32() * 0.0000000004656612873
 }
