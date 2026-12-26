@@ -1,0 +1,184 @@
+// Arbitrary Output Variable (AOV) buffers: captures linear beauty, primary
+// albedo, world-space surface normal, and linear hit depth in a single pass
+// for compositing and joint geometry-guided A-Trous denoising.
+namespace optics
+
+pub struct AovBuffers {
+    pub width: u64
+    pub height: u64
+    /// Linear HDR RGB beauty buffer (`width * height * 3`).
+    pub beauty: Vec<f32>
+    /// Linear RGB primary surface albedo (`width * height * 3`).
+    pub albedo: Vec<f32>
+    /// World-space unit surface normal (`width * height * 3`, zero on sky).
+    pub normal: Vec<f32>
+    /// Linear hit distance in metres (`width * height`, `scene.far_clip` on sky).
+    pub depth: Vec<f32>
+}
+
+@derive(Copy)
+priv struct PixelAov {
+    beauty: V3
+    albedo: V3
+    normal: V3
+    depth: f32
+}
+
+/// Capture first-hit geometric AOVs (albedo, world normal, linear depth) along a ray.
+@inline(always)
+priv fn primary_aov<T: Texture>(viewer: View, r: Ray, shader: T) -> (V3, V3, f32) {
+    let bg = viewer.scene.look_with(r, true, shader)
+    let eps = 0.0017 * viewer.volume.field.dx
+    let hit = viewer.volume.intersect(r, eps, bg.t)
+    if hit is .Some(h) {
+        let n = h.normal
+        if n.dot(r.direction) > 0.0 { n = n.scale(-1.0) }
+        // Liquid albedo combines asymptotic scatter color and gentle Fresnel transmittance tint.
+        let liq_alb = viewer.liquid.return_color.mix(ONE, 0.35)
+        return (liq_alb, n, h.t)
+    }
+    if bg.id > 0 {
+        return (bg.color, bg.normal, bg.t)
+    }
+    (bg.color, ZERO, viewer.scene.far_clip)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trace_pixel_aov<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, settings: Exposure,
+                                    cam: Lens, scale: f32, dy: f32, has_dof: bool, px: u64, py: u64, shader: T) -> PixelAov {
+    let beauty = trace_pixel_with_foam(viewer, index, fi, settings, cam, scale, dy, has_dof, px, py, shader)
+    let u = ((px.to_f32() + 0.5) * scale - cam.cx) / cam.focal
+    let v = (cam.cy - (py.to_f32() + 0.5) * dy) / cam.focal
+    let center_ray = ray(cam.eye, cam.forward.mad(cam.right, u).mad(cam.up, v).unit())
+    let (albedo, normal, depth) = primary_aov(viewer, center_ray, shader)
+    PixelAov { beauty, albedo, normal, depth }
+}
+
+/// Render linear beauty plus albedo, world normal, and depth AOV buffers serially.
+@overflow(wrap)
+pub fn View.expose_aov_serial(viewer: View, settings: Exposure) -> AovBuffers {
+    assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
+    let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
+    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
+    let n = settings.width * settings.height
+    let beauty = Vec.filled<f32>(3 * n, 0.0)
+    let albedo = Vec.filled<f32>(3 * n, 0.0)
+    let normal = Vec.filled<f32>(3 * n, 0.0)
+    let depth = Vec.filled<f32>(n, viewer.scene.far_clip)
+    let cam = viewer.scene.projection.lens
+    let scale = viewer.scene.projection.frame_width / settings.width.to_f32()
+    let dy = viewer.scene.projection.frame_height / settings.height.to_f32()
+    let has_dof = settings.aperture_radius > 0.0
+    for y in 0..settings.height {
+        for x in 0..settings.width {
+            let p = trace_pixel_aov(viewer, drops, fi, settings, cam, scale, dy, has_dof, x, y, SolidColour {})
+            let idx = y * settings.width + x
+            let o = 3 * idx
+            beauty[o] = p.beauty.x; beauty[o + 1] = p.beauty.y; beauty[o + 2] = p.beauty.z
+            albedo[o] = p.albedo.x; albedo[o + 1] = p.albedo.y; albedo[o + 2] = p.albedo.z
+            normal[o] = p.normal.x; normal[o + 1] = p.normal.y; normal[o + 2] = p.normal.z
+            depth[idx] = p.depth
+        }
+    }
+    AovBuffers { width: settings.width, height: settings.height, beauty, albedo, normal, depth }
+}
+
+priv struct AovTileOut {
+    beauty: Vec<f32>
+    albedo: Vec<f32>
+    normal: Vec<f32>
+    depth: Vec<f32>
+}
+
+/// Render linear beauty plus albedo, world normal, and depth AOV buffers in parallel.
+/// Bit-identical to `expose_aov_serial`.
+@overflow(wrap)
+pub fn View.expose_aov(viewer: View, settings: Exposure) -> AovBuffers needs { std.tasks.Tasks } {
+    assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
+    if std.tasks.Tasks.width() < 2 || settings.width * settings.height < 4096 {
+        return viewer.expose_aov_serial(settings)
+    }
+    let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
+    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
+    let tile_size = 16u64
+    let tx_count = (settings.width + tile_size - 1) / tile_size
+    let ty_count = (settings.height + tile_size - 1) / tile_size
+    let tiles = Vec.with_capacity<TileRect>(tx_count * ty_count)
+    for ty in 0..ty_count {
+        let y0 = ty * tile_size
+        let y1 = std.num.min(y0 + tile_size, settings.height)
+        for tx in 0..tx_count {
+            let x0 = tx * tile_size
+            let x1 = std.num.min(x0 + tile_size, settings.width)
+            tiles.push(TileRect { x0, y0, x1, y1 })
+        }
+    }
+    let cam = viewer.scene.projection.lens
+    let scale = viewer.scene.projection.frame_width / settings.width.to_f32()
+    let dy = viewer.scene.projection.frame_height / settings.height.to_f32()
+    let has_dof = settings.aperture_radius > 0.0
+    let rendered = std.tasks.par_map_dynamic(tiles, 1) { tile =>
+        let w = tile.x1 - tile.x0
+        let h = tile.y1 - tile.y0
+        let b = Vec.filled<f32>(3 * w * h, 0.0)
+        let a = Vec.filled<f32>(3 * w * h, 0.0)
+        let nr = Vec.filled<f32>(3 * w * h, 0.0)
+        let d = Vec.filled<f32>(w * h, viewer.scene.far_clip)
+        if std.tasks.scope_cancelled() { return AovTileOut { beauty: b, albedo: a, normal: nr, depth: d } }
+        for y in tile.y0..tile.y1 {
+            let row_off = (y - tile.y0) * w
+            for x in tile.x0..tile.x1 {
+                let pa = trace_pixel_aov(viewer, drops, fi, settings, cam, scale, dy, has_dof, x, y, SolidColour {})
+                let idx = row_off + (x - tile.x0)
+                let o = 3 * idx
+                b[o] = pa.beauty.x; b[o + 1] = pa.beauty.y; b[o + 2] = pa.beauty.z
+                a[o] = pa.albedo.x; a[o + 1] = pa.albedo.y; a[o + 2] = pa.albedo.z
+                nr[o] = pa.normal.x; nr[o + 1] = pa.normal.y; nr[o + 2] = pa.normal.z
+                d[idx] = pa.depth
+            }
+        }
+        AovTileOut { beauty: b, albedo: a, normal: nr, depth: d }
+    }
+    let n = settings.width * settings.height
+    let beauty = Vec.filled<f32>(3 * n, 0.0)
+    let albedo = Vec.filled<f32>(3 * n, 0.0)
+    let normal = Vec.filled<f32>(3 * n, 0.0)
+    let depth = Vec.filled<f32>(n, viewer.scene.far_clip)
+    for idx in 0..tiles.len() {
+        let tile = tiles[idx]
+        let w = tile.x1 - tile.x0
+        let t = rendered[idx]
+        for y in tile.y0..tile.y1 {
+            let sr = (y - tile.y0) * w
+            let dr = y * settings.width + tile.x0
+            std.slice.copy_from(mut beauty.slice_mut(3 * dr, 3 * (dr + w)), t.beauty[3 * sr..3 * (sr + w)])
+            std.slice.copy_from(mut albedo.slice_mut(3 * dr, 3 * (dr + w)), t.albedo[3 * sr..3 * (sr + w)])
+            std.slice.copy_from(mut normal.slice_mut(3 * dr, 3 * (dr + w)), t.normal[3 * sr..3 * (sr + w)])
+            std.slice.copy_from(mut depth.slice_mut(dr, dr + w), t.depth[sr..sr + w])
+        }
+    }
+    AovBuffers { width: settings.width, height: settings.height, beauty, albedo, normal, depth }
+}
+
+/// Convert world-space normal AOV into a displayable RGB8 image (`[-1, 1] -> [0, 255]`).
+pub fn AovBuffers.normal_image(aovs: AovBuffers) -> Image {
+    let n = aovs.width * aovs.height
+    let pixels = Vec.filled<u8>(3 * n, 0u8)
+    for i in 0..3 * n {
+        pixels[i] = (255.0 * saturate(0.5 * aovs.normal[i] + 0.5) + 0.5).to_u8()
+    }
+    Image { width: aovs.width, height: aovs.height, channels: 3, pixels }
+}
+
+/// Convert linear depth AOV into a normalized RGB8 visualization (`0 -> white`, `max_depth -> black`).
+pub fn AovBuffers.depth_image(aovs: AovBuffers, max_depth: f32) -> Image {
+    let inv = 1.0 / std.num.max(1.0e-4f32, max_depth)
+    let n = aovs.width * aovs.height
+    let pixels = Vec.filled<u8>(3 * n, 0u8)
+    for i in 0..n {
+        let v = (255.0 * saturate(1.0 - aovs.depth[i] * inv) + 0.5).to_u8()
+        pixels[3 * i] = v; pixels[3 * i + 1] = v; pixels[3 * i + 2] = v
+    }
+    Image { width: aovs.width, height: aovs.height, channels: 3, pixels }
+}

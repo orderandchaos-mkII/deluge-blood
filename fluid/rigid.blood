@@ -54,6 +54,8 @@ pub struct RigidBody {
     pub max_omega: f32 = 12.0
     /// Local-space boxes relative to the body's centre of mass.
     pub pieces: Vec<Box3> = []
+    /// Optional arbitrary local-space SDF (sphere, cylinder, bowl, propeller, CSG, or mesh).
+    pub shape: Option<ShapeSdf> = .None
     pub last_impulse: [f32; 3] = [0.0, 0.0, 0.0]
     pub last_torque: [f32; 3] = [0.0, 0.0, 0.0]
     priv marked: Vec<u32> = []
@@ -64,6 +66,12 @@ pub struct RigidBody {
 pub fn RigidBody.new(position: [f32; 3], mass: f32, inertia: [f32; 3]) -> RigidBody {
     assert mass > 0.0 && inertia[0] > 0.0 && inertia[1] > 0.0 && inertia[2] > 0.0
     RigidBody { position, mass, inertia }
+}
+
+/// Construct a 6-DOF rigid body backed by an arbitrary `ShapeSdf`.
+pub fn RigidBody.from_sdf(position: [f32; 3], mass: f32, inertia: [f32; 3], move shape: ShapeSdf) -> RigidBody {
+    assert mass > 0.0 && inertia[0] > 0.0 && inertia[1] > 0.0 && inertia[2] > 0.0
+    RigidBody { position, mass, inertia, shape: .Some(shape) }
 }
 
 priv fn clear_rigid_mask(mut b: RigidBody, mut solid: [u8]) {
@@ -78,6 +86,45 @@ pub fn RigidBody.raster(mut b: RigidBody, g: Grid, mut solid: [u8]) {
     let h = g.h
     let half = g.nx.to_f32() * 0.5
     let q = b.orientation
+    if b.shape is .Some(sdf) {
+        let cx = [sdf.bounds_lo[0], sdf.bounds_hi[0]]
+        let cy = [sdf.bounds_lo[1], sdf.bounds_hi[1]]
+        let cz = [sdf.bounds_lo[2], sdf.bounds_hi[2]]
+        let lo = [1.0e9f32, 1.0e9, 1.0e9]
+        let hi = [-1.0e9f32, -1.0e9, -1.0e9]
+        for dx in cx {
+            for dy in cy {
+                for dz in cz {
+                    let w = q.rotate([dx, dy, dz])
+                    for a in 0..3u64 {
+                        let p = b.position[a] + w[a]
+                        lo[a] = std.num.min(lo[a], p)
+                        hi[a] = std.num.max(hi[a], p)
+                    }
+                }
+            }
+        }
+        let (x0, x1) = clipped(half + lo[0] / h, half + hi[0] / h, g.nx)
+        let (y0, y1) = clipped(2.0 + lo[1] / h, 2.0 + hi[1] / h, g.ny)
+        let (z0, z1) = clipped(2.0 + lo[2] / h, 2.0 + hi[2] / h, g.nz)
+        for k in z0..z1 {
+            let wz = (k.to_f32() - 1.5) * h - b.position[2]
+            for j in y0..y1 {
+                let wy = (j.to_f32() - 1.5) * h - b.position[1]
+                for i in x0..x1 {
+                    let wx = (i.to_f32() + 0.5 - half) * h - b.position[0]
+                    let loc = q.rotate_inv([wx, wy, wz])
+                    if sdf.eval(loc) <= 0.0 {
+                        let idx = g.slab * k + g.nx * j + i
+                        if solid[idx] == 0 {
+                            solid[idx] = 1
+                            b.marked.push(idx.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
     for piece in b.pieces {
         let corners_x = [-0.5 * piece.width, 0.5 * piece.width]
         let corners_y = [-0.5 * piece.depth, 0.5 * piece.depth]
@@ -141,6 +188,29 @@ priv fn evacuate_rigid(mut p: Particle, g: Grid, solid: [u8], q: u64, b: RigidBo
     let bvx = b.velocity[0] + (b.omega[1] * rz - b.omega[2] * ry)
     let bvy = b.velocity[1] + (b.omega[2] * rx - b.omega[0] * rz)
     let bvz = b.velocity[2] + (b.omega[0] * ry - b.omega[1] * rx)
+    if b.shape is .Some(sdf) {
+        let loc = b.orientation.rotate_inv([rx, ry, rz])
+        let d = sdf.eval(loc)
+        if d <= 0.0 {
+            let nloc = sdf.normal(loc, 0.25 * h)
+            let nw = b.orientation.rotate(nloc)
+            let push = -d + 0.35 * h
+            let side = 0.5 * h * (g.nx - 4).to_f32() - 0.01 * h
+            let reach = h * (g.ny - 4).to_f32() - 0.01 * h
+            let ceil_z = h * (g.nz - 4).to_f32() - 0.01 * h
+            let nx_p = cap(p.x + push * nw[0], -side, side)
+            let ny_p = cap(p.y + push * nw[1], 0.01 * h, reach)
+            let nz_p = cap(p.z + push * nw[2], 0.01 * h, ceil_z)
+            if solid[g.cell(nx_p, ny_p, nz_p)] == 0 {
+                p.x = nx_p; p.y = ny_p; p.z = nz_p
+                let vn = (p.vx - bvx) * nw[0] + (p.vy - bvy) * nw[1] + (p.vz - bvz) * nw[2]
+                if vn < 0.0 {
+                    p.vx -= vn * nw[0]; p.vy -= vn * nw[1]; p.vz -= vn * nw[2]
+                }
+                return
+            }
+        }
+    }
     for range in 1..6u64 {
         let r = (range.to_f32() - 0.45) * h
         for sign in [1.0f32, -1.0] {
@@ -293,6 +363,22 @@ priv fn contain_rigid(mut b: RigidBody, g: Grid) {
     let q = b.orientation
     let lo = [0.0f32, 0.0, 0.0]
     let hi = [0.0f32, 0.0, 0.0]
+    if b.shape is .Some(sdf) {
+        let cx = [sdf.bounds_lo[0], sdf.bounds_hi[0]]
+        let cy = [sdf.bounds_lo[1], sdf.bounds_hi[1]]
+        let cz = [sdf.bounds_lo[2], sdf.bounds_hi[2]]
+        for dx in cx {
+            for dy in cy {
+                for dz in cz {
+                    let w = q.rotate([dx, dy, dz])
+                    for a in 0..3u64 {
+                        lo[a] = std.num.min(lo[a], w[a])
+                        hi[a] = std.num.max(hi[a], w[a])
+                    }
+                }
+            }
+        }
+    }
     for piece in b.pieces {
         let cx = [-0.5 * piece.width, 0.5 * piece.width]
         let cy = [-0.5 * piece.depth, 0.5 * piece.depth]

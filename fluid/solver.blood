@@ -69,6 +69,11 @@ pub struct Solver {
     pub time: f64 = 0.0
     pub wet: u64 = 0
     pub particles: Vec<Particle>
+    pub phases: Vec<Phase> = []
+    pub particle_phase: Vec<u8> = []
+    pub particle_color: Vec<[f32; 3]> = []
+    priv cell_density: Vec<f32> = []
+    priv cell_viscosity: Vec<f32> = []
     priv imposed: Vec<Flux> = []
     priv flux_slots: Vec<u32> = []
     priv outflows: Vec<Face> = []
@@ -202,6 +207,8 @@ priv fn drain_outflows(mut s: Solver) {
     let max_y = (g.ny - 4).to_f32() * h
     let max_z = (g.nz - 4).to_f32() * h
     let eps = 1.05 * h
+    let has_phase = !s.particle_phase.is_empty()
+    let has_color = !s.particle_color.is_empty()
     let write = 0u64
     for i in 0..s.particles.len() {
         let p = s.particles[i]
@@ -218,11 +225,15 @@ priv fn drain_outflows(mut s: Solver) {
         } else { false }
         if !drop {
             s.particles[write] = p
+            if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
+            if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
             write += 1
         }
     }
     if write < s.particles.len() {
         s.particles.truncate(write)
+        if has_phase { s.particle_phase.truncate(write) }
+        if has_color { s.particle_color.truncate(write) }
         s.reset_affine()
     }
 }
@@ -339,22 +350,38 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     // the same units as the velocities deposited by the markers.
     for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
+    let multiphase = s.is_multiphase()
+    if multiphase { deposit_phase_fields(mut s) }
     if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,s.occupied,s.solid,g,s.config.vorticity,dt) }
-    if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) { apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt) }
-    s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
-                g.nx,g.slab,s.config.compression*g.h/dt)
-    if s.config.ghost_surface || s.config.surface_tension > 0.0 {
-        apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+    if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) || has_phase_viscosity(s) {
+        apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt)
     }
-    let cells = s.active[..s.wet]
-    s.stats = if s.config.preconditioner is .Multigrid {
-        s.pcg.solve_mg(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
-                       s.config.relative_tolerance,s.config.absolute_tolerance)
+    if multiphase {
+        s.wet = rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,mut s.active,
+                               g.nx,g.slab,s.config.compression*g.h/dt)
+        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
+            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+        }
+        let cells = s.active[..s.wet]
+        s.stats = solve_pressure_multiphase(mut s.pressure,s.stencil,cells,s.cell_density,g.nx,g.slab,s.config.max_iterations,
+                                            s.config.relative_tolerance,s.config.absolute_tolerance)
+        project_multiphase(mut s.velocity,s.pressure,s.cell_density,cells,s.solid,s.occupied,g.nx,g.slab)
     } else {
-        s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
-                    s.config.relative_tolerance,s.config.absolute_tolerance)
+        s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
+                    g.nx,g.slab,s.config.compression*g.h/dt)
+        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
+            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+        }
+        let cells = s.active[..s.wet]
+        s.stats = if s.config.preconditioner is .Multigrid {
+            s.pcg.solve_mg(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
+                           s.config.relative_tolerance,s.config.absolute_tolerance)
+        } else {
+            s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
+                        s.config.relative_tolerance,s.config.absolute_tolerance)
+        }
+        project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     }
-    project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
 }
 
@@ -401,6 +428,8 @@ pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) 
             }
         }
     }
+    let has_phase = !s.particle_phase.is_empty()
+    let has_color = !s.particle_color.is_empty()
     let counts = Vec.filled<u32>(g.size, 0u32)
     let write = 0u64
     for i in 0..s.particles.len() {
@@ -411,11 +440,15 @@ pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) 
             counts[cell] += 1
         }
         s.particles[write] = p
+        if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
+        if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
         write += 1
     }
     let removed = s.particles.len() - write
     if removed > 0 {
         s.particles.truncate(write)
+        if has_phase { s.particle_phase.truncate(write) }
+        if has_color { s.particle_color.truncate(write) }
         s.reset_affine()
     }
     removed
@@ -489,25 +522,41 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     for flux in s.imposed { s.velocity[flux.dof] = flux.speed }
     for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
+    let multiphase = s.is_multiphase()
+    if multiphase { deposit_phase_fields(mut s) }
     if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,s.occupied,s.solid,g,s.config.vorticity,dt) }
-    if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) { apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt) }
-    s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
-                g.nx,g.slab,s.config.compression*g.h/dt)
-    if s.config.ghost_surface || s.config.surface_tension > 0.0 {
-        apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+    if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) || has_phase_viscosity(s) {
+        apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt)
     }
-    let cells = s.active[..s.wet]
-    s.stats = if s.config.preconditioner is .Multigrid {
-        s.pcg.solve_mg_parallel(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
-                                s.config.relative_tolerance,s.config.absolute_tolerance)
+    if multiphase {
+        s.wet = rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,mut s.active,
+                               g.nx,g.slab,s.config.compression*g.h/dt)
+        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
+            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+        }
+        let cells = s.active[..s.wet]
+        s.stats = solve_pressure_multiphase(mut s.pressure,s.stencil,cells,s.cell_density,g.nx,g.slab,s.config.max_iterations,
+                                            s.config.relative_tolerance,s.config.absolute_tolerance)
+        project_multiphase(mut s.velocity,s.pressure,s.cell_density,cells,s.solid,s.occupied,g.nx,g.slab)
     } else {
-        s.pcg.solve_parallel(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
-                             s.config.relative_tolerance,s.config.absolute_tolerance)
-    }
-    if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
-        project_parallel(mut s.velocity,s.pressure,s.solid,g.nx,g.slab)
-    } else {
-        project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
+        s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
+                    g.nx,g.slab,s.config.compression*g.h/dt)
+        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
+            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
+        }
+        let cells = s.active[..s.wet]
+        s.stats = if s.config.preconditioner is .Multigrid {
+            s.pcg.solve_mg_parallel(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
+                                    s.config.relative_tolerance,s.config.absolute_tolerance)
+        } else {
+            s.pcg.solve_parallel(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
+                                 s.config.relative_tolerance,s.config.absolute_tolerance)
+        }
+        if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
+            project_parallel(mut s.velocity,s.pressure,s.solid,g.nx,g.slab)
+        } else {
+            project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
+        }
     }
     free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
 }

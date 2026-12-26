@@ -1,0 +1,151 @@
+// Verification suite for v0.5.0 optics features: light-traced refractive
+// caustics, native whitewater foam/bubble/spray shading, AOV buffers
+// (beauty, albedo, normal, depth), and joint geometry-guided A-Trous denoising.
+namespace optics
+
+priv fn droplet_view() -> View fails { deluge.Error, deluge.SurfaceError, Error } {
+    let g = deluge.Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
+    let sim = deluge.Solver.from_options(g, g.capacity(0.08), deluge.Options.water())?
+    sim.seed { x, y, z =>
+        let dx = x; let dy = y - 0.24; let dz = z - 0.16
+        if dx * dx + dy * dy + dz * dz <= 0.11 * 0.11 { .Some([0.0, 0.0, 0.0]) } else { .None }
+    }
+    let frame = sim.snapshot()
+    let settings = RenderSettings.new(.Preview, 32, 24)
+    settings.surface.samples_per_cell = 1.5
+    let lens = Lens.from_look_at(v3(0.0, -0.42, 0.42), v3(0.0, 0.24, 0.08), v3(0.0, 0.0, 1.0), 44.0, 16.0, 12.0)?
+    let proj = Projection { lens, frame_width: 32.0, frame_height: 24.0 }
+    let scene = Environment { projection: proj, sky: v3(0.15, 0.20, 0.28) }
+    scene.objects.push(block(deluge.bounds(0.0, 0.24, -0.02, 2.0, 2.0, 0.04), v3(0.45, 0.48, 0.50)))
+    scene.build_bvh()
+    settings.prepare_serial(frame.xyz, frame.h, Liquid.water(), scene, [])?
+}
+
+test "refractive caustics focus directional light onto floor and match serial vs parallel" {
+    let view = droplet_view()?
+    let ex = Exposure { width: 32, height: 24, samples: 1 }
+    let base = view.expose_serial(ex)
+    let opt = CausticSettings {
+        light_dir: v3(0.0, 0.0, 1.0),
+        light_color: v3(2.0, 2.0, 2.0),
+        photons: 8192,
+        resolution: 64,
+        splat_radius: 1.5,
+        intensity: 1.5,
+        receiver_z: 0.0,
+        z_tolerance: 0.05,
+        seed: 77,
+    }
+    let cmap_s = CausticMap.trace(view.volume, view.liquid, opt)
+    let peak = 0.0f32
+    for e in cmap_s.energy { peak = std.num.max(peak, e.max()) }
+    assert peak > 0.25
+
+    provide { std.tasks.PoolTasks } {
+        let cmap_p = CausticMap.trace_parallel(view.volume, view.liquid, opt)
+        assert cmap_p.energy.len() == cmap_s.energy.len()
+        for i in 0..cmap_s.energy.len() {
+            assert std.f32.abs(cmap_p.energy[i].x - cmap_s.energy[i].x) < 1.0e-4
+        }
+    }
+
+    view.build_caustics(opt)
+    let lit = view.expose_serial(ex)
+    let base_sum = 0.0f64; let lit_sum = 0.0f64
+    for v in base { base_sum += v.to_f64() }
+    for v in lit { lit_sum += v.to_f64() }
+    assert lit_sum > base_sum + 0.5
+}
+
+test "native whitewater foam shading brightens view and matches serial vs parallel" {
+    let view = droplet_view()?
+    let ex = Exposure { width: 32, height: 24, samples: 1 }
+    let no_foam = view.expose_serial(ex)
+    for k in 0..24u64 {
+        let x = ((k % 6).to_f32() - 2.5) * 0.03
+        let y = 0.16 + ((k / 6).to_f32() - 1.5) * 0.03
+        view.foam.push(deluge.WhitewaterParticle {
+            x, y, z: 0.22, vx: 0.0, vy: 0.0, vz: 0.0,
+            life: 1.0, max_life: 1.0, radius: 0.025, kind: .Foam,
+        })
+    }
+    let with_foam_s = view.expose_serial(ex)
+    let s0 = 0.0f64; let s1 = 0.0f64
+    for v in no_foam { s0 += v.to_f64() }
+    for v in with_foam_s { s1 += v.to_f64() }
+    assert s1 > s0 + 0.5
+    provide { std.tasks.PoolTasks } {
+        let with_foam_p = view.expose(ex)
+        assert with_foam_p.len() == with_foam_s.len()
+        for i in 0..with_foam_s.len() {
+            assert std.f32.to_bits(with_foam_p[i]) == std.f32.to_bits(with_foam_s[i])
+        }
+    }
+}
+
+test "AOV buffers match serial vs parallel and guide joint A-Trous denoising" {
+    let view = droplet_view()?
+    let ex = Exposure { width: 64, height: 64, samples: 2 }
+    let aov_s = view.expose_aov_serial(ex)
+    assert aov_s.beauty.len() == 64 * 64 * 3
+    assert aov_s.albedo.len() == 64 * 64 * 3
+    assert aov_s.normal.len() == 64 * 64 * 3
+    assert aov_s.depth.len() == 64 * 64
+    // Must contain both finite hit depths (< far_clip) and non-zero unit normals.
+    let hit_count = 0u64
+    for i in 0..64 * 64u64 {
+        if aov_s.depth[i] < view.scene.far_clip * 0.99 {
+            let nx = aov_s.normal[3 * i]; let ny = aov_s.normal[3 * i + 1]; let nz = aov_s.normal[3 * i + 2]
+            let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+            assert nlen > 0.95 && nlen < 1.05
+            hit_count += 1
+        }
+    }
+    assert hit_count > 100
+
+    provide { std.tasks.PoolTasks } {
+        let aov_p = view.expose_aov(ex)
+        for i in 0..aov_s.beauty.len() {
+            assert std.f32.to_bits(aov_p.beauty[i]) == std.f32.to_bits(aov_s.beauty[i])
+            assert std.f32.to_bits(aov_p.albedo[i]) == std.f32.to_bits(aov_s.albedo[i])
+            assert std.f32.to_bits(aov_p.normal[i]) == std.f32.to_bits(aov_s.normal[i])
+        }
+        for i in 0..aov_s.depth.len() {
+            assert std.f32.to_bits(aov_p.depth[i]) == std.f32.to_bits(aov_s.depth[i])
+        }
+    }
+
+    let nimg = aov_s.normal_image()
+    let dimg = aov_s.depth_image(2.0)
+    assert nimg.png().len() > 64 && dimg.png().len() > 64
+
+    // Inject synthetic checkerboard noise into beauty and verify AOV-guided denoiser smooths it.
+    let noisy = AovBuffers {
+        width: 16, height: 16,
+        beauty: Vec.filled<f32>(16 * 16 * 3, 0.5),
+        albedo: Vec.filled<f32>(16 * 16 * 3, 0.5),
+        normal: Vec.filled<f32>(16 * 16 * 3, 0.0),
+        depth: Vec.filled<f32>(16 * 16, 1.0),
+    }
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let idx = y * 16 + x
+            let sign = if (x + y) % 2 == 0 { 0.15f32 } else { -0.15f32 }
+            noisy.beauty[3 * idx] = 0.5 + sign
+            noisy.beauty[3 * idx + 1] = 0.5 + sign
+            noisy.beauty[3 * idx + 2] = 0.5 + sign
+            noisy.normal[3 * idx + 2] = 1.0
+            // Sharp depth discontinuity on right half (x >= 8).
+            if x >= 8 {
+                noisy.depth[idx] = 3.0
+                noisy.beauty[3 * idx] = 0.1
+                noisy.beauty[3 * idx + 1] = 0.1
+                noisy.beauty[3 * idx + 2] = 0.1
+            }
+        }
+    }
+    let clean = denoise_atrous_aov(noisy, 2, 0.45, 32.0, 0.25)
+    // Interior noisy left half (x=3, y=8) smoothed toward 0.5 while depth boundary stayed crisp.
+    assert std.f32.abs(clean[3 * (8 * 16 + 3)] - 0.5) < 0.06
+    assert clean[3 * (8 * 16 + 7)] > 0.35 && clean[3 * (8 * 16 + 8)] < 0.18
+}

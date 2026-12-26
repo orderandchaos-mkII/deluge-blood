@@ -116,13 +116,20 @@ pub struct View {
     pub scene: Environment
     pub transport: Transport = Transport {}
     pub drops: Vec<deluge.Droplet> = []
+    pub foam: Vec<deluge.WhitewaterParticle> = []
+    pub foam_color: V3 = V3 { x: 0.92, y: 0.95, z: 0.98 }
+    pub caustics: CausticMap = CausticMap {}
     pub light: Irradiance = Irradiance {}
+}
+
+priv fn radiance<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64, shader: T) -> V3 {
+    radiance_with_foam(viewer, primary, bead, FoamIndex {}, mut state, shader)
 }
 
 /// Follow the transmitted path. For the reflected branch estimate incident
 /// radiance from the surrounding geometry and lights. Terminate when its
 /// upper bound is below the display precision or the interface budget ends.
-priv fn radiance<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, mut state: u64,shader: T) -> V3 {
+priv fn radiance_with_foam<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, fi: FoamIndex, mut state: u64, shader: T) -> V3 {
     let surf = viewer.volume
     let fluid = viewer.liquid
     let scene = viewer.scene
@@ -136,6 +143,14 @@ priv fn radiance<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, mut
         let bg = scene.look_with(r,bounce == 0,shader)
         let hit = surf.intersect(r,epsilon,bg.t)
         let distance = if hit is .Some(q) { q.t } else { bg.t }
+        if fi.nx > 0 && distance > epsilon {
+            let (f_col, f_tr) = trace_foam(fi, viewer.foam, r, epsilon, distance, viewer.foam_color, viewer.light, scene.sky)
+            if f_tr < 0.9999 {
+                light = light.add(throughput.hadamard(f_col))
+                throughput = throughput.scale(f_tr)
+                if throughput.max() < settings.cutoff { return light }
+            }
+        }
         if bounce == 0 && !inside {
             if bead is .Some(drop) {
                 if drop.t < distance {
@@ -200,6 +215,13 @@ priv fn radiance<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, mut
                 continue
             }
             let color = bg.color
+            if bg.id > 0 && !viewer.caustics.energy.is_empty() {
+                let point = r.at(bg.t)
+                let caus = viewer.caustics.sample(point)
+                if caus.max() > 0.0 {
+                    color = color.add(bg.color.hadamard(caus))
+                }
+            }
             if bounce == 0 && bg.id > 0 && viewer.light.nx > 0 {
                 let point = r.at(bg.t)
                 let t = illumination(viewer.light,point)

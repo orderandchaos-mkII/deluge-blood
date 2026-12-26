@@ -1,0 +1,395 @@
+// Analytic, CSG, and triangle-mesh Signed Distance Fields (SDFs) for static
+// voxelization and arbitrary 6-DOF RigidBody coupling (spheres, cylinders,
+// capsules, tori, open bowls, pitched propellers, and arbitrary OBJ meshes).
+namespace deluge
+
+@derive(Copy)
+pub enum SdfPrimitive {
+    Box { center: [f32; 3], half: [f32; 3] }
+    Sphere { center: [f32; 3], radius: f32 }
+    /// Axis-aligned finite cylinder (`axis`: 0=X, 1=Y, 2=Z).
+    Cylinder { center: [f32; 3], radius: f32, half_height: f32, axis: u8 }
+    Capsule { a: [f32; 3], b: [f32; 3], radius: f32 }
+    /// Torus in the XY plane around `center`.
+    Torus { center: [f32; 3], major: f32, minor: f32 }
+    /// Open hemispherical bowl (z <= center.z) with shell thickness `thickness`.
+    Bowl { center: [f32; 3], radius: f32, thickness: f32 }
+    /// Multi-blade pitched propeller rotating about the local Z axis.
+    Propeller { center: [f32; 3], radius: f32, hub_radius: f32, blades: u32, pitch: f32, thickness: f32 }
+}
+
+@derive(Copy, std.Json)
+pub enum CsgOp {
+    Union
+    Subtract
+    Intersect
+    SmoothUnion { k: f32 }
+}
+
+@derive(Copy)
+pub struct SdfTerm {
+    pub op: CsgOp = .Union
+    pub prim: SdfPrimitive
+}
+
+/// Sampled local-space signed distance grid baked from an arbitrary `Mesh`.
+pub struct MeshSdf {
+    pub nx: u64
+    pub ny: u64
+    pub nz: u64
+    pub plane: u64
+    pub lo: [f32; 3]
+    pub dx: f32
+    pub values: Vec<f32>
+}
+
+pub struct ShapeSdf {
+    pub terms: Vec<SdfTerm> = []
+    pub mesh_sdf: Option<MeshSdf> = .None
+    pub bounds_lo: [f32; 3] = [-0.1, -0.1, -0.1]
+    pub bounds_hi: [f32; 3] = [0.1, 0.1, 0.1]
+}
+
+priv fn prim_bounds(p: SdfPrimitive) -> ([f32; 3], [f32; 3]) {
+    match p {
+        .Box { center, half } => (
+            [center[0] - half[0], center[1] - half[1], center[2] - half[2]],
+            [center[0] + half[0], center[1] + half[1], center[2] + half[2]]
+        ),
+        .Sphere { center, radius } => (
+            [center[0] - radius, center[1] - radius, center[2] - radius],
+            [center[0] + radius, center[1] + radius, center[2] + radius]
+        ),
+        .Cylinder { center, radius, half_height, axis } => {
+            let ex = if axis == 0u8 { half_height } else { radius }
+            let ey = if axis == 1u8 { half_height } else { radius }
+            let ez = if axis == 2u8 { half_height } else { radius }
+            ([center[0] - ex, center[1] - ey, center[2] - ez], [center[0] + ex, center[1] + ey, center[2] + ez])
+        },
+        .Capsule { a, b, radius } => (
+            [std.num.min(a[0], b[0]) - radius, std.num.min(a[1], b[1]) - radius, std.num.min(a[2], b[2]) - radius],
+            [std.num.max(a[0], b[0]) + radius, std.num.max(a[1], b[1]) + radius, std.num.max(a[2], b[2]) + radius]
+        ),
+        .Torus { center, major, minor } => {
+            let r = major + minor
+            ([center[0] - r, center[1] - r, center[2] - minor], [center[0] + r, center[1] + r, center[2] + minor])
+        },
+        .Bowl { center, radius, thickness } => {
+            let r = radius + thickness
+            ([center[0] - r, center[1] - r, center[2] - r], [center[0] + r, center[1] + r, center[2] + thickness])
+        },
+        .Propeller { center, radius, thickness, .. } => {
+            let hz = std.num.max(thickness * 2.0, radius * 0.35)
+            ([center[0] - radius, center[1] - radius, center[2] - hz], [center[0] + radius, center[1] + radius, center[2] + hz])
+        },
+    }
+}
+
+/// Evaluate exact/conservative signed distance of an analytic primitive (`< 0` inside).
+pub fn eval_primitive(prim: SdfPrimitive, p: [f32; 3]) -> f32 {
+    match prim {
+        .Box { center, half } => {
+            let qx = std.f32.abs(p[0] - center[0]) - half[0]
+            let qy = std.f32.abs(p[1] - center[1]) - half[1]
+            let qz = std.f32.abs(p[2] - center[2]) - half[2]
+            let ox = std.num.max(qx, 0.0f32)
+            let oy = std.num.max(qy, 0.0f32)
+            let oz = std.num.max(qz, 0.0f32)
+            std.f32.sqrt(ox * ox + oy * oy + oz * oz) + std.num.min(std.num.max(qx, std.num.max(qy, qz)), 0.0f32)
+        },
+        .Sphere { center, radius } => {
+            let dx = p[0] - center[0]; let dy = p[1] - center[1]; let dz = p[2] - center[2]
+            std.f32.sqrt(dx * dx + dy * dy + dz * dz) - radius
+        },
+        .Cylinder { center, radius, half_height, axis } => {
+            let dx = p[0] - center[0]; let dy = p[1] - center[1]; let dz = p[2] - center[2]
+            let (r, a) = if axis == 0u8 { (std.f32.sqrt(dy * dy + dz * dz), std.f32.abs(dx)) }
+                         else if axis == 1u8 { (std.f32.sqrt(dx * dx + dz * dz), std.f32.abs(dy)) }
+                         else { (std.f32.sqrt(dx * dx + dy * dy), std.f32.abs(dz)) }
+            let dr = r - radius
+            let da = a - half_height
+            let or_ = std.num.max(dr, 0.0f32); let oa = std.num.max(da, 0.0f32)
+            std.f32.sqrt(or_ * or_ + oa * oa) + std.num.min(std.num.max(dr, da), 0.0f32)
+        },
+        .Capsule { a, b, radius } => {
+            let pax = p[0] - a[0]; let pay = p[1] - a[1]; let paz = p[2] - a[2]
+            let bax = b[0] - a[0]; let bay = b[1] - a[1]; let baz = b[2] - a[2]
+            let bb = bax * bax + bay * bay + baz * baz
+            let h = if bb > 1.0e-12 { cap((pax * bax + pay * bay + paz * baz) / bb, 0.0, 1.0) } else { 0.0 }
+            let dx = pax - bax * h; let dy = pay - bay * h; let dz = paz - baz * h
+            std.f32.sqrt(dx * dx + dy * dy + dz * dz) - radius
+        },
+        .Torus { center, major, minor } => {
+            let dx = p[0] - center[0]; let dy = p[1] - center[1]; let dz = p[2] - center[2]
+            let q = std.f32.sqrt(dx * dx + dy * dy) - major
+            std.f32.sqrt(q * q + dz * dz) - minor
+        },
+        .Bowl { center, radius, thickness } => {
+            let dx = p[0] - center[0]; let dy = p[1] - center[1]; let dz = p[2] - center[2]
+            let r = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let shell = std.f32.abs(r - radius) - 0.5 * thickness
+            // Clip open top hemisphere at z = center[2].
+            std.num.max(shell, dz)
+        },
+        .Propeller { center, radius, hub_radius, blades, pitch, thickness } => {
+            let dx = p[0] - center[0]; let dy = p[1] - center[1]; let dz = p[2] - center[2]
+            let rho = std.f32.sqrt(dx * dx + dy * dy)
+            // Central hub cylinder.
+            let h_dr = rho - hub_radius
+            let h_dz = std.f32.abs(dz) - 1.5 * thickness
+            let hub = std.f32.sqrt(std.num.max(h_dr, 0.0f32) * std.num.max(h_dr, 0.0f32) +
+                                   std.num.max(h_dz, 0.0f32) * std.num.max(h_dz, 0.0f32)) +
+                      std.num.min(std.num.max(h_dr, h_dz), 0.0f32)
+            let nb = std.num.max(1u32, blades).to_f32()
+            let sector = std.f32.TAU / nb
+            let angle = std.f32.atan2(dy, dx)
+            let folded = angle - sector * std.f32.round(angle / sector)
+            let (sf, cf) = std.f32.sin_cos(folded)
+            let bx = rho * cf
+            let by = rho * sf
+            // Rotate blade cross-section by `pitch` around the radial X axis.
+            let (sp, cp) = std.f32.sin_cos(pitch)
+            let ly = by * cp + dz * sp
+            let lz = -by * sp + dz * cp
+            let half_chord = 0.22 * radius
+            let half_len = 0.5 * (radius - 0.5 * hub_radius)
+            let mid_x = 0.5 * hub_radius + half_len
+            let qx = std.f32.abs(bx - mid_x) - half_len
+            let qy = std.f32.abs(ly) - half_chord
+            let qz = std.f32.abs(lz) - 0.5 * thickness
+            let ox = std.num.max(qx, 0.0f32); let oy = std.num.max(qy, 0.0f32); let oz = std.num.max(qz, 0.0f32)
+            let blade = std.f32.sqrt(ox * ox + oy * oy + oz * oz) + std.num.min(std.num.max(qx, std.num.max(qy, qz)), 0.0f32)
+            std.num.min(hub, blade)
+        },
+    }
+}
+
+priv fn combine_csg(d1: f32, d2: f32, op: CsgOp) -> f32 {
+    match op {
+        .Union => std.num.min(d1, d2),
+        .Subtract => std.num.max(d1, -d2),
+        .Intersect => std.num.max(d1, d2),
+        .SmoothUnion { k } => {
+            if k <= 1.0e-6 { return std.num.min(d1, d2) }
+            let h = cap(0.5 + 0.5 * (d2 - d1) / k, 0.0, 1.0)
+            d2 * (1.0 - h) + d1 * h - k * h * (1.0 - h)
+        },
+    }
+}
+
+/// Evaluate trilinearly interpolated signed distance from a baked `MeshSdf`.
+@overflow(wrap)
+priv fn eval_mesh_sdf(m: MeshSdf, p: [f32; 3]) -> f32 {
+    let fx = (p[0] - m.lo[0]) / m.dx
+    let fy = (p[1] - m.lo[1]) / m.dx
+    let fz = (p[2] - m.lo[2]) / m.dx
+    let max_x = (m.nx - 1).to_f32()
+    let max_y = (m.ny - 1).to_f32()
+    let max_z = (m.nz - 1).to_f32()
+    let cx = cap(fx, 0.0, max_x)
+    let cy = cap(fy, 0.0, max_y)
+    let cz = cap(fz, 0.0, max_z)
+    let ix = std.num.min(cx.to_u64(), m.nx - 2)
+    let iy = std.num.min(cy.to_u64(), m.ny - 2)
+    let iz = std.num.min(cz.to_u64(), m.nz - 2)
+    let tx = cx - ix.to_f32(); let ty = cy - iy.to_f32(); let tz = cz - iz.to_f32()
+    let q = ix + iy * m.nx + iz * m.plane
+    let v = m.values
+    let c00 = v[q] + tx * (v[q + 1] - v[q])
+    let c10 = v[q + m.nx] + tx * (v[q + m.nx + 1] - v[q + m.nx])
+    let c01 = v[q + m.plane] + tx * (v[q + m.plane + 1] - v[q + m.plane])
+    let c11 = v[q + m.plane + m.nx] + tx * (v[q + m.plane + m.nx + 1] - v[q + m.plane + m.nx])
+    let lo_v = c00 + ty * (c10 - c00)
+    let hi_v = c01 + ty * (c11 - c01)
+    let base = lo_v + tz * (hi_v - lo_v)
+    let ox = (fx - cx) * m.dx; let oy = (fy - cy) * m.dx; let oz = (fz - cz) * m.dx
+    if ox == 0.0 && oy == 0.0 && oz == 0.0 { return base }
+    base + std.f32.sqrt(ox * ox + oy * oy + oz * oz)
+}
+
+/// Evaluate the signed distance of `sdf` at local-space point `p` (`< 0` inside).
+pub fn ShapeSdf.eval(sdf: ShapeSdf, p: [f32; 3]) -> f32 {
+    let d = 1.0e9f32
+    let has = false
+    if sdf.mesh_sdf is .Some(ms) {
+        d = eval_mesh_sdf(ms, p)
+        has = true
+    }
+    for term in sdf.terms {
+        let td = eval_primitive(term.prim, p)
+        if !has { d = td; has = true }
+        else { d = combine_csg(d, td, term.op) }
+    }
+    d
+}
+
+/// Unit outward surface normal via central finite differences of the SDF.
+pub fn ShapeSdf.normal(sdf: ShapeSdf, p: [f32; 3], eps: f32) -> [f32; 3] {
+    let e = std.num.max(eps, 1.0e-4f32)
+    let gx = sdf.eval([p[0] + e, p[1], p[2]]) - sdf.eval([p[0] - e, p[1], p[2]])
+    let gy = sdf.eval([p[0], p[1] + e, p[2]]) - sdf.eval([p[0], p[1] - e, p[2]])
+    let gz = sdf.eval([p[0], p[1], p[2] + e]) - sdf.eval([p[0], p[1], p[2] - e])
+    let len = std.f32.sqrt(gx * gx + gy * gy + gz * gz)
+    if len < 1.0e-12 { return [0.0, 0.0, 1.0] }
+    [gx / len, gy / len, gz / len]
+}
+
+/// Construct a `ShapeSdf` from a single primitive.
+pub fn ShapeSdf.from_primitive(prim: SdfPrimitive) -> ShapeSdf {
+    let (lo, hi) = prim_bounds(prim)
+    ShapeSdf { terms: [SdfTerm { op: .Union, prim }], bounds_lo: lo, bounds_hi: hi }
+}
+
+pub fn ShapeSdf.sphere(radius: f32) -> ShapeSdf {
+    ShapeSdf.from_primitive(.Sphere { center: [0.0, 0.0, 0.0], radius })
+}
+
+pub fn ShapeSdf.cylinder(radius: f32, half_height: f32) -> ShapeSdf {
+    ShapeSdf.from_primitive(.Cylinder { center: [0.0, 0.0, 0.0], radius, half_height, axis: 2u8 })
+}
+
+pub fn ShapeSdf.capsule(a: [f32; 3], b: [f32; 3], radius: f32) -> ShapeSdf {
+    ShapeSdf.from_primitive(.Capsule { a, b, radius })
+}
+
+pub fn ShapeSdf.bowl(radius: f32, thickness: f32) -> ShapeSdf {
+    ShapeSdf.from_primitive(.Bowl { center: [0.0, 0.0, 0.0], radius, thickness })
+}
+
+pub fn ShapeSdf.propeller(radius: f32, hub_radius: f32, blades: u32, pitch: f32, thickness: f32) -> ShapeSdf {
+    ShapeSdf.from_primitive(.Propeller { center: [0.0, 0.0, 0.0], radius, hub_radius, blades, pitch, thickness })
+}
+
+/// Append a CSG term and expand bounding extents accordingly.
+pub fn ShapeSdf.with_term(move sdf: ShapeSdf, op: CsgOp, prim: SdfPrimitive) -> ShapeSdf {
+    let (plo, phi) = prim_bounds(prim)
+    let lo = sdf.bounds_lo
+    let hi = sdf.bounds_hi
+    if !(op is .Subtract) {
+        for a in 0..3u64 {
+            lo[a] = std.num.min(lo[a], plo[a])
+            hi[a] = std.num.max(hi[a], phi[a])
+        }
+    }
+    sdf.terms.push(SdfTerm { op, prim })
+    ShapeSdf { terms: sdf.terms, mesh_sdf: sdf.mesh_sdf, bounds_lo: lo, bounds_hi: hi }
+}
+
+priv fn point_triangle_dist2(px: f32, py: f32, pz: f32, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cx: f32, cy: f32, cz: f32) -> f32 {
+    let abx = bx - ax; let aby = by - ay; let abz = bz - az
+    let acx = cx - ax; let acy = cy - ay; let acz = cz - az
+    let apx = px - ax; let apy = py - ay; let apz = pz - az
+    let d1 = abx * apx + aby * apy + abz * apz
+    let d2 = acx * apx + acy * apy + acz * apz
+    if d1 <= 0.0 && d2 <= 0.0 { return apx * apx + apy * apy + apz * apz }
+    let bpx = px - bx; let bpy = py - by; let bpz = pz - bz
+    let d3 = abx * bpx + aby * bpy + abz * bpz
+    let d4 = acx * bpx + acy * bpy + acz * bpz
+    if d3 >= 0.0 && d4 <= d3 { return bpx * bpx + bpy * bpy + bpz * bpz }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        let dx = apx - v * abx; let dy = apy - v * aby; let dz = apz - v * abz
+        return dx * dx + dy * dy + dz * dz
+    }
+    let cpx = px - cx; let cpy = py - cy; let cpz = pz - cz
+    let d5 = abx * cpx + aby * cpy + abz * cpz
+    let d6 = acx * cpx + acy * cpy + acz * cpz
+    if d6 >= 0.0 && d5 <= d6 { return cpx * cpx + cpy * cpy + cpz * cpz }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        let dx = apx - w * acx; let dy = apy - w * acy; let dz = apz - w * acz
+        return dx * dx + dy * dy + dz * dz
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let dx = bpx - w * (cx - bx); let dy = bpy - w * (cy - by); let dz = bpz - w * (cz - bz)
+        return dx * dx + dy * dy + dz * dz
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom; let w = vc * denom
+    let dx = apx - abx * v - acx * w
+    let dy = apy - aby * v - acy * w
+    let dz = apz - abz * v - acz * w
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Bake a local-space `ShapeSdf` from a closed triangle `Mesh` at resolution `dx`.
+@overflow(wrap)
+pub fn ShapeSdf.from_mesh(mesh: Mesh, dx: f32) -> ShapeSdf fails { Error } {
+    if !(dx > 0.0 && std.f32.is_finite(dx)) {
+        fail Error { kind: .InvalidOptions, field: "dx", detail: "SDF cell spacing must be finite and > 0" }
+    }
+    if mesh.positions.len() < 9 || mesh.indices.len() < 3 {
+        fail Error { kind: .InvalidBody, field: "mesh", detail: "mesh must contain at least one triangle" }
+    }
+    let lo = [1.0e30f32, 1.0e30, 1.0e30]
+    let hi = [-1.0e30f32, -1.0e30, -1.0e30]
+    for i in 0..mesh.positions.len() / 3 {
+        let x = mesh.positions[3 * i]; let y = mesh.positions[3 * i + 1]; let z = mesh.positions[3 * i + 2]
+        lo[0] = std.num.min(lo[0], x); lo[1] = std.num.min(lo[1], y); lo[2] = std.num.min(lo[2], z)
+        hi[0] = std.num.max(hi[0], x); hi[1] = std.num.max(hi[1], y); hi[2] = std.num.max(hi[2], z)
+    }
+    let pad = 2.0 * dx
+    let glo = [lo[0] - pad, lo[1] - pad, lo[2] - pad]
+    let nx = std.num.max(2u64, std.f32.ceil((hi[0] - lo[0] + 2.0 * pad) / dx).to_u64() + 1)
+    let ny = std.num.max(2u64, std.f32.ceil((hi[1] - lo[1] + 2.0 * pad) / dx).to_u64() + 1)
+    let nz = std.num.max(2u64, std.f32.ceil((hi[2] - lo[2] + 2.0 * pad) / dx).to_u64() + 1)
+    let plane = nx * ny
+    let values = Vec.filled<f32>(plane * nz, 1.0e6)
+    let nt = mesh.indices.len() / 3
+    for k in 0..nz {
+        let pz = glo[2] + k.to_f32() * dx
+        for j in 0..ny {
+            let py = glo[1] + j.to_f32() * dx
+            for i in 0..nx {
+                let px = glo[0] + i.to_f32() * dx
+                let best = 1.0e30f32
+                let omega = 0.0f32
+                for t in 0..nt {
+                    let i0 = mesh.indices[3 * t].to_u64() * 3
+                    let i1 = mesh.indices[3 * t + 1].to_u64() * 3
+                    let i2 = mesh.indices[3 * t + 2].to_u64() * 3
+                    let ax = mesh.positions[i0]; let ay = mesh.positions[i0 + 1]; let az = mesh.positions[i0 + 2]
+                    let bx = mesh.positions[i1]; let by = mesh.positions[i1 + 1]; let bz = mesh.positions[i1 + 2]
+                    let cx = mesh.positions[i2]; let cy = mesh.positions[i2 + 1]; let cz = mesh.positions[i2 + 2]
+                    let d2 = point_triangle_dist2(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz)
+                    if d2 < best { best = d2 }
+                    // Exact signed solid angle (Van Oosterom & Strackee 1983) for edge-safe winding number.
+                    let rax = ax - px; let ray_ = ay - py; let raz = az - pz
+                    let rbx = bx - px; let rby = by - py; let rbz = bz - pz
+                    let rcx = cx - px; let rcy = cy - py; let rcz = cz - pz
+                    let la = std.f32.sqrt(rax * rax + ray_ * ray_ + raz * raz)
+                    let lb = std.f32.sqrt(rbx * rbx + rby * rby + rbz * rbz)
+                    let lc = std.f32.sqrt(rcx * rcx + rcy * rcy + rcz * rcz)
+                    let num = rax * (rby * rcz - rbz * rcy) + ray_ * (rbz * rcx - rbx * rcz) + raz * (rbx * rcy - rby * rcx)
+                    let den = la * lb * lc +
+                              (rax * rbx + ray_ * rby + raz * rbz) * lc +
+                              (rbx * rcx + rby * rcy + rbz * rcz) * la +
+                              (rcx * rax + rcy * ray_ + rcz * raz) * lb
+                    omega += 2.0 * std.f32.atan2(num, den)
+                }
+                let dist = std.f32.sqrt(best)
+                let inside = std.f32.abs(omega) > 6.2831853
+                values[k * plane + j * nx + i] = if inside { -dist } else { dist }
+            }
+        }
+    }
+    ShapeSdf {
+        mesh_sdf: .Some(MeshSdf { nx, ny, nz, plane, lo: glo, dx, values }),
+        bounds_lo: lo,
+        bounds_hi: hi,
+    }
+}
+
+/// Stamp a static `ShapeSdf` placed at `(position, orientation)` into `solid`.
+pub fn Grid.voxelize_sdf(g: Grid, mut solid: [u8], sdf: ShapeSdf, position: [f32; 3], orientation: Quat) {
+    assert solid.len() == g.size
+    let q = orientation.normalize()
+    g.voxelize(mut solid) { x, y, z =>
+        let loc = q.rotate_inv([x - position[0], y - position[1], z - position[2]])
+        sdf.eval(loc) <= 0.0
+    }
+}

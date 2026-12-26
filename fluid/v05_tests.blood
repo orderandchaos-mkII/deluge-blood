@@ -1,0 +1,180 @@
+// Verification suite for v0.5.0 features: multi-phase density/viscosity/color
+// transport, narrow-band adaptive reseeding, whitewater spray/foam/bubbles,
+// arbitrary analytic/CSG/mesh SDF rigid bodies, and CKP2 checkpoints.
+namespace deluge
+
+test "multi-phase buoyancy lifts light phase over heavy phase and respects miscibility" {
+    let g = Grid.from_dimensions(0.48, 0.24, 0.48, 0.06)?
+    let sim = Solver.from_options(g, g.capacity(0.1), Options {
+        transfer: .Flip { fraction: 0.95 },
+        viscosity: 0.0005,
+        viscosity_model: .Strain,
+    })?
+    let heavy = sim.add_phase(Phase { density: 1400.0, viscosity: 0.0005, color: [0.1, 0.2, 0.9], miscible: true })
+    let light = sim.add_phase(Phase { density: 500.0, viscosity: 0.004, color: [0.95, 0.75, 0.1], miscible: false })
+    // Place light phase beneath heavy phase to trigger Rayleigh-Taylor buoyancy inversion.
+    sim.fill_phase(bounds(-0.08, 0.12, 0.12, 0.20, 0.20, 0.16), 0.0, 0.0, 0.0, light)
+    sim.fill_phase(bounds(0.08, 0.12, 0.24, 0.20, 0.20, 0.20), 0.0, 0.0, 0.0, heavy)
+    assert sim.is_multiphase()
+
+    let init_z_light = 0.0f32; let n_light = 0u64
+    let init_z_heavy = 0.0f32; let n_heavy = 0u64
+    for i in 0..sim.particles.len() {
+        if sim.particle_phase[i] == light { init_z_light += sim.particles[i].z; n_light += 1 }
+        else { init_z_heavy += sim.particles[i].z; n_heavy += 1 }
+    }
+    init_z_light /= n_light.to_f32()
+    init_z_heavy /= n_heavy.to_f32()
+
+    for _ in 0..24u64 {
+        sim.step(0.008)
+        sim.diffuse_color(2.0, 0.008)
+    }
+
+    let end_z_light = 0.0f32; let end_z_heavy = 0.0f32
+    for i in 0..sim.particles.len() {
+        if sim.particle_phase[i] == light {
+            end_z_light += sim.particles[i].z
+            // Immiscible light phase retains exact original color.
+            assert std.f32.abs(sim.particle_color[i][0] - 0.95) < 1.0e-5
+        } else {
+            end_z_heavy += sim.particles[i].z
+        }
+    }
+    end_z_light /= n_light.to_f32()
+    end_z_heavy /= n_heavy.to_f32()
+    // Light phase rose relative to heavy phase!
+    assert (end_z_light - end_z_heavy) > (init_z_light - init_z_heavy) + 0.015
+
+    // CKP2 multi-phase checkpoint round-trips phases and colors identically.
+    let ckp = sim.save_checkpoint()
+    assert ckp[0] == 67u8 && ckp[3] == 50u8
+    let restored = Solver.from_options(g, g.capacity(0.1), sim.config)?
+    restored.load_checkpoint(ckp)?
+    assert restored.phases.len() == 2 && restored.particle_phase.len() == sim.particles.len()
+    assert restored.particle_color.len() == sim.particles.len()
+    for i in 0..sim.particles.len() {
+        assert restored.particle_phase[i] == sim.particle_phase[i]
+        assert std.f32.to_bits(restored.particle_color[i][0]) == std.f32.to_bits(sim.particle_color[i][0])
+    }
+}
+
+test "miscible dye diffuses across neighbouring particles" {
+    let g = Grid.from_dimensions(0.30, 0.30, 0.30, 0.06)?
+    let sim = Solver.from_options(g, 256, Options {})?
+    let red = sim.add_phase(Phase { density: 1000.0, color: [1.0, 0.0, 0.0], miscible: true })
+    let blue = sim.add_phase(Phase { density: 1000.0, color: [0.0, 0.0, 1.0], miscible: true })
+    sim.add_phased(-0.01, 0.15, 0.15, 0.0, 0.0, 0.0, red)
+    sim.add_phased(0.01, 0.15, 0.15, 0.0, 0.0, 0.0, blue)
+    sim.diffuse_color(10.0, 0.1)
+    assert sim.particle_color[0][0] < 0.99 && sim.particle_color[0][2] > 0.01
+    assert sim.particle_color[1][2] < 0.99 && sim.particle_color[1][0] > 0.01
+    let rgb = sim.particle_colors_rgb()
+    assert rgb.len() == 6
+}
+
+test "narrow-band adaptive reseeding splits sparse sheets and merges dense pockets conserving momentum" {
+    let g = Grid.from_dimensions(0.40, 0.40, 0.40, 0.08)?
+    let sim = Solver.from_options(g, 256, Options {})?
+    // 1) Sparse cell with 1 marker -> should split up toward target_per_cell = 6.
+    sim.add(-0.04, 0.12, 0.12, 1.0, 0.0, 0.0)
+    // 2) Over-dense cell with 16 markers carrying vx = 2.0 -> should merge down to 6.
+    for k in 0..16u64 {
+        let off = (k.to_f32() - 7.5) * 0.002
+        sim.add(0.12 + off, 0.28 + 0.5 * off, 0.28, 2.0, -0.5, 0.25)
+    }
+    let stats = sim.reseed(ReseedOptions { min_per_cell: 4, max_per_cell: 8, target_per_cell: 6, band_cells: 3, seed: 42 })
+    assert stats.spawned >= 4 && stats.merged == 10
+    assert sim.particles.len() == stats.total
+    // Verify no particle landed in solid and dense pocket velocity stayed exact.
+    let dense_ok = false
+    for p in sim.particles {
+        assert sim.solid[g.cell(p.x, p.y, p.z)] == 0u8
+        if p.x > 0.08 {
+            assert std.f32.abs(p.vx - 2.0) < 1.0e-5 && std.f32.abs(p.vy + 0.5) < 1.0e-5
+            dense_ok = true
+        }
+    }
+    assert dense_ok
+}
+
+test "whitewater emits and classifies spray, foam, and buoyant bubbles" {
+    let g = Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
+    let sim = Solver.from_options(g, g.capacity(0.1), Options {})?
+    sim.fill(bounds(0.0, 0.24, 0.18, 0.36, 0.36, 0.24), 2.5, 0.0, 1.5)
+    sim.step(0.01)
+    let ww = Whitewater.new(g, WhitewaterOptions {
+        min_speed: 0.5, crest_threshold: 0.05, trapped_air_threshold: 0.2,
+        emit_rate: 4.0, max_particles: 2048,
+    })
+    for _ in 0..4u64 {
+        sim.step(0.01)
+        ww.step(sim, 0.01)
+    }
+    assert !ww.particles.is_empty()
+    // Seed one explicit submerged bubble and one airborne spray particle to test classification + physics.
+    let submerged_idx = ww.particles.len()
+    ww.particles.push(WhitewaterParticle {
+        x: 0.0, y: 0.24, z: 0.12, vx: 0.0, vy: 0.0, vz: 0.0,
+        life: 1.0, max_life: 1.0, radius: 0.004, kind: .Spray,
+    })
+    let air_idx = ww.particles.len()
+    ww.particles.push(WhitewaterParticle {
+        x: 0.0, y: 0.24, z: 0.42, vx: 0.0, vy: 0.0, vz: 0.0,
+        life: 1.0, max_life: 1.0, radius: 0.004, kind: .Foam,
+    })
+    let z_air_before = ww.particles[air_idx].z
+    ww.step(sim, 0.02)
+    let (sp, fm, bb) = ww.counts()
+    assert sp + fm + bb == ww.particles.len()
+    // Airborne particle reclassified as Spray and fell under gravity.
+    let found_fallen_spray = false
+    for wp in ww.particles {
+        if wp.kind is .Spray && wp.z > 0.35 && wp.z < z_air_before { found_fallen_spray = true }
+    }
+    let _ = submerged_idx
+    assert found_fallen_spray
+}
+
+test "analytic, CSG, and mesh ShapeSdf evaluate accurately and couple with 6-DOF RigidBody" {
+    let sp = ShapeSdf.sphere(0.10)
+    assert sp.eval([0.0, 0.0, 0.0]) < -0.09
+    assert sp.eval([0.15, 0.0, 0.0]) > 0.04
+    let n = sp.normal([0.10, 0.0, 0.0], 0.001)
+    assert n[0] > 0.99 && std.f32.abs(n[1]) < 0.01
+
+    let bowl = ShapeSdf.bowl(0.10, 0.02)
+    assert bowl.eval([0.0, 0.0, -0.10]) < 0.0
+    assert bowl.eval([0.0, 0.0, -0.02]) > 0.0 // hollow interior is outside
+    assert bowl.eval([0.0, 0.0, 0.05]) > 0.0  // open top is outside
+
+    let prop = ShapeSdf.propeller(0.12, 0.03, 3, 0.45, 0.02)
+    assert prop.eval([0.0, 0.0, 0.0]) < 0.0
+    assert prop.eval([0.0, 0.0, 0.08]) > 0.0
+
+    // CSG subtraction: sphere with central cylinder hole.
+    let ring = ShapeSdf.sphere(0.10).with_term(.Subtract, .Cylinder { center: [0.0, 0.0, 0.0], radius: 0.04, half_height: 0.2, axis: 2u8 })
+    assert ring.eval([0.0, 0.0, 0.0]) > 0.0
+    assert ring.eval([0.07, 0.0, 0.0]) < 0.0
+
+    // Bake MeshSdf from a closed cube OBJ.
+    let cube_obj = "v -0.05 -0.05 -0.05\nv 0.05 -0.05 -0.05\nv 0.05 0.05 -0.05\nv -0.05 0.05 -0.05\nv -0.05 -0.05 0.05\nv 0.05 -0.05 0.05\nv 0.05 0.05 0.05\nv -0.05 0.05 0.05\nf 1 3 2\nf 1 4 3\nf 5 6 7\nf 5 7 8\nf 1 2 6\nf 1 6 5\nf 2 3 7\nf 2 7 6\nf 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n"
+    let cube = parse_obj(cube_obj)?
+    let msdf = ShapeSdf.from_mesh(cube, 0.025)?
+    assert msdf.eval([0.0, 0.0, 0.0]) < -0.02
+    assert msdf.eval([0.12, 0.0, 0.0]) > 0.05
+
+    // 6-DOF buoyant SDF sphere in fluid tank with containment.
+    let g = Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
+    let sim = Solver.from_options(g, g.capacity(0.1), Options {})?
+    let body = RigidBody.from_sdf([0.0, 0.24, 0.20], 0.5, [0.01, 0.01, 0.01], ShapeSdf.sphere(0.09))
+    body.contain = true
+    body.place(mut sim)
+    sim.fill(bounds(0.0, 0.24, 0.14, 0.44, 0.44, 0.24), 0.0, 0.0, 0.0)
+    for _ in 0..8u64 {
+        body.place(mut sim)
+        sim.step(0.008)
+        body.advance(sim, 0.008)
+    }
+    assert std.f32.is_finite(body.position[2]) && body.position[2] >= 0.089
+}

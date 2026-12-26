@@ -77,3 +77,81 @@ pub fn denoise_atrous(linear: [f32], width: u64, height: u64, passes: u64, sigma
     }
     if passes % 2 == 1 { b } else { a }
 }
+
+@overflow(wrap)
+priv fn atrous_aov_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32], depth: [f32],
+                        width: u64, height: u64, step: i64, inv_sc2: f32, sigma_n: f32, inv_sd2: f32) {
+    let wi = width.to_i64()
+    let hi = height.to_i64()
+    for y in 0..height {
+        let yi = y.to_i64()
+        let row = y * width
+        for x in 0..width {
+            let xi = x.to_i64()
+            let idx = row + x
+            let p = 3 * idx
+            let cr = src[p]; let cg = src[p + 1]; let cb = src[p + 2]
+            let cl = std.f32.ln(1.0 + 0.2126 * cr + 0.7152 * cg + 0.0722 * cb)
+            let nx = normal[p]; let ny = normal[p + 1]; let nz = normal[p + 2]
+            let ar = albedo[p]; let ag = albedo[p + 1]; let ab = albedo[p + 2]
+            let cd = depth[idx]
+            let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32; let sw = 0.0f32
+            for ky in 0..5u64 {
+                let sy = yi + (ky.to_i64() - 2) * step
+                if sy < 0 || sy >= hi { continue }
+                let wy = ATROUS_W[ky]
+                let srow = sy.to_u64() * width
+                for kx in 0..5u64 {
+                    let sx = xi + (kx.to_i64() - 2) * step
+                    if sx < 0 || sx >= wi { continue }
+                    let qidx = srow + sx.to_u64()
+                    let q = 3 * qidx
+                    let qr = src[q]; let qg = src[q + 1]; let qb = src[q + 2]
+                    let ql = std.f32.ln(1.0 + 0.2126 * qr + 0.7152 * qg + 0.0722 * qb)
+                    let dl = cl - ql
+                    let wc = std.f32.exp(-(dl * dl) * inv_sc2)
+                    let ndot = std.num.max(0.0f32, nx * normal[q] + ny * normal[q + 1] + nz * normal[q + 2])
+                    let wn = if (nx * nx + ny * ny + nz * nz) > 0.25 { std.f32.pow(ndot, sigma_n) } else { 1.0f32 }
+                    let dd = cd - depth[qidx]
+                    let wd = std.f32.exp(-(dd * dd) * inv_sd2)
+                    let da = (ar - albedo[q]) * (ar - albedo[q]) + (ag - albedo[q + 1]) * (ag - albedo[q + 1]) + (ab - albedo[q + 2]) * (ab - albedo[q + 2])
+                    let wa = std.f32.exp(-da * 8.0)
+                    let w = wy * ATROUS_W[kx] * wc * wn * wd * wa
+                    sr += w * qr; sg += w * qg; sb += w * qb; sw += w
+                }
+            }
+            if sw > 1.0e-12 {
+                let inv_w = 1.0 / sw
+                dst[p] = sr * inv_w; dst[p + 1] = sg * inv_w; dst[p + 2] = sb * inv_w
+            } else {
+                dst[p] = cr; dst[p + 1] = cg; dst[p + 2] = cb
+            }
+        }
+    }
+}
+
+/// Geometry-guided SVGF-style A-Trous denoiser using beauty + world normal +
+/// linear depth + primary albedo AOVs.
+pub fn denoise_atrous_aov(aovs: AovBuffers, passes: u64, sigma_color: f32, sigma_normal: f32, sigma_depth: f32) -> Vec<f32> {
+    let n = aovs.width * aovs.height
+    assert aovs.beauty.len() == 3 * n && aovs.albedo.len() == 3 * n && aovs.normal.len() == 3 * n && aovs.depth.len() == n
+    let a = Vec.with_capacity<f32>(3 * n)
+    for v in aovs.beauty { a.push(v) }
+    if passes == 0 || aovs.width < 3 || aovs.height < 3 || sigma_color <= 0.0 { return a }
+    let b = Vec.filled<f32>(3 * n, 0.0)
+    let step = 1i64
+    let sig_c = sigma_color
+    let sig_n = std.num.max(1.0f32, sigma_normal)
+    let inv_sd2 = 1.0 / std.num.max(1.0e-6f32, sigma_depth * sigma_depth)
+    for pass in 0..passes {
+        let inv_sc2 = 1.0 / std.num.max(1.0e-6f32, sig_c * sig_c)
+        if pass % 2 == 0 {
+            atrous_aov_pass(a, mut b, aovs.albedo, aovs.normal, aovs.depth, aovs.width, aovs.height, step, inv_sc2, sig_n, inv_sd2)
+        } else {
+            atrous_aov_pass(b, mut a, aovs.albedo, aovs.normal, aovs.depth, aovs.width, aovs.height, step, inv_sc2, sig_n, inv_sd2)
+        }
+        step *= 2
+        sig_c *= 0.75
+    }
+    if passes % 2 == 1 { b } else { a }
+}

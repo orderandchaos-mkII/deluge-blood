@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.0 (2026-12-26)
+- **Multi-phase physics (`fluid/phase.blood`)**: Added per-particle phase tags (`Phase`, `Solver.add_phase`, `add_phased`, `fill_phase`, `seed_phase`), variable-density symmetric pressure projection (`rhs_multiphase` / `solve_pressure_multiphase` / `project_multiphase`) for buoyancy/Rayleigh-Taylor overturning, per-cell phase viscosity in the coupled strain solver, miscible vs. immiscible RGB color diffusion (`Solver.diffuse_color`), and backwards-compatible `CKP2` multi-phase checkpoints.
+- **Narrow-band adaptive reseeding (`fluid/reseed.blood`)**: Added `Solver.reseed(ReseedOptions)` to split sparse stretched sheets in the free-surface narrow band and merge over-dense pockets while conserving local momentum and phase identity.
+- **Whitewater & native foam shading (`fluid/whitewater.blood`, `render/foam.blood`)**: Added unified `Whitewater` (`Spray` / `Foam` / `Bubble`) emission, classification, and buoyant/surface/ballistic advection, plus a 3D DDA `FoamIndex` volumetric shader integrated directly into `optics.View`.
+- **Arbitrary SDF rigid bodies (`fluid/sdf.blood`, `fluid/rigid.blood`)**: Added `ShapeSdf` supporting spheres, cylinders, capsules, tori, hollow bowls, multi-blade pitched propellers, CSG operations (`Union`, `Subtract`, `Intersect`, `SmoothUnion`), exact solid-angle `ShapeSdf.from_mesh`, `Grid.voxelize_sdf`, and `RigidBody.from_sdf` with SDF-normal particle evacuation.
+- **Refractive floor caustics & AOVs (`render/caustics.blood`, `render/aov.blood`, `render/denoise.blood`)**: Added serial & parallel directional photon-traced `CausticMap` with Beer-Lambert attenuation and bilinear receiver sampling (`View.build_caustics`), single-pass `View.expose_aov` (`beauty`, `albedo`, `normal`, `depth` + visualization PNG helpers), and joint SVGF-style `denoise_atrous_aov`.
+
 ## v0.4.0 (2026-12-26)
 - **License & roadmap**: Added `MITNC-1.1` (`LicenseRef-MITNC-1.1`) `LICENSE`, `ROADMAP.md` (Path to v1.0), `API.md`, `CHANGELOG.md`, and `tools/verify-release.sh`.
 - **Third-party packaging**: Declared explicit `caps: [.Scheduler]` in package manifests and moved benchmark files to `*_tests.blood` so external `blood pkg add github:orderandchaos-mkII/deluge-blood@v0.4.0` installs build cleanly out of the box.

@@ -4,11 +4,15 @@
 namespace deluge
 
 priv const CKP1_MAGIC: [u8; 4] = [67u8, 75, 80, 49]
+priv const CKP2_MAGIC: [u8; 4] = [67u8, 75, 80, 50]
 
 /// Serialize full solver state (positions, velocities, APIC gradients, pressure,
-/// clock and tick) into a zstd-compressed, CRC32-verified checkpoint buffer.
+/// clock, tick, and optional multi-phase tags & colors) into a zstd-compressed,
+/// CRC32-verified checkpoint buffer (`CKP1` single-phase, `CKP2` multi-phase).
 pub fn Solver.save_checkpoint(s: Solver) -> Vec<u8> {
-    let raw = Vec.with_capacity<u8>(64 + s.particles.len() * 24 + s.gradients.len() * 4 + s.pressure.len() * 4)
+    let mp = s.is_multiphase() || !s.particle_color.is_empty()
+    let extra = if mp { 16 + s.phases.len() * 24 + s.particle_phase.len() + s.particle_color.len() * 12 } else { 0 }
+    let raw = Vec.with_capacity<u8>(68 + s.particles.len() * 24 + s.gradients.len() * 4 + s.pressure.len() * 4 + extra)
     raw.push_u64_le(s.tick)
     raw.push_u64_le(std.f64.to_bits(s.time))
     raw.push_u64_le(s.grid.nx)
@@ -28,21 +32,44 @@ pub fn Solver.save_checkpoint(s: Solver) -> Vec<u8> {
     }
     for g in s.gradients { raw.push_u32_le(std.f32.to_bits(g)) }
     for p in s.pressure { raw.push_u32_le(std.f32.to_bits(p)) }
+    if mp {
+        raw.push_u32_le(s.phases.len().to_u32())
+        raw.push_u32_le(s.particle_phase.len().to_u32())
+        raw.push_u32_le(s.particle_color.len().to_u32())
+        for ph in s.phases {
+            raw.push_u32_le(std.f32.to_bits(ph.density))
+            raw.push_u32_le(std.f32.to_bits(ph.viscosity))
+            raw.push_u32_le(std.f32.to_bits(ph.color[0]))
+            raw.push_u32_le(std.f32.to_bits(ph.color[1]))
+            raw.push_u32_le(std.f32.to_bits(ph.color[2]))
+            raw.push(if ph.miscible { 1u8 } else { 0u8 })
+        }
+        for pid in s.particle_phase { raw.push(pid) }
+        for c in s.particle_color {
+            raw.push_u32_le(std.f32.to_bits(c[0]))
+            raw.push_u32_le(std.f32.to_bits(c[1]))
+            raw.push_u32_le(std.f32.to_bits(c[2]))
+        }
+    }
     let crc = std.hash.crc32(raw)
     let packed = std.compress.zstd.compress(raw)
     let out = Vec.with_capacity<u8>(12 + packed.len())
-    out.push_bytes(CKP1_MAGIC)
+    out.push_bytes(if mp { CKP2_MAGIC } else { CKP1_MAGIC })
     out.push_u32_le(crc)
     out.push_u32_le(raw.len().to_u32())
     out.push_bytes(packed)
     out
 }
 
-/// Restore full solver state from a `CKP1` checkpoint into an identically sized `Solver`.
+/// Restore full solver state from a `CKP1` or `CKP2` checkpoint into an identically sized `Solver`.
 pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
-    if data.len() < 12 || data[0] != CKP1_MAGIC[0] || data[1] != CKP1_MAGIC[1] ||
-       data[2] != CKP1_MAGIC[2] || data[3] != CKP1_MAGIC[3] {
-        fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "bad CKP1 header" }
+    if data.len() < 12 {
+        fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "bad CKP1/CKP2 header" }
+    }
+    let is_v1 = data[0] == CKP1_MAGIC[0] && data[1] == CKP1_MAGIC[1] && data[2] == CKP1_MAGIC[2] && data[3] == CKP1_MAGIC[3]
+    let is_v2 = data[0] == CKP2_MAGIC[0] && data[1] == CKP2_MAGIC[1] && data[2] == CKP2_MAGIC[2] && data[3] == CKP2_MAGIC[3]
+    if !is_v1 && !is_v2 {
+        fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "bad CKP1/CKP2 header" }
     }
     let want_crc = std.bytes.load_u32_le(data, 4)
     let raw_len = std.bytes.load_u32_le(data, 8).to_u64()
@@ -69,7 +96,8 @@ pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
     let np = r.u64_le() ?? 0
     let ng = r.u64_le() ?? 0
     let npr = r.u64_le() ?? 0
-    if npr != s.pressure.len() || raw.len() != 68 + np * 24 + ng * 4 + npr * 4 {
+    let base_len = 68 + np * 24 + ng * 4 + npr * 4
+    if npr != s.pressure.len() || (is_v1 && raw.len() != base_len) || (is_v2 && raw.len() < base_len + 12) {
         fail Error { kind: .InvalidOptions, field: "checkpoint.len", detail: "payload length mismatch" }
     }
     s.tick = tick
@@ -89,4 +117,31 @@ pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
     if s.gradients.cap() < ng { s.gradients.reserve(ng - s.gradients.cap()) }
     for _ in 0..ng { s.gradients.push(std.f32.from_bits(r.u32_le() ?? 0)) }
     for i in 0..npr { s.pressure[i] = std.f32.from_bits(r.u32_le() ?? 0) }
+    s.phases.clear()
+    s.particle_phase.clear()
+    s.particle_color.clear()
+    if is_v2 {
+        let nph = (r.u32_le() ?? 0).to_u64()
+        let npp = (r.u32_le() ?? 0).to_u64()
+        let npc = (r.u32_le() ?? 0).to_u64()
+        if raw.len() != base_len + 12 + nph * 21 + npp + npc * 12 {
+            fail Error { kind: .InvalidOptions, field: "checkpoint.phase_len", detail: "multi-phase payload length mismatch" }
+        }
+        for _ in 0..nph {
+            let density = std.f32.from_bits(r.u32_le() ?? 0)
+            let viscosity = std.f32.from_bits(r.u32_le() ?? 0)
+            let cr = std.f32.from_bits(r.u32_le() ?? 0)
+            let cg = std.f32.from_bits(r.u32_le() ?? 0)
+            let cb = std.f32.from_bits(r.u32_le() ?? 0)
+            let misc = (r.u8() ?? 1u8) != 0u8
+            s.phases.push(Phase { density, viscosity, color: [cr, cg, cb], miscible: misc })
+        }
+        for _ in 0..npp { s.particle_phase.push(r.u8() ?? 0u8) }
+        for _ in 0..npc {
+            let cr = std.f32.from_bits(r.u32_le() ?? 0)
+            let cg = std.f32.from_bits(r.u32_le() ?? 0)
+            let cb = std.f32.from_bits(r.u32_le() ?? 0)
+            s.particle_color.push([cr, cg, cb])
+        }
+    }
 }

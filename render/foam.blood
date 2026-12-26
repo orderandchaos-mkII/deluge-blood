@@ -1,0 +1,147 @@
+// Native volumetric whitewater (spray, foam, bubbles) acceleration grid and
+// analytic ray-sphere optical compositing for `optics`.
+namespace optics
+
+priv struct FoamIndex {
+    nx: u64 = 0
+    ny: u64 = 0
+    nz: u64 = 0
+    plane: u64 = 0
+    lo: V3 = ZERO
+    hi: V3 = ZERO
+    dx: f32 = 1.0
+    inv_dx: f32 = 1.0
+    offsets: Vec<u32> = []
+    order: Vec<u32> = []
+}
+
+@overflow(wrap)
+priv fn build_foam_index(foam: [deluge.WhitewaterParticle], hint_dx: f32) -> FoamIndex {
+    if foam.is_empty() { return FoamIndex {} }
+    let lo = v3(1.0e30, 1.0e30, 1.0e30)
+    let hi = v3(-1.0e30, -1.0e30, -1.0e30)
+    let max_r = 0.001f32
+    for p in foam {
+        let r = std.num.max(p.radius, 0.0005f32)
+        max_r = std.num.max(max_r, r)
+        lo = v3(std.num.min(lo.x, p.x - r), std.num.min(lo.y, p.y - r), std.num.min(lo.z, p.z - r))
+        hi = v3(std.num.max(hi.x, p.x + r), std.num.max(hi.y, p.y + r), std.num.max(hi.z, p.z + r))
+    }
+    let dx = std.num.max(std.num.max(hint_dx, 2.5 * max_r), 0.005f32)
+    let pad = v3(dx, dx, dx)
+    lo = lo.sub(pad)
+    hi = hi.add(pad)
+    let inv_dx = 1.0 / dx
+    let nx = deluge.cap(std.f32.ceil((hi.x - lo.x) * inv_dx), 1.0, 96.0).to_u64()
+    let ny = deluge.cap(std.f32.ceil((hi.y - lo.y) * inv_dx), 1.0, 96.0).to_u64()
+    let nz = deluge.cap(std.f32.ceil((hi.z - lo.z) * inv_dx), 1.0, 96.0).to_u64()
+    // Recompute dx if clamped at 96 cells on any axis.
+    let eff_dx = std.num.max(dx, std.num.max((hi.x - lo.x) / nx.to_f32(), std.num.max((hi.y - lo.y) / ny.to_f32(), (hi.z - lo.z) / nz.to_f32())))
+    let eff_inv = 1.0 / eff_dx
+    hi = lo.add(v3(nx.to_f32() * eff_dx, ny.to_f32() * eff_dx, nz.to_f32() * eff_dx))
+    let plane = nx * ny
+    let total = plane * nz
+    let counts = Vec.filled<u32>(total, 0u32)
+    for p in foam {
+        let ix = deluge.cap(std.f32.floor((p.x - lo.x) * eff_inv), 0.0, (nx - 1).to_f32()).to_u64()
+        let iy = deluge.cap(std.f32.floor((p.y - lo.y) * eff_inv), 0.0, (ny - 1).to_f32()).to_u64()
+        let iz = deluge.cap(std.f32.floor((p.z - lo.z) * eff_inv), 0.0, (nz - 1).to_f32()).to_u64()
+        counts[ix + iy * nx + iz * plane] += 1
+    }
+    let offsets = Vec.filled<u32>(total + 1, 0u32)
+    for i in 0..total { offsets[i + 1] = offsets[i] + counts[i] }
+    let cursor = offsets.clone()
+    let order = Vec.filled<u32>(foam.len(), 0u32)
+    for i in 0..foam.len() {
+        let p = foam[i]
+        let ix = deluge.cap(std.f32.floor((p.x - lo.x) * eff_inv), 0.0, (nx - 1).to_f32()).to_u64()
+        let iy = deluge.cap(std.f32.floor((p.y - lo.y) * eff_inv), 0.0, (ny - 1).to_f32()).to_u64()
+        let iz = deluge.cap(std.f32.floor((p.z - lo.z) * eff_inv), 0.0, (nz - 1).to_f32()).to_u64()
+        let c = ix + iy * nx + iz * plane
+        let slot = cursor[c].to_u64()
+        order[slot] = i.to_u32()
+        cursor[c] += 1
+    }
+    FoamIndex { nx, ny, nz, plane, lo, hi, dx: eff_dx, inv_dx: eff_inv, offsets, order }
+}
+
+/// Evaluate volumetric whitewater optical depth and multiple-scattered radiance
+/// along ray `r` on interval `[near, far]`. Returns `(in_scatter_rgb, transmittance)`.
+@overflow(wrap)
+priv fn trace_foam(fi: FoamIndex, foam: [deluge.WhitewaterParticle], r: Ray, near: f32, far: f32, foam_color: V3, light: Irradiance, ambient: V3) -> (V3, f32) {
+    if fi.nx == 0 || foam.is_empty() { return (ZERO, 1.0) }
+    let (enter, exit) = r.interval(fi.lo, fi.hi)
+    let t0 = std.num.max(enter, near)
+    let t1 = std.num.min(exit, far)
+    if t1 <= t0 { return (ZERO, 1.0) }
+    let origin = r.at(t0).sub(fi.lo).scale(fi.inv_dx)
+    let limit = (t1 - t0) * fi.inv_dx
+    let dir = r.direction
+    let inv = r.inverse
+    let ix = deluge.cap(std.f32.floor(origin.x), 0.0, (fi.nx - 1).to_f32()).to_u64()
+    let iy = deluge.cap(std.f32.floor(origin.y), 0.0, (fi.ny - 1).to_f32()).to_u64()
+    let iz = deluge.cap(std.f32.floor(origin.z), 0.0, (fi.nz - 1).to_f32()).to_u64()
+    let sx: i64 = if dir.x < 0.0 { -1 } else { 1 }
+    let sy: i64 = if dir.y < 0.0 { -1 } else { 1 }
+    let sz: i64 = if dir.z < 0.0 { -1 } else { 1 }
+    let tau = 0.0f32
+    let accum = ZERO
+    let t = 0.0f32
+    let steps = 0u64
+    while t < limit && steps < 256 && tau < 5.0 {
+        steps += 1
+        let cell = ix + iy * fi.nx + iz * fi.plane
+        let lo_i = fi.offsets[cell].to_u64()
+        let hi_i = fi.offsets[cell + 1].to_u64()
+        for k in lo_i..hi_i {
+            let wp = foam[fi.order[k].to_u64()]
+            let oc = v3(wp.x, wp.y, wp.z).sub(r.origin)
+            let proj = oc.dot(dir)
+            if proj < near || proj > far { continue }
+            let d2 = oc.dot(oc) - proj * proj
+            let r2 = wp.radius * wp.radius
+            if d2 >= r2 { continue }
+            let chord_frac = std.f32.sqrt(std.num.max(0.0f32, 1.0 - d2 / r2))
+            let life_frac = deluge.cap(wp.life / std.num.max(0.01f32, wp.max_life), 0.1, 1.0)
+            let density = match wp.kind {
+                .Foam => 1.85f32,
+                .Bubble => 0.95f32,
+                .Spray => 1.25f32,
+            }
+            let d_tau = density * chord_frac * life_frac
+            let lit = if light.nx > 0 {
+                let ill = illumination(light, v3(wp.x, wp.y, wp.z))
+                ambient.scale(0.35).add(ONE.scale(0.65 * std.num.max(0.25f32, ill)))
+            } else {
+                ambient.scale(0.4).add(ONE.scale(0.6))
+            }
+            let tint = match wp.kind {
+                .Foam => foam_color,
+                .Bubble => foam_color.scale(0.82),
+                .Spray => foam_color.scale(1.05),
+            }
+            let contrib = tint.hadamard(lit).scale(d_tau * std.f32.exp(-tau))
+            accum = accum.add(contrib)
+            tau += d_tau
+            if tau >= 5.0 { break }
+        }
+        let tx = if std.f32.abs(inv.x) > 1.0e17 { 1.0e25f32 } else { ((if sx > 0 { ix + 1 } else { ix }).to_f32() - origin.x) * inv.x }
+        let ty = if std.f32.abs(inv.y) > 1.0e17 { 1.0e25f32 } else { ((if sy > 0 { iy + 1 } else { iy }).to_f32() - origin.y) * inv.y }
+        let tz = if std.f32.abs(inv.z) > 1.0e17 { 1.0e25f32 } else { ((if sz > 0 { iz + 1 } else { iz }).to_f32() - origin.z) * inv.z }
+        let next_t = std.num.min(tx, std.num.min(ty, tz))
+        if next_t >= limit { break }
+        t = std.num.max(t, next_t)
+        if tx <= ty && tx <= tz {
+            if sx < 0 { if ix == 0 { break } else { ix -= 1 } }
+            else { if ix + 1 >= fi.nx { break } else { ix += 1 } }
+        } else if ty <= tz {
+            if sy < 0 { if iy == 0 { break } else { iy -= 1 } }
+            else { if iy + 1 >= fi.ny { break } else { iy += 1 } }
+        } else {
+            if sz < 0 { if iz == 0 { break } else { iz -= 1 } }
+            else { if iz + 1 >= fi.nz { break } else { iz += 1 } }
+        }
+    }
+    let trans = std.f32.exp(-tau)
+    (accum, trans)
+}

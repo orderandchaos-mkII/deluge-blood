@@ -64,7 +64,7 @@ priv struct TileRect {
 
 @inline(always)
 @overflow(wrap)
-priv fn trace_pixel<T: Texture>(viewer: View, index: SprayIndex, settings: Exposure, cam: Lens, scale: f32, dy: f32, has_dof: bool, px: u64, py: u64, shader: T) -> V3 {
+priv fn trace_pixel_with_foam<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, settings: Exposure, cam: Lens, scale: f32, dy: f32, has_dof: bool, px: u64, py: u64, shader: T) -> V3 {
     let i = py * settings.width + px
     let x = px.to_f32()
     let y = py.to_f32()
@@ -98,7 +98,7 @@ priv fn trace_pixel<T: Texture>(viewer: View, index: SprayIndex, settings: Expos
         }
         let time = (std.f32.fract(jx+jy+0.438579f32*sample.to_f32())-0.5)*settings.shutter
         let bead = nearest_bead(index,viewer.drops,px,py,primary,time)
-        let colour = radiance(viewer,primary,bead,mut state,shader)
+        let colour = radiance_with_foam(viewer,primary,bead,fi,mut state,shader)
         sum = sum.add(colour)
         if settings.noise_limit > 0.0 {
             let n = sample+1
@@ -119,14 +119,14 @@ priv fn trace_pixel<T: Texture>(viewer: View, index: SprayIndex, settings: Expos
 }
 
 @overflow(wrap)
-priv fn draw_rows<T: Texture>(viewer: View, index: SprayIndex, settings: Exposure, first: u64, mut result: [f32],shader: T) {
+priv fn draw_rows<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, settings: Exposure, first: u64, mut result: [f32],shader: T) {
     let cam = viewer.scene.projection.lens
     let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
     let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
     let has_dof = settings.aperture_radius > 0.0
     for offset in 0..result.len()/3 {
         let i = offset+first
-        let rgb = trace_pixel(viewer,index,settings,cam,scale,dy,has_dof,i%settings.width,i/settings.width,shader)
+        let rgb = trace_pixel_with_foam(viewer,index,fi,settings,cam,scale,dy,has_dof,i%settings.width,i/settings.width,shader)
         let n = offset*3
         result[n] = rgb.x
         result[n+1] = rgb.y
@@ -148,6 +148,7 @@ pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Expos
         return viewer.expose_serial_with(settings,shader)
     }
     let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
+    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
     let tile_size = 16u64
     let tx_count = (settings.width+tile_size-1)/tile_size
     let ty_count = (settings.height+tile_size-1)/tile_size
@@ -173,7 +174,7 @@ pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Expos
         for y in tile.y0..tile.y1 {
             let row_off = (y-tile.y0)*w
             for x in tile.x0..tile.x1 {
-                let rgb = trace_pixel(viewer,drops,settings,cam,scale,dy,has_dof,x,y,shader)
+                let rgb = trace_pixel_with_foam(viewer,drops,fi,settings,cam,scale,dy,has_dof,x,y,shader)
                 let p = 3*(row_off+(x-tile.x0))
                 buf[p] = rgb.x
                 buf[p+1] = rgb.y
@@ -224,8 +225,9 @@ pub fn View.expose_serial(viewer: View,settings: Exposure) -> Vec<f32> {
 pub fn View.expose_serial_with<T: Texture>(viewer: View,settings: Exposure,shader: T) -> Vec<f32> {
     assert settings.valid() && viewer.valid()
     let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
+    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
     let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)
-    draw_rows(viewer,drops,settings,0,mut out,shader)
+    draw_rows(viewer,drops,fi,settings,0,mut out,shader)
     out
 }
 

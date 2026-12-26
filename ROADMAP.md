@@ -31,12 +31,12 @@ A `v1.0.0` release commits to six hard bars:
 - [x] Interactive `demos/viewer` upgrades (Play/Pause `p`, one-key PNG/PFM/OBJ export `e`) + `tools/verify-release.sh`
 - [x] External `blood pkg add` packaging fixes (`caps: [.Scheduler]`, `*_tests.blood` benchmark separation)
 
-### v0.5.0 — Multi-Phase Physics, Reseeding & Refractive Caustics
-- [ ] Per-particle phase tags (density/viscosity ratios & immiscible/miscible color transport)
-- [ ] Narrow-band adaptive particle reseeding (split stretched sheets, merge over-dense pockets)
-- [ ] Whitewater foam / bubble / spray generation with native `optics` foam shading
-- [ ] Arbitrary SDF rigid bodies (beyond box unions: spheres, cylinders, bowls, propellers)
-- [ ] Light-traced refractive floor caustics in `optics` + AOV outputs (albedo, normal, depth)
+### v0.5.0 — Multi-Phase Physics, Reseeding & Refractive Caustics *(released 2026-12-26)*
+- [x] Per-particle phase tags (density/viscosity ratios & immiscible/miscible color transport)
+- [x] Narrow-band adaptive particle reseeding (split stretched sheets, merge over-dense pockets)
+- [x] Whitewater foam / bubble / spray generation with native `optics` foam shading
+- [x] Arbitrary SDF rigid bodies (beyond box unions: spheres, cylinders, bowls, propellers, CSG, mesh SDFs)
+- [x] Light-traced refractive floor caustics in `optics` + AOV outputs (albedo, normal, depth) + joint AOV-guided denoising
 
 ### v0.6.0 — Packet SIMD, Native `Particle.SoA` Storage & Live GPU Backend
 - [ ] Migrate `Solver.particles` storage natively to `Particle.SoA` (zero AoS scatter/gather)

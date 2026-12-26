@@ -85,9 +85,12 @@ priv fn apply_viscosity(mut s: Solver, a: f32) {
 priv fn apply_viscosity_dt(mut s: Solver, a: f32, dt: f32) {
     assert a >= 0.0 && std.f32.is_finite(a)
     let non_newtonian = !(s.config.rheology is .Newtonian)
-    if a == 0.0 && !non_newtonian { return }
-    if s.config.viscosity_model is .Strain || non_newtonian {
-        s.viscous_stats = solve_strain(mut s.strain,mut s.velocity,s.mass,s.occupied,s.solid,s.grid,s.config,a,dt)
+    let phase_visc = has_phase_viscosity(s)
+    if a == 0.0 && !non_newtonian && !phase_visc { return }
+    if s.config.viscosity_model is .Strain || non_newtonian || phase_visc {
+        let empty: [f32] = []
+        let cell_nu = if phase_visc { s.cell_viscosity.view_of() } else { empty }
+        s.viscous_stats = solve_strain(mut s.strain,mut s.velocity,s.mass,s.occupied,s.solid,cell_nu,s.grid,s.config,a,dt)
         return
     }
     // Forward Euler has a six-neighbour stability bound of 1/6.

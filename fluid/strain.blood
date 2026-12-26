@@ -78,23 +78,26 @@ priv fn add_strain(mut s: StrainSystem,a: u32,b: u32,c: u32,d: u32,weight: f32,v
 }
 
 @overflow(wrap)
-priv fn assemble_strain(mut s: StrainSystem,v: [f32],weights: [f32],wet: [u8],solid: [u8],g: Grid,alpha: f32,friction: f32,rheology: Rheology,base_nu: f32,dt: f32) {
+priv fn assemble_strain(mut s: StrainSystem,v: [f32],weights: [f32],wet: [u8],solid: [u8],cell_nu: [f32],g: Grid,alpha: f32,friction: f32,rheology: Rheology,base_nu: f32,dt: f32) {
     let strides = [1u64,g.nx,g.slab]
     let non_newtonian = !(rheology is .Newtonian)
+    let per_cell_nu = cell_nu.len() == g.size
     let inv_h = 1.0 / g.h
     let dt_h2 = dt * inv_h * inv_h
     for i in g.slab..g.size-g.slab {
         if solid[i] != 0 { continue }
         let f = 3*i
+        let cell_base_nu = if per_cell_nu { cell_nu[i] } else { base_nu }
+        let cell_alpha = if per_cell_nu { cell_base_nu * dt_h2 } else { alpha }
         if wet[i] != 0 {
             let sum = weights[f]+weights[f+3]+weights[f+1]+weights[f+3*g.nx+1]+weights[f+2]+weights[f+3*g.slab+2]
-            let local_alpha = alpha
+            let local_alpha = cell_alpha
             if non_newtonian {
                 let d0 = v[f] - v[f + 3]
                 let d1 = v[f + 1] - v[f + 3 * g.nx + 1]
                 let d2 = v[f + 2] - v[f + 3 * g.slab + 2]
                 let gamma = std.f32.sqrt(2.0 * (d0 * d0 + d1 * d1 + d2 * d2)) * inv_h
-                local_alpha = rheology.effective_nu(base_nu, gamma) * dt_h2
+                local_alpha = rheology.effective_nu(cell_base_nu, gamma) * dt_h2
             }
             let weight = 2.0*local_alpha*cap(sum/48.0,0.01,1.0)
             for axis in 0..3u64 {
@@ -117,15 +120,15 @@ priv fn assemble_strain(mut s: StrainSystem,v: [f32],weights: [f32],wet: [u8],so
                 let average = (weights[a]+weights[b]+weights[c]+weights[d])/32.0
                 let value = (v[a]-v[b])+(v[c]-v[d])
                 let local_alpha = if non_newtonian {
-                    rheology.effective_nu(base_nu, std.f32.abs(value) * inv_h) * dt_h2
-                } else { alpha }
+                    rheology.effective_nu(cell_base_nu, std.f32.abs(value) * inv_h) * dt_h2
+                } else { cell_alpha }
                 let weight = local_alpha*cap(average,0.01,1.0)
                 add_strain(mut s,s.map[a],s.map[b],s.map[c],s.map[d],weight,value)
             }
             if friction > 0.0 {
                 let wall_alpha = if non_newtonian {
-                    rheology.effective_nu(base_nu, std.f32.abs(v[a]) * 2.0 * inv_h) * dt_h2
-                } else { alpha }
+                    rheology.effective_nu(cell_base_nu, std.f32.abs(v[a]) * 2.0 * inv_h) * dt_h2
+                } else { cell_alpha }
                 for step in strides {
                     if step == normal { continue }
                     for j in [i-step,i+step] {
@@ -164,11 +167,11 @@ requires mass.len() == p.len() && ap.len() == p.len() && p.len() > 0 {
 // Solve (M + Bᵀ W B) Δv = -Bᵀ W B v with diagonal-preconditioned CG.
 // M is positive and each weighted outer product is positive semidefinite.
 @overflow(wrap)
-priv fn solve_strain(mut s: StrainSystem,mut v: [f32],weights: [f32],wet: [u8],solid: [u8],g: Grid,cfg: Options,alpha: f32,dt: f32) -> Residual {
+priv fn solve_strain(mut s: StrainSystem,mut v: [f32],weights: [f32],wet: [u8],solid: [u8],cell_nu: [f32],g: Grid,cfg: Options,alpha: f32,dt: f32) -> Residual {
     begin_strain(mut s,weights,solid,wet,g)
     let n = s.faces.len()-1
     if n == 0 { return Residual {} }
-    assemble_strain(mut s,v,weights,wet,solid,g,alpha,cfg.wall_friction,cfg.rheology,cfg.viscosity,dt)
+    assemble_strain(mut s,v,weights,wet,solid,cell_nu,g,alpha,cfg.wall_friction,cfg.rheology,cfg.viscosity,dt)
     let initial = 0.0f64
     let rho = 0.0f64
     for i in 1..=n {
