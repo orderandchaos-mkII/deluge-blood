@@ -77,7 +77,7 @@ blood run --release my_app.main
 | Sky / IBL | `SkyMap.{sunset, studio, overcast}()`, `SkyMap.from_pfm(bytes)`, `SkyMap.from_hdr(bytes)` | Equirectangular linear HDR environment maps |
 | Zero-alloc loop | `RenderWorkspace.new()` + `settings.prepare_with_workspace(mut rws, ...)` + `PngScratch` | Reuses field, volume masks, irradiance, and zlib scratch across frames |
 | Exposure | `view.expose_checked(ex)` / `view.expose_with(ex, shader)` | Work-stealing 16×16 tiles, cooperative cancellation, bit-identical to serial |
-| Post & output | `denoise_atrous(linear, w, h, passes)`, `develop_with_parallel(..., .AgX \| .Aces)`, `develop_16(...).png()`, `encode_pfm(...)` | Filmic tonemapping, edge-stopping denoiser, 8/16-bit PNG & HDR PFM |
+| Post & output | `denoise_atrous(linear, w, h, passes, sigma_color)`, `develop_with_parallel(..., .AgX \| .Aces)`, `develop_16(...).png()`, `encode_pfm(...)` | Filmic tonemapping, edge-stopping denoiser, 8/16-bit PNG & HDR PFM |
 
 ## Guarantee Matrix
 

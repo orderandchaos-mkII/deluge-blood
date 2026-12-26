@@ -1,5 +1,6 @@
 # Deluge
 
+[![CI](https://github.com/orderandchaos-mkII/deluge-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/orderandchaos-mkII/deluge-blood/actions/workflows/ci.yml)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
 Deluge is a native 3D fluid simulation and rendering library for [Blood](https://blood-lang.org/). Simulate a free surface with PIC, FLIP or APIC, reconstruct it from particles, and trace light through the liquid. The solver and renderer are separate packages.

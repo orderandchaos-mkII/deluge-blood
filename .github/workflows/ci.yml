@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-latest
+            blood_target: macos-arm64
+            blood_sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+          - name: Linux x86_64
+            os: ubuntu-latest
+            blood_target: linux-x86_64
+            blood_sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure Clang is installed
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ env.BLOOD_VERSION }}-${{ matrix.blood_target }}-${{ matrix.blood_sha256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        env:
+          BLOOD_TARGET: ${{ matrix.blood_target }}
+          BLOOD_SHA256: ${{ matrix.blood_sha256 }}
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-${BLOOD_TARGET}.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$tmp/$archive"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=$(sha256sum "$tmp/$archive" | awk '{print tolower($1)}')
+          else
+            actual=$(shasum -a 256 "$tmp/$archive" | awk '{print tolower($1)}')
+          fi
+          if [ "$actual" != "$BLOOD_SHA256" ]; then
+            echo "SHA-256 mismatch for $archive: got $actual, expected $BLOOD_SHA256" >&2
+            exit 1
+          fi
+          dest="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$dest" "$HOME/.blood/bin"
+          tar -xzf "$tmp/$archive" -C "$dest"
+          chmod +x "$dest/blood"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+
+      - name: Check toolchain versions
+        run: |
+          tools/blood --version
+          clang --version
+
+      - name: Cache Blood dependencies
+        uses: actions/cache@v4
+        with:
+          path: .blood/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+
+      - name: Run full release verification suite
+        run: ./tools/verify-release.sh

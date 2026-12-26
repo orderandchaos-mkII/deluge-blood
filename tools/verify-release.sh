@@ -4,7 +4,9 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-echo "=== 1. Workspace check, lint and native tests ==="
+echo "=== 1. Workspace fetch, check, lint and native tests ==="
+mkdir -p .work
+tools/blood pkg fetch
 tools/blood check
 lint_out=$(tools/blood lint 2>&1 | grep -vE '^(\.blood/pkgs/|terminal\.|verify\.|abi\.|fuzzy\.)' || true)
 if [ -n "$lint_out" ]; then
@@ -22,7 +24,7 @@ mkdir -p "$stage/fluid" "$stage/render" "$stage/tools"
 cp fluid/*.blood "$stage/fluid/"
 cp render/*.blood "$stage/render/"
 cp tools/blood tools/clang-darwin "$stage/tools/"
-cp LICENSE README.md "$stage/"
+cp LICENSE README.md API.md ROADMAP.md CHANGELOG.md "$stage/"
 printf 'Workspace {\n    members: ["fluid", "render"]\n}\n' > "$stage/workspace.blood"
 (
     cd "$stage"
@@ -32,14 +34,18 @@ printf 'Workspace {\n    members: ["fluid", "render"]\n}\n' > "$stage/workspace.
 )
 
 echo "=== 3. Native C11 cdylib + header + Python ctypes SDK ==="
-mkdir -p .work
-tools/blood build deluge.cabi --emit cdylib --emit-header .work/deluge.h -o .work/libdeluge.dylib
-python3 - <<'PY'
+case "$(uname -s)" in
+    Darwin) lib_ext=dylib ;;
+    *) lib_ext=so ;;
+esac
+lib_path=".work/libdeluge.$lib_ext"
+tools/blood build deluge.cabi --emit cdylib --emit-header .work/deluge.h -o "$lib_path"
+python3 - "$lib_path" <<'PY'
 import sys
 sys.path.insert(0, "extras/cabi")
 from deluge import DelugeSolver
 
-sim = DelugeSolver(".work/libdeluge.dylib", width=0.4, depth=0.4, height=0.4, cell_h=0.08)
+sim = DelugeSolver(sys.argv[1], width=0.4, depth=0.4, height=0.4, cell_h=0.08)
 assert sim.abi_version == 0x00040000
 xyz = sim.step(steps=3)
 assert len(xyz) > 0 and len(xyz) % 3 == 0
