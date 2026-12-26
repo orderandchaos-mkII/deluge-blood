@@ -123,13 +123,13 @@ pub fn deluge_checkpoint_step(in_ckp: [u8], cfg: SimConfigC, mut out_ckp: [u8], 
     if next.len() > out_ckp.len() { return -4 }
     std.slice.copy_from(mut out_ckp[..next.len()], next)
     out_ckp_len[0] = next.len().to_u32()
+    let pv = sim.particles.view_of()
     let max_pts = out_xyz.len() / 3
-    let count = std.num.min(sim.particles.len(), max_pts)
+    let count = std.num.min(pv.x.len(), max_pts)
     for i in 0..count {
-        let p = sim.particles[i]
-        out_xyz[3 * i] = p.x
-        out_xyz[3 * i + 1] = p.y
-        out_xyz[3 * i + 2] = p.z
+        out_xyz[3 * i] = pv.x[i]
+        out_xyz[3 * i + 1] = pv.y[i]
+        out_xyz[3 * i + 2] = pv.z[i]
     }
     count.to_i32()
 }
@@ -168,13 +168,13 @@ pub fn deluge_simulate_column_xyz(cfg: SimConfigC, mut out_xyz: [f32]) -> i32 {
         let bound = sim.step_bound(sim.speed(), 0.75)
         sim.step(std.num.min(cfg.dt, bound))
     }
+    let pv = sim.particles.view_of()
     let max_pts = out_xyz.len() / 3
-    let count = std.num.min(sim.particles.len(), max_pts)
+    let count = std.num.min(pv.x.len(), max_pts)
     for i in 0..count {
-        let p = sim.particles[i]
-        out_xyz[3 * i] = p.x
-        out_xyz[3 * i + 1] = p.y
-        out_xyz[3 * i + 2] = p.z
+        out_xyz[3 * i] = pv.x[i]
+        out_xyz[3 * i + 1] = pv.y[i]
+        out_xyz[3 * i + 2] = pv.z[i]
     }
     count.to_i32()
 }

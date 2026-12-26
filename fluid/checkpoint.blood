@@ -22,13 +22,14 @@ pub fn Solver.save_checkpoint(s: Solver) -> Vec<u8> {
     raw.push_u64_le(s.particles.len())
     raw.push_u64_le(s.gradients.len())
     raw.push_u64_le(s.pressure.len())
-    for p in s.particles {
-        raw.push_u32_le(std.f32.to_bits(p.x))
-        raw.push_u32_le(std.f32.to_bits(p.y))
-        raw.push_u32_le(std.f32.to_bits(p.z))
-        raw.push_u32_le(std.f32.to_bits(p.vx))
-        raw.push_u32_le(std.f32.to_bits(p.vy))
-        raw.push_u32_le(std.f32.to_bits(p.vz))
+    let pv = s.particles.view_of()
+    for i in 0..pv.x.len() {
+        raw.push_u32_le(std.f32.to_bits(pv.x[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.y[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.z[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.vx[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.vy[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.vz[i]))
     }
     for g in s.gradients { raw.push_u32_le(std.f32.to_bits(g)) }
     for p in s.pressure { raw.push_u32_le(std.f32.to_bits(p)) }

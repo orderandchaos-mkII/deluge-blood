@@ -7,15 +7,7 @@
 namespace showcase
 
 priv fn extract_xyz(sim: deluge.Solver, mut out: Vec<f32>) {
-    out.clear()
-    let n = sim.particles.len()
-    if out.cap() < 3 * n { out.reserve(3 * n - out.cap()) }
-    for i in 0..n {
-        let p = sim.particles[i]
-        out.push(p.x)
-        out.push(p.y)
-        out.push(p.z)
-    }
+    sim.positions(mut out)
 }
 
 priv fn save_png(path: str, img: optics.Image, mut scratch: optics.PngScratch, mut buf: Vec<u8>)

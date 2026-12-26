@@ -20,8 +20,9 @@ test "multi-phase buoyancy lifts light phase over heavy phase and respects misci
     let init_z_light = 0.0f32; let n_light = 0u64
     let init_z_heavy = 0.0f32; let n_heavy = 0u64
     for i in 0..sim.particles.len() {
-        if sim.particle_phase[i] == light { init_z_light += sim.particles[i].z; n_light += 1 }
-        else { init_z_heavy += sim.particles[i].z; n_heavy += 1 }
+        let pz = sim.particles.at(i).z
+        if sim.particle_phase[i] == light { init_z_light += pz; n_light += 1 }
+        else { init_z_heavy += pz; n_heavy += 1 }
     }
     init_z_light /= n_light.to_f32()
     init_z_heavy /= n_heavy.to_f32()
@@ -33,12 +34,13 @@ test "multi-phase buoyancy lifts light phase over heavy phase and respects misci
 
     let end_z_light = 0.0f32; let end_z_heavy = 0.0f32
     for i in 0..sim.particles.len() {
+        let pz = sim.particles.at(i).z
         if sim.particle_phase[i] == light {
-            end_z_light += sim.particles[i].z
+            end_z_light += pz
             // Immiscible light phase retains exact original color.
             assert std.f32.abs(sim.particle_color[i][0] - 0.95) < 1.0e-5
         } else {
-            end_z_heavy += sim.particles[i].z
+            end_z_heavy += pz
         }
     }
     end_z_light /= n_light.to_f32()
@@ -88,7 +90,8 @@ test "narrow-band adaptive reseeding splits sparse sheets and merges dense pocke
     assert sim.particles.len() == stats.total
     // Verify no particle landed in solid and dense pocket velocity stayed exact.
     let dense_ok = false
-    for p in sim.particles {
+    for i in 0..sim.particles.len() {
+        let p = sim.particles.at(i)
         assert sim.solid[g.cell(p.x, p.y, p.z)] == 0u8
         if p.x > 0.08 {
             assert std.f32.abs(p.vx - 2.0) < 1.0e-5 && std.f32.abs(p.vy + 0.5) < 1.0e-5

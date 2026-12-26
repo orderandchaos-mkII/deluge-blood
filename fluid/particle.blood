@@ -1,7 +1,8 @@
 namespace deluge
 
 /// Positions in metres, velocities in metres per second. The index in the
-/// solver's vector is a stable identity across steps and append operations.
+/// solver's Structure-of-Arrays store is a stable identity across steps and
+/// append operations.
 @derive(Copy, std.SoA)
 pub struct Particle {
     pub x: f32
@@ -10,6 +11,127 @@ pub struct Particle {
     pub vx: f32 = 0.0
     pub vy: f32 = 0.0
     pub vz: f32 = 0.0
+}
+
+/// Read particle `i` as a value from native `Particle.SoA` storage.
+@inline(always)
+pub fn Particle.SoA.at(s: Particle.SoA, i: u64) -> Particle {
+    Particle { x: s.x[i], y: s.y[i], z: s.z[i], vx: s.vx[i], vy: s.vy[i], vz: s.vz[i] }
+}
+
+/// Overwrite particle `i` in-place in native `Particle.SoA` storage.
+@inline(always)
+pub fn Particle.SoA.put(mut s: Particle.SoA, i: u64, p: Particle) {
+    s.x[i] = p.x; s.y[i] = p.y; s.z[i] = p.z
+    s.vx[i] = p.vx; s.vy[i] = p.vy; s.vz[i] = p.vz
+}
+
+/// Current allocated particle capacity of the SoA columns.
+pub fn Particle.SoA.cap(s: Particle.SoA) -> u64 { s.x.cap() }
+
+/// Deep-copy all six SoA columns into an independent `Particle.SoA`.
+pub fn Particle.SoA.clone_all(s: Particle.SoA) -> Particle.SoA {
+    Particle.SoA {
+        x: s.x.clone(), y: s.y.clone(), z: s.z.clone(),
+        vx: s.vx.clone(), vy: s.vy.clone(), vz: s.vz.clone(),
+    }
+}
+
+/// Copy all six columns from `src` into an identically sized `dst` (zero allocs).
+pub fn Particle.SoA.copy_all_from(mut dst: Particle.SoA, src: Particle.SoA) {
+    let n = src.len()
+    assert dst.len() == n
+    std.slice.copy_from(mut dst.x.slice_mut(0, n), src.x.view_of()[..n])
+    std.slice.copy_from(mut dst.y.slice_mut(0, n), src.y.view_of()[..n])
+    std.slice.copy_from(mut dst.z.slice_mut(0, n), src.z.view_of()[..n])
+    std.slice.copy_from(mut dst.vx.slice_mut(0, n), src.vx.view_of()[..n])
+    std.slice.copy_from(mut dst.vy.slice_mut(0, n), src.vy.view_of()[..n])
+    let _ = std.slice.copy_from(mut dst.vz.slice_mut(0, n), src.vz.view_of()[..n])
+}
+
+/// Copy a sub-range `[start..end)` into a fresh `Particle.SoA` chunk.
+priv fn soa_slice_copy(s: Particle.SoA.View, start: u64, end: u64) -> Particle.SoA {
+    let len = end - start
+    let out = Particle.SoA.with_capacity(len)
+    for i in start..end {
+        out.x.push(s.x[i]); out.y.push(s.y[i]); out.z.push(s.z[i])
+        out.vx.push(s.vx[i]); out.vy.push(s.vy[i]); out.vz.push(s.vz[i])
+    }
+    out
+}
+
+/// Write a contiguous chunk back into `dst` starting at `start`.
+priv fn soa_copy_range_from(mut dst: Particle.SoA, start: u64, src: Particle.SoA) {
+    let len = src.len()
+    let end = start + len
+    std.slice.copy_from(mut dst.x.slice_mut(start, end), src.x.view_of()[..len])
+    std.slice.copy_from(mut dst.y.slice_mut(start, end), src.y.view_of()[..len])
+    std.slice.copy_from(mut dst.z.slice_mut(start, end), src.z.view_of()[..len])
+    std.slice.copy_from(mut dst.vx.slice_mut(start, end), src.vx.view_of()[..len])
+    std.slice.copy_from(mut dst.vy.slice_mut(start, end), src.vy.view_of()[..len])
+    let _ = std.slice.copy_from(mut dst.vz.slice_mut(start, end), src.vz.view_of()[..len])
+}
+
+/// Vectorized `f32x4` peak particle speed scanning contiguous velocity columns only.
+@overflow(wrap)
+pub fn Particle.SoA.max_speed(s: Particle.SoA) -> f32 {
+    let n = s.len()
+    let vx = s.vx.view_of()
+    let vy = s.vy.view_of()
+    let vz = s.vz.view_of()
+    let vmax = std.simd.f32x4.splat(0.0)
+    let i = 0u64
+    while i + 4 <= n {
+        let a = std.simd.f32x4.load_slice(vx, i)
+        let b = std.simd.f32x4.load_slice(vy, i)
+        let c = std.simd.f32x4.load_slice(vz, i)
+        let m2 = std.simd.f32x4.fma(a, a, std.simd.f32x4.fma(b, b, std.simd.f32x4.mul(c, c)))
+        vmax = std.simd.f32x4.max(vmax, m2)
+        i += 4
+    }
+    let peak = std.simd.f32x4.reduce_max(vmax)
+    while i < n {
+        let m2 = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i]
+        peak = std.num.max(peak, m2)
+        i += 1
+    }
+    std.f32.sqrt(peak)
+}
+
+/// Zero-allocation in-place advection directly across native SoA column slices.
+priv fn soa_gather(mut pts: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
+    if cfg.advection is .Midpoint {
+        transport_midpoint_soa(mut pts.x, mut pts.y, mut pts.z, mut pts.vx, mut pts.vy, mut pts.vz,
+                               v, old, walls, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
+                               cfg.residual_advection, (g.ny - 4).to_f32() * g.h, cfg.floor_drag, cfg.restitution)
+    } else {
+        transport_soa(mut pts.x, mut pts.y, mut pts.z, mut pts.vx, mut pts.vy, mut pts.vz,
+                      v, old, walls, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
+                      cfg.residual_advection, (g.ny - 4).to_f32() * g.h, cfg.floor_drag, cfg.restitution)
+    }
+}
+
+/// Parallel chunked SoA gather bit-identical to serial `soa_gather`.
+priv fn soa_gather_parallel(mut pts: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) needs { std.tasks.Tasks } {
+    let n = pts.len()
+    let chunk = 4096u64
+    let nchunks = (n + chunk - 1) / chunk
+    let ranges = Vec.with_capacity<(u64, u64)>(nchunks)
+    for c in 0..nchunks {
+        let s = c * chunk
+        let e = std.num.min(s + chunk, n)
+        ranges.push((s, e))
+    }
+    let view = pts.view_of()
+    let updated = std.tasks.par_map_dynamic(ranges, 1) { rng =>
+        let (s, e) = rng
+        let batch = soa_slice_copy(view, s, e)
+        soa_gather(mut batch, v, old, walls, g, cfg, dt)
+        batch
+    }
+    for c in 0..nchunks {
+        soa_copy_range_from(mut pts, c * chunk, updated[c])
+    }
 }
 
 /// Initial marker placement within the eight half-cell octants.

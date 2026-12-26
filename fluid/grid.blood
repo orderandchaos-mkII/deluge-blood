@@ -31,21 +31,21 @@ priv fn scatter(mut g: [f32], mut mass: [f32], b: u64, row: u64, slab: u64, u: f
 }
 
 @overflow(wrap)
-priv fn deposit(pts: [Particle], mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, slab: u64, inv: f32) {
+priv fn deposit(pts: Particle.SoA, mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, slab: u64, inv: f32) {
     let row3 = 3 * nx
     let slab3 = 3 * slab
     let half = nx.to_f32() * 0.5
-    let n = pts.len()
-    for a in 0..n {
-        let p = a
-        let x = pts[p].x * inv + half
-        let y = pts[p].y * inv + 2.0
-        let z = pts[p].z * inv + 2.0
+    let v = pts.view_of()
+    let n = v.x.len()
+    for p in 0..n {
+        let x = v.x[p] * inv + half
+        let y = v.y[p] * inv + 2.0
+        let z = v.z[p] * inv + 2.0
         let q = x.to_u64() + nx * y.to_u64() + slab * z.to_u64()
         occupied[q] = 1
-        scatter(mut g, mut mass, 0, row3, slab3, pts[p].vx, x, y - 0.5, z - 0.5)
-        scatter(mut g, mut mass, 1, row3, slab3, pts[p].vy, x - 0.5, y, z - 0.5)
-        scatter(mut g, mut mass, 2, row3, slab3, pts[p].vz, x - 0.5, y - 0.5, z)
+        scatter(mut g, mut mass, 0, row3, slab3, v.vx[p], x, y - 0.5, z - 0.5)
+        scatter(mut g, mut mass, 1, row3, slab3, v.vy[p], x - 0.5, y, z - 0.5)
+        scatter(mut g, mut mass, 2, row3, slab3, v.vz[p], x - 0.5, y - 0.5, z)
     }
 }
 
@@ -91,15 +91,16 @@ priv struct DepositBand {
 /// Parallel Z-slab particle deposition for large marker counts. Deterministic
 /// and bit-identical to serial `deposit` in every cell.
 @overflow(wrap)
-priv fn deposit_parallel(pts: [Particle], mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, nz: u64, slab: u64, inv: f32) needs { std.tasks.Tasks } {
-    let n = pts.len()
+priv fn deposit_parallel(pts: Particle.SoA, mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, nz: u64, slab: u64, inv: f32) needs { std.tasks.Tasks } {
+    let v = pts.view_of()
+    let n = v.x.len()
     if n < 65536 || nz < 12 || std.tasks.Tasks.width() < 2 {
         deposit(pts, mut g, mut mass, mut occupied, nx, slab, inv)
         return
     }
     let counts = Vec.filled<u32>(nz + 1, 0u32)
     for i in 0..n {
-        let iz = (pts[i].z * inv + 2.0).to_u64()
+        let iz = (v.z[i] * inv + 2.0).to_u64()
         let bin = if iz < nz { iz } else { nz - 1 }
         counts[bin + 1] += 1
     }
@@ -107,7 +108,7 @@ priv fn deposit_parallel(pts: [Particle], mut g: [f32], mut mass: [f32], mut occ
     let cursor = counts.clone()
     let order = Vec.filled<u32>(n, 0u32)
     for i in 0..n {
-        let iz = (pts[i].z * inv + 2.0).to_u64()
+        let iz = (v.z[i] * inv + 2.0).to_u64()
         let bin = if iz < nz { iz } else { nz - 1 }
         let slot = cursor[bin].to_u64()
         order[slot] = i.to_u32()
@@ -135,16 +136,16 @@ priv fn deposit_parallel(pts: [Particle], mut g: [f32], mut mass: [f32], mut occ
         let p_hi = counts[k_hi].to_u64()
         for t in p_lo..p_hi {
             let p = order[t].to_u64()
-            let x = pts[p].x * inv + half
-            let y = pts[p].y * inv + 2.0
-            let z = pts[p].z * inv + 2.0
+            let x = v.x[p] * inv + half
+            let y = v.y[p] * inv + 2.0
+            let z = v.z[p] * inv + 2.0
             let iz = z.to_u64()
             if iz >= z0 && iz < z1 {
                 bocc[x.to_u64() + nx * y.to_u64() + (iz - z0) * slab] = 1u8
             }
-            scatter_zband(mut bg, mut bmass, 0, row3, slab3, z0, z1, pts[p].vx, x, y - 0.5, z - 0.5)
-            scatter_zband(mut bg, mut bmass, 1, row3, slab3, z0, z1, pts[p].vy, x - 0.5, y, z - 0.5)
-            scatter_zband(mut bg, mut bmass, 2, row3, slab3, z0, z1, pts[p].vz, x - 0.5, y - 0.5, z)
+            scatter_zband(mut bg, mut bmass, 0, row3, slab3, z0, z1, v.vx[p], x, y - 0.5, z - 0.5)
+            scatter_zband(mut bg, mut bmass, 1, row3, slab3, z0, z1, v.vy[p], x - 0.5, y, z - 0.5)
+            scatter_zband(mut bg, mut bmass, 2, row3, slab3, z0, z1, v.vz[p], x - 0.5, y - 0.5, z)
         }
         DepositBand { z0, z1, g: bg, mass: bmass, occ: bocc }
     }
@@ -369,11 +370,11 @@ priv fn sample_field(g: [f32], b: u64, row: u64, slab: u64, x: f32, y: f32, z: f
 
 @inline(always)
 @overflow(wrap)
-priv fn step_particle(mut pts: [Particle], p: u64, solid: [u8], nx: u64, slab: u64, half: f32, inv: f32, dt: f32, limit: f32, radius: f32, pad: f32, half_x: f32, reach: f32, ceil_z: f32, floor_drag: f32, restitution: [f32; 3], x: f32, y: f32, z: f32, u: f32, v: f32, w: f32) {
+priv fn step_particle_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], p: u64, solid: [u8], nx: u64, slab: u64, half: f32, inv: f32, dt: f32, limit: f32, radius: f32, pad: f32, half_x: f32, reach: f32, ceil_z: f32, floor_drag: f32, restitution: [f32; 3], x: f32, y: f32, z: f32, u: f32, v: f32, w: f32) {
     // Test face crossings in each direction.
-    let tx = pts[p].x + dt * cap(u, -limit, limit)
-    let ty = pts[p].y + dt * cap(v, -limit, limit)
-    let tz = pts[p].z + dt * cap(w, -limit, limit)
+    let tx = px[p] + dt * cap(u, -limit, limit)
+    let ty = py[p] + dt * cap(v, -limit, limit)
+    let tz = pz[p] + dt * cap(w, -limit, limit)
     let ix = x.to_u64()
     let iy = y.to_u64()
     let iz = z.to_u64()
@@ -385,34 +386,34 @@ priv fn step_particle(mut pts: [Particle], p: u64, solid: [u8], nx: u64, slab: u
     let cz = zp.to_u64()
     if cx != ix && solid[cx + nx * iy + slab * iz] == 1 {
         tx = (ix.to_f32() - half + cap(xp - ix.to_f32(), 0.025, 0.975)) / inv
-        pts[p].vx *= -restitution[0]
+        pvx[p] *= -restitution[0]
         cx = ix
     }
     if cy != iy && solid[cx + nx * cy + slab * iz] == 1 {
         ty = (iy.to_f32() - 2.0 + cap(yp - iy.to_f32(), 0.025, 0.975)) / inv
-        pts[p].vy *= -restitution[1]
+        pvy[p] *= -restitution[1]
         cy = iy
     }
     if cz != iz && solid[cx + nx * cy + slab * cz] == 1 {
         tz = (iz.to_f32() - 2.0 + cap(zp - iz.to_f32(), 0.025, 0.975)) / inv
-        pts[p].vz *= -restitution[2]
+        pvz[p] *= -restitution[2]
     }
     if tz < radius {
         tz = radius
-        pts[p].vx *= 1.0 - floor_drag * 0.01282
-        pts[p].vy *= 1.0 - floor_drag * 0.01282
+        pvx[p] *= 1.0 - floor_drag * 0.01282
+        pvy[p] *= 1.0 - floor_drag * 0.01282
     }
-    pts[p].x = cap(tx, -half_x, half_x)
-    pts[p].y = cap(ty, pad, reach - pad)
-    pts[p].z = std.num.min(tz, ceil_z)
+    px[p] = cap(tx, -half_x, half_x)
+    py[p] = cap(ty, pad, reach - pad)
+    pz[p] = std.num.min(tz, ceil_z)
 }
 
 @overflow(wrap)
-priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32, restitution: [f32; 3]) {
+priv fn transport_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32, restitution: [f32; 3]) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
     let slab3 = slab * 3
-    let n = pts.len()
+    let n = px.len()
     let limit = 0.97 / (dt * inv)
     let radius = 0.165 / inv
     let pad = 0.005 / inv
@@ -421,49 +422,48 @@ priv fn transport(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u6
     let ceil_z = (nz - 4).to_f32() / inv - pad
     if blend > 0.0 && old.len() == g.len() {
         for p in 0..n {
-            let x = pts[p].x * inv + half
-            let y = pts[p].y * inv + 2.0
-            let z = pts[p].z * inv + 2.0
+            let x = px[p] * inv + half
+            let y = py[p] * inv + 2.0
+            let z = pz[p] * inv + 2.0
             let u = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
             let v = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
             let w = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
-            let du = pts[p].vx - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
-            let dv = pts[p].vy - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
-            let dw = pts[p].vz - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
-            let free = if floor_drag > 0.0 { cap((pts[p].z * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
+            let du = pvx[p] - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
+            let dv = pvy[p] - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
+            let dw = pvz[p] - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
+            let free = if floor_drag > 0.0 { cap((pz[p] * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
             let mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
-            pts[p].vx = cap(u + mix * du, -limit, limit)
-            pts[p].vy = cap(v + mix * dv, -limit, limit)
-            pts[p].vz = cap(w + mix * dw, -limit, limit)
+            pvx[p] = cap(u + mix * du, -limit, limit)
+            pvy[p] = cap(v + mix * dv, -limit, limit)
+            pvz[p] = cap(w + mix * dw, -limit, limit)
             u += advect * free * mix * du
             v += advect * free * mix * dv
             w += advect * free * mix * dw
-            step_particle(mut pts, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
+            step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
         }
     } else {
         for p in 0..n {
-            let x = pts[p].x * inv + half
-            let y = pts[p].y * inv + 2.0
-            let z = pts[p].z * inv + 2.0
+            let x = px[p] * inv + half
+            let y = py[p] * inv + 2.0
+            let z = pz[p] * inv + 2.0
             let u = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
             let v = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
             let w = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
-            pts[p].vx = cap(u, -limit, limit)
-            pts[p].vy = cap(v, -limit, limit)
-            pts[p].vz = cap(w, -limit, limit)
-            step_particle(mut pts, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
+            pvx[p] = cap(u, -limit, limit)
+            pvy[p] = cap(v, -limit, limit)
+            pvz[p] = cap(w, -limit, limit)
+            step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
         }
     }
 }
 
-// Second-order midpoint (RK2) particle advection. Samples the MAC field at
-// the half-step position to cut rotational dissipation in vortex flows.
+// Second-order midpoint (RK2) particle advection directly over native SoA columns.
 @overflow(wrap)
-priv fn transport_midpoint(mut pts: [Particle], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32, restitution: [f32; 3]) {
+priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, reach: f32, floor_drag: f32, restitution: [f32; 3]) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
     let slab3 = slab * 3
-    let n = pts.len()
+    let n = px.len()
     let limit = 0.97 / (dt * inv)
     let radius = 0.165 / inv
     let pad = 0.005 / inv
@@ -475,9 +475,9 @@ priv fn transport_midpoint(mut pts: [Particle], g: [f32], old: [f32], solid: [u8
     let max_y = (slab / nx - 2).to_f32() - 0.01
     let max_z = (nz - 2).to_f32() - 0.01
     for p in 0..n {
-        let x = pts[p].x * inv + half
-        let y = pts[p].y * inv + 2.0
-        let z = pts[p].z * inv + 2.0
+        let x = px[p] * inv + half
+        let y = py[p] * inv + 2.0
+        let z = pz[p] * inv + 2.0
         let u0 = sample_field(g, 0, row3, slab3, x, y - 0.5, z - 0.5)
         let v0 = sample_field(g, 1, row3, slab3, x - 0.5, y, z - 0.5)
         let w0 = sample_field(g, 2, row3, slab3, x - 0.5, y - 0.5, z)
@@ -487,18 +487,18 @@ priv fn transport_midpoint(mut pts: [Particle], g: [f32], old: [f32], solid: [u8
         let free = 1.0f32
         let mix = 0.0f32
         if use_flip {
-            du = pts[p].vx - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
-            dv = pts[p].vy - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
-            dw = pts[p].vz - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
-            free = if floor_drag > 0.0 { cap((pts[p].z * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
+            du = pvx[p] - sample_field(old, 0, row3, slab3, x, y - 0.5, z - 0.5)
+            dv = pvy[p] - sample_field(old, 1, row3, slab3, x - 0.5, y, z - 0.5)
+            dw = pvz[p] - sample_field(old, 2, row3, slab3, x - 0.5, y - 0.5, z)
+            free = if floor_drag > 0.0 { cap((pz[p] * inv - 2.5) * 0.16, 0.0, 1.0) } else { 1.0f32 }
             mix = cap(blend - floor_drag * (1.0 - free), 0.0, 1.0)
-            pts[p].vx = cap(u0 + mix * du, -limit, limit)
-            pts[p].vy = cap(v0 + mix * dv, -limit, limit)
-            pts[p].vz = cap(w0 + mix * dw, -limit, limit)
+            pvx[p] = cap(u0 + mix * du, -limit, limit)
+            pvy[p] = cap(v0 + mix * dv, -limit, limit)
+            pvz[p] = cap(w0 + mix * dw, -limit, limit)
         } else {
-            pts[p].vx = cap(u0, -limit, limit)
-            pts[p].vy = cap(v0, -limit, limit)
-            pts[p].vz = cap(w0, -limit, limit)
+            pvx[p] = cap(u0, -limit, limit)
+            pvy[p] = cap(v0, -limit, limit)
+            pvz[p] = cap(w0, -limit, limit)
         }
         let mx = cap(x + 0.5 * dt * cap(u0, -limit, limit) * inv, 1.5, max_x)
         let my = cap(y + 0.5 * dt * cap(v0, -limit, limit) * inv, 1.5, max_y)
@@ -506,7 +506,7 @@ priv fn transport_midpoint(mut pts: [Particle], g: [f32], old: [f32], solid: [u8
         let u = sample_field(g, 0, row3, slab3, mx, my - 0.5, mz - 0.5) + advect * free * mix * du
         let v = sample_field(g, 1, row3, slab3, mx - 0.5, my, mz - 0.5) + advect * free * mix * dv
         let w = sample_field(g, 2, row3, slab3, mx - 0.5, my - 0.5, mz) + advect * free * mix * dw
-        step_particle(mut pts, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
+        step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
     }
 }
 

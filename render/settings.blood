@@ -12,6 +12,10 @@ pub struct RenderSettings {
     pub transport: Transport
     pub scatter: Option<ScatterLights>
     pub spray: bool
+    /// Number of SVGF/A-Trous denoising passes applied by `render_parallel` / `render_serial`.
+    pub denoise_passes: u64 = 0
+    /// Color edge-stopping sensitivity for coupled SVGF/A-Trous denoising.
+    pub denoise_sigma: f32 = 0.35
 }
 
 pub fn RenderSettings.new(quality: Quality,width: u64,height: u64) -> RenderSettings {
@@ -21,21 +25,39 @@ pub fn RenderSettings.new(quality: Quality,width: u64,height: u64) -> RenderSett
             surface:deluge.SurfaceOptions { samples_per_cell:1.0,budget:32_000_000 },
             exposure:Exposure { width,height,samples:1 },
             transport:Transport { interfaces:4,cutoff:0.003,reflection_distance:0.0,receiver_distance:0.0 },
-            scatter:.None,spray:false
+            scatter:.None,spray:false,denoise_passes:0,denoise_sigma:0.35
         },
         .Standard => RenderSettings {
             surface:deluge.SurfaceOptions { samples_per_cell:2.0,budget:128_000_000 },
-            exposure:Exposure { width,height,samples:4 },
+            exposure:Exposure { width,height,samples:8,min_samples:4,noise_limit:0.025 },
             transport:Transport {},
-            scatter:.Some(ScatterLights {}),spray:true
+            scatter:.Some(ScatterLights {}),spray:true,denoise_passes:2,denoise_sigma:0.35
         },
         .Final => RenderSettings {
             surface:deluge.SurfaceOptions { samples_per_cell:3.0,budget:512_000_000 },
-            exposure:Exposure { width,height,samples:16 },
+            exposure:Exposure { width,height,samples:24,min_samples:8,noise_limit:0.008 },
             transport:Transport { interfaces:16,cutoff:0.00004 },
-            scatter:.Some(ScatterLights {}),spray:true
+            scatter:.Some(ScatterLights {}),spray:true,denoise_passes:3,denoise_sigma:0.30
         },
     }
+}
+
+/// High-level variance-adaptive parallel render coupled with SVGF A-Trous denoising.
+pub fn RenderSettings.render_parallel(settings: RenderSettings, view: View) -> Vec<f32> needs { std.tasks.Tasks } {
+    if settings.denoise_passes == 0 {
+        return view.expose(settings.exposure)
+    }
+    let aovs = view.expose_aov(settings.exposure)
+    denoise_atrous_svgf(aovs, settings.denoise_passes, settings.denoise_sigma, 32.0, 0.20)
+}
+
+/// Serial counterpart to `RenderSettings.render_parallel` (bit-identical output).
+pub fn RenderSettings.render_serial(settings: RenderSettings, view: View) -> Vec<f32> {
+    if settings.denoise_passes == 0 {
+        return view.expose_serial(settings.exposure)
+    }
+    let aovs = view.expose_aov_serial(settings.exposure)
+    denoise_atrous_svgf(aovs, settings.denoise_passes, settings.denoise_sigma, 32.0, 0.20)
 }
 
 /// Reuse the returned view for multiple exposures, cameras or material colours.

@@ -271,10 +271,14 @@ priv fn append_rigid_faces(mut b: RigidBody, mut sim: Solver) {
     }
     b.end_face = sim.moving.len()
     if b.marked.is_empty() { return }
-    for p in mut sim.particles {
+    for i in 0..sim.particles.len() {
+        let p = sim.particles.at(i)
         if p.x < lo_x || p.x > hi_x || p.y < lo_y || p.y > hi_y || p.z < lo_z || p.z > hi_z { continue }
         let q = g.cell(p.x, p.y, p.z)
-        if sim.solid[q] != 0 { evacuate_rigid(mut p, g, sim.solid, q, b) }
+        if sim.solid[q] != 0 {
+            evacuate_rigid(mut p, g, sim.solid, q, b)
+            sim.particles.put(i, p)
+        }
     }
 }
 

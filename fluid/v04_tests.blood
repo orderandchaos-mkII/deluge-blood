@@ -70,7 +70,8 @@ test "OBJ parse, mesh voxelization, binary PLY export, and CKP1 checkpoints roun
     s2.step(0.01)
     assert s1.particles.len() == s2.particles.len() && s1.tick == s2.tick
     for i in 0..s1.particles.len() {
-        assert s1.particles[i].x == s2.particles[i].x && s1.particles[i].vx == s2.particles[i].vx
+        let p1 = s1.particles.at(i); let p2 = s2.particles.at(i)
+        assert p1.x == p2.x && p1.vx == p2.vx
     }
     // Corrupted checkpoint is rejected cleanly.
     let bad = ckp.clone()
@@ -94,7 +95,8 @@ test "parallel Multigrid and parallel Z-slab deposit match serial step bit-ident
     assert a.particles.len() == b.particles.len()
     assert a.stats.iterations == b.stats.iterations
     for i in 0..a.particles.len() {
-        assert a.particles[i].x == b.particles[i].x && a.particles[i].z == b.particles[i].z
-        assert a.particles[i].vx == b.particles[i].vx && a.particles[i].vz == b.particles[i].vz
+        let pa = a.particles.at(i); let pb = b.particles.at(i)
+        assert pa.x == pb.x && pa.z == pb.z
+        assert pa.vx == pb.vx && pa.vz == pb.vz
     }
 }

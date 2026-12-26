@@ -13,12 +13,14 @@ pub struct Frame {
 /// Full-precision world positions for direct reconstruction or interpolation.
 /// Reuse the caller's storage when rendering successive frames.
 pub fn Solver.positions(s: Solver,mut xyz: Vec<f32>) {
+    let v = s.particles.view_of()
+    let n = v.x.len()
     xyz.clear()
-    xyz.reserve(3*s.particles.len())
-    for p in s.particles {
-        xyz.push(p.x)
-        xyz.push(p.y)
-        xyz.push(p.z)
+    xyz.reserve(3*n)
+    for i in 0..n {
+        xyz.push(v.x[i])
+        xyz.push(v.y[i])
+        xyz.push(v.z[i])
     }
 }
 
@@ -43,10 +45,11 @@ pub fn pack_frame(s: Solver, number: u64) -> Vec<u8> {
     out.push_u32_le(std.f32.to_bits(sx))
     out.push_u32_le(std.f32.to_bits(sy))
     out.push_u32_le(std.f32.to_bits(sz))
-    for p in s.particles {
-        out.push_u16_le((cap((p.x+0.5*dx)/sx,0.0,65535.0)+0.5).to_u16())
-        out.push_u16_le((cap(p.y/sy,0.0,65535.0)+0.5).to_u16())
-        out.push_u16_le((cap(p.z/sz,0.0,65535.0)+0.5).to_u16())
+    let v = s.particles.view_of()
+    for i in 0..v.x.len() {
+        out.push_u16_le((cap((v.x[i]+0.5*dx)/sx,0.0,65535.0)+0.5).to_u16())
+        out.push_u16_le((cap(v.y[i]/sy,0.0,65535.0)+0.5).to_u16())
+        out.push_u16_le((cap(v.z[i]/sz,0.0,65535.0)+0.5).to_u16())
     }
     out
 }
@@ -66,11 +69,12 @@ pub fn pack_frame_zstd_into(s: Solver, number: u64, mut scratch: std.compress.zs
     let sx = dx/65535.0
     let sy = g.h*(g.ny-4).to_f32()/65535.0
     let sz = g.h*(g.nz-4).to_f32()/65535.0
-    let raw = Vec.with_capacity<u8>(6*s.particles.len())
-    for p in s.particles {
-        raw.push_u16_le((cap((p.x+0.5*dx)/sx,0.0,65535.0)+0.5).to_u16())
-        raw.push_u16_le((cap(p.y/sy,0.0,65535.0)+0.5).to_u16())
-        raw.push_u16_le((cap(p.z/sz,0.0,65535.0)+0.5).to_u16())
+    let v = s.particles.view_of()
+    let raw = Vec.with_capacity<u8>(6*v.x.len())
+    for i in 0..v.x.len() {
+        raw.push_u16_le((cap((v.x[i]+0.5*dx)/sx,0.0,65535.0)+0.5).to_u16())
+        raw.push_u16_le((cap(v.y[i]/sy,0.0,65535.0)+0.5).to_u16())
+        raw.push_u16_le((cap(v.z[i]/sz,0.0,65535.0)+0.5).to_u16())
     }
     out.clear()
     out.push_str("DLG2")

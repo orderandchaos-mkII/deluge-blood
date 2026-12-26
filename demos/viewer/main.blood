@@ -156,13 +156,13 @@ pub fn Studio.advance(mut s: Studio, substeps: u64) needs { std.tasks.Tasks } {
 pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.tasks.Tasks } {
     if width == 0 || height == 0 { return }
     if !s.dirty_render && s.frame_w == width && s.frame_h == height { return }
-    let n = s.sim.particles.len()
+    let pv = s.sim.particles.view_of()
+    let n = pv.x.len()
     let xyz = Vec.with_capacity<f32>(3 * n)
     for i in 0..n {
-        let p = s.sim.particles[i]
-        xyz.push(p.x)
-        xyz.push(p.y)
-        xyz.push(p.z)
+        xyz.push(pv.x[i])
+        xyz.push(pv.y[i])
+        xyz.push(pv.z[i])
     }
     let rad = s.azimuth_deg.to_f32() * 0.0174532925
     let (sn, cs) = std.f32.sin_cos(rad)

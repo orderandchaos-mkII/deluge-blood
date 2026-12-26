@@ -6,14 +6,14 @@ priv fn measure_step(mut b: std.perf.Bencher, mode: Transfer) -> u64 {
     let grid = Grid.new(1.0,1.5,1.0,0.0625)
     let s = Solver.new(grid,32768,Options { transfer:mode })
     s.fill(bounds(0.0,0.5,0.5,1.0,1.0,1.0),0.0,0.0,0.0)
-    let input = s.particles.clone()
+    let input = s.particles.clone_all()
     let sum = 0u64
     while b.step() {
-        std.slice.copy_from(mut s.particles,input)
+        s.particles.copy_all_from(input)
         std.slice.fill(mut s.pressure,0.0)
         if mode.is_affine() { std.slice.fill(mut s.gradients,0.0) }
         s.step(0.003)
-        sum = sum.wrapping_add(std.f32.to_bits(s.particles[165].vz).to_u64())
+        sum = sum.wrapping_add(std.f32.to_bits(s.particles.at(165).vz).to_u64())
     }
     sum
 }
@@ -30,10 +30,10 @@ pub fn bench_strain(mut b: std.perf.Bencher) -> u64 {
     let grid = Grid.new(1.0,1.0,1.0,0.0625)
     let s = Solver.new(grid,grid.capacity(0.4),Options { transfer:.Apic,viscosity:0.05,viscosity_model:.Strain,wall_friction:0.5 })
     s.fill(bounds(0.0,0.5,0.25,0.75,0.75,0.5),0.4,-0.2,0.0)
-    let input = s.particles.clone()
+    let input = s.particles.clone_all()
     let sum = 0u64
     while b.step() {
-        std.slice.copy_from(mut s.particles,input)
+        s.particles.copy_all_from(input)
         std.slice.fill(mut s.pressure,0.0)
         std.slice.fill(mut s.gradients,0.0)
         s.step(0.003)

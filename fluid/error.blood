@@ -91,6 +91,7 @@ priv struct OptionsWire {
     restitution: Vec<f32> = []
     seeding: Seeding = .Lattice
     transfer: Transfer = .Flip { fraction: 0.98 }
+    adaptive_apic: bool = false
     advection: Advection = .Euler
     preconditioner: Preconditioner = .Mic
     residual_advection: f32 = 0.0
@@ -114,6 +115,7 @@ pub fn Options.to_json(opt: Options) -> str {
         acceleration: [opt.acceleration[0], opt.acceleration[1], opt.acceleration[2]],
         restitution: [opt.restitution[0], opt.restitution[1], opt.restitution[2]],
         seeding: opt.seeding, transfer: opt.transfer,
+        adaptive_apic: opt.adaptive_apic,
         advection: opt.advection, preconditioner: opt.preconditioner,
         residual_advection: opt.residual_advection, compression: opt.compression,
         vorticity: opt.vorticity,
@@ -137,6 +139,7 @@ pub fn Options.from_json(src: str) -> Options fails { std.json.Bad, Error } {
     let opt = Options {
         gravity: w.gravity, acceleration: acc, restitution: rest,
         seeding: w.seeding, transfer: w.transfer,
+        adaptive_apic: w.adaptive_apic,
         advection: w.advection, preconditioner: w.preconditioner,
         residual_advection: w.residual_advection, compression: w.compression,
         vorticity: w.vorticity,

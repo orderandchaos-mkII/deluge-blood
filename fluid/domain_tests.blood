@@ -56,7 +56,7 @@ test "an unsupported parcel falls at constant acceleration" {
     let sim = Solver.new(g,8,Options {})
     sim.add(0.0,0.5,0.8,0.0,0.0,0.0)
     for k in 0..10u64 { sim.step(0.005) }
-    assert std.f32.abs(sim.particles[0].vz + 9.81*0.05) < 0.00001
+    assert std.f32.abs(sim.particles.at(0).vz + 9.81*0.05) < 0.00001
     assert sim.particles.len() == 1
 }
 
@@ -71,7 +71,7 @@ test "particle cache preserves identity and bounds error by half a quantization 
     assert frame.number == 37
     assert frame.xyz.len() == 6
     for j in 0..6u64 {
-        let p = tank.particles[j/3]
+        let p = tank.particles.at(j/3)
         let axes = [p.x,p.y,p.z]
         assert std.f32.abs(frame.xyz[j]-axes[j%3]) < 0.000012
     }
@@ -107,8 +107,9 @@ test "custom shapes seed a rotating velocity field outside curved obstacles" {
         else { .None }
     }
     assert sim.solid[g.cell(0.0,0.5,0.5)] == 1 && sim.particles.len() > 100
-    for p in sim.particles {
-        assert sim.solid[g.cell(p.x,p.y,p.z)] == 0 && p.vx == 0.5-p.y && p.vy == p.x
+    let pv = sim.particles.view_of()
+    for i in 0..pv.x.len() {
+        assert sim.solid[g.cell(pv.x[i],pv.y[i],pv.z[i])] == 0 && pv.vx[i] == 0.5-pv.y[i] && pv.vy[i] == pv.x[i]
     }
 }
 
@@ -127,11 +128,11 @@ test "stratified markers stay in their octants and reproduce the seed and volume
     let d = seeded_tank(.Stratified { seed:2027,jitter:1.0 })
     assert a.particles.len() == 8*(8*8*8-8)
     assert a.volume() == b.volume() && a.volume() == c.volume() && a.volume() == d.volume()
-    assert a.particles[0].x != b.particles[0].x && b.particles[0].x != d.particles[0].x
+    assert a.particles.at(0).x != b.particles.at(0).x && b.particles.at(0).x != d.particles.at(0).x
     for i in 0..a.particles.len() {
-        let p = a.particles[i]
-        let q = b.particles[i]
-        let r = c.particles[i]
+        let p = a.particles.at(i)
+        let q = b.particles.at(i)
+        let r = c.particles.at(i)
         assert q.x == r.x && q.y == r.y && q.z == r.z
         assert q.vx == q.x && q.vy == q.y && q.vz == q.z
         assert b.solid[b.grid.cell(q.x,q.y,q.z)] == 0

@@ -18,7 +18,8 @@ test "each boundary supplies an inward flux with the correct stagger and sign" {
         sim.clear_boundary()
         source.emit(mut sim,1.0,0.03125)
         assert sim.particles.len() == 16 && sim.imposed.len() == 4
-        for p in sim.particles {
+        for i in 0..sim.particles.len() {
+            let p = sim.particles.at(i)
             let v = [p.vx,p.vy,p.vz]
             assert v[axis] == sign
             let cell = g.cell(p.x,p.y,p.z)
@@ -45,7 +46,7 @@ test "external acceleration and lossless snapshots do not require a renderer or 
     sim.add(0.03,0.53,0.53,0.0,0.0,0.0)
     assert std.f32.abs(sim.step_bound(0.0,0.25)-0.05) < 0.000001
     sim.step(0.01)
-    let p = sim.particles[0]
+    let p = sim.particles.at(0)
     assert std.f32.abs(p.vx-0.03) < 0.000001 && std.f32.abs(p.vy+0.04) < 0.000001
     let first = sim.snapshot()
     let coords = Vec.new<f32>()

@@ -27,7 +27,7 @@ pub struct Gate {
 //
 // Inlet phase is integrated per stratum. Keep fractional particles between
 // substeps so the flow rate stays independent of both dt and resolution.
-pub fn emit(mut pts: Vec<deluge.Particle>, mut phase: [f32], mut flow: [f32], seed: u64, sx: u64, sz: u64, h: f32, t: f32, dt: f32, control: Gate) {
+pub fn emit(mut pts: deluge.Particle.SoA, mut phase: [f32], mut flow: [f32], seed: u64, sx: u64, sz: u64, h: f32, t: f32, dt: f32, control: Gate) {
     let dx = 0.5 * h
     let opening = gate_width(t)
     let a = deluge.advance(71 + seed)

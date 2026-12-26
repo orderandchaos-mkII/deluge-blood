@@ -45,7 +45,7 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
     let np = s.particles.len()
     let p_cell = Vec.filled<u32>(np, 0u32)
     for i in 0..np {
-        let p = s.particles[i]
+        let p = s.particles.at(i)
         let c = g.cell(p.x, p.y, p.z)
         p_cell[i] = c.to_u32()
         if c < n {
@@ -109,7 +109,7 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
                     let ia = bucket[a].to_u64()
                     if dead[ia] != 0u8 { a += 1; continue }
                     // Find closest live partner with matching phase.
-                    let pa = s.particles[ia]
+                    let pa = s.particles.at(ia)
                     let ph_a = if has_phase && ia < s.particle_phase.len() { s.particle_phase[ia] } else { 0u8 }
                     let best_j = hi
                     let best_d2 = 1.0e30f32
@@ -118,18 +118,18 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
                         if dead[ib] != 0u8 { continue }
                         let ph_b = if has_phase && ib < s.particle_phase.len() { s.particle_phase[ib] } else { 0u8 }
                         if ph_b != ph_a { continue }
-                        let pb = s.particles[ib]
+                        let pb = s.particles.at(ib)
                         let dx = pa.x - pb.x; let dy = pa.y - pb.y; let dz = pa.z - pb.z
                         let d2 = dx * dx + dy * dy + dz * dz
                         if d2 < best_d2 { best_d2 = d2; best_j = b }
                     }
                     if best_j < hi {
                         let ib = bucket[best_j].to_u64()
-                        let pb = s.particles[ib]
-                        s.particles[ia] = Particle {
+                        let pb = s.particles.at(ib)
+                        s.particles.put(ia, Particle {
                             x: 0.5 * (pa.x + pb.x), y: 0.5 * (pa.y + pb.y), z: 0.5 * (pa.z + pb.z),
                             vx: 0.5 * (pa.vx + pb.vx), vy: 0.5 * (pa.vy + pb.vy), vz: 0.5 * (pa.vz + pb.vz),
-                        }
+                        })
                         if has_color && ia < s.particle_color.len() && ib < s.particle_color.len() {
                             let ca = s.particle_color[ia]
                             let cb = s.particle_color[ib]
@@ -152,7 +152,7 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
         let write = 0u64
         for i in 0..np {
             if dead[i] != 0u8 { continue }
-            s.particles[write] = s.particles[i]
+            s.particles.put(write, s.particles.at(i))
             if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
             if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
             write += 1
@@ -183,13 +183,13 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
             let oct_mask = 0u8
             let parent_idx = bucket[lo].to_u64()
             if parent_idx >= s.particles.len() { parent_idx = s.particles.len() - 1 }
-            let parent_p = s.particles[parent_idx]
+            let parent_p = s.particles.at(parent_idx)
             let parent_ph = if has_phase && parent_idx < s.particle_phase.len() { s.particle_phase[parent_idx] } else { 0u8 }
             let parent_col = if has_color && parent_idx < s.particle_color.len() { s.particle_color[parent_idx] } else { [0.22f32, 0.58, 0.86] }
             for b in lo..hi {
                 let idx = bucket[b].to_u64()
                 if idx >= s.particles.len() { continue }
-                let pp = s.particles[idx]
+                let pp = s.particles.at(idx)
                 let ob = (if pp.x >= cx { 1u8 } else { 0u8 }) |
                          (if pp.y >= cy { 2u8 } else { 0u8 }) |
                          (if pp.z >= cz { 4u8 } else { 0u8 })

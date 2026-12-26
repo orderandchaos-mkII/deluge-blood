@@ -80,12 +80,12 @@ priv fn deposit_phase_fields(mut s: Solver) {
     let g = s.grid
     let inv = 1.0 / g.h
     let half = g.nx.to_f32() * 0.5
-    let count = std.num.min(s.particles.len(), s.particle_phase.len())
+    let pv = s.particles.view_of()
+    let count = std.num.min(pv.x.len(), s.particle_phase.len())
     for i in 0..count {
-        let p = s.particles[i]
-        let ix = (p.x * inv + half).to_u64()
-        let iy = (p.y * inv + 2.0).to_u64()
-        let iz = (p.z * inv + 2.0).to_u64()
+        let ix = (pv.x[i] * inv + half).to_u64()
+        let iy = (pv.y[i] * inv + 2.0).to_u64()
+        let iz = (pv.z[i] * inv + 2.0).to_u64()
         let cell = ix + g.nx * iy + g.slab * iz
         if cell >= n { continue }
         let pid = s.particle_phase[i].to_u64()
@@ -315,14 +315,14 @@ pub fn Solver.diffuse_color(mut s: Solver, rate: f32, dt: f32) {
     let cnt = Vec.filled<f32>(n, 0.0)
     let inv = 1.0 / g.h
     let half = g.nx.to_f32() * 0.5
-    let np = std.num.min(s.particles.len(), s.particle_color.len())
+    let pv = s.particles.view_of()
+    let np = std.num.min(pv.x.len(), s.particle_color.len())
     for i in 0..np {
         if i < s.particle_phase.len() {
             let pid = s.particle_phase[i].to_u64()
             if pid < s.phases.len() && !s.phases[pid].miscible { continue }
         }
-        let p = s.particles[i]
-        let cell = (p.x * inv + half).to_u64() + g.nx * (p.y * inv + 2.0).to_u64() + g.slab * (p.z * inv + 2.0).to_u64()
+        let cell = (pv.x[i] * inv + half).to_u64() + g.nx * (pv.y[i] * inv + 2.0).to_u64() + g.slab * (pv.z[i] * inv + 2.0).to_u64()
         if cell >= n { continue }
         let c = s.particle_color[i]
         sum_r[cell] += c[0]
@@ -359,8 +359,7 @@ pub fn Solver.diffuse_color(mut s: Solver, rate: f32, dt: f32) {
             let pid = s.particle_phase[i].to_u64()
             if pid < s.phases.len() && !s.phases[pid].miscible { continue }
         }
-        let p = s.particles[i]
-        let cell = (p.x * inv + half).to_u64() + g.nx * (p.y * inv + 2.0).to_u64() + g.slab * (p.z * inv + 2.0).to_u64()
+        let cell = (pv.x[i] * inv + half).to_u64() + g.nx * (pv.y[i] * inv + 2.0).to_u64() + g.slab * (pv.z[i] * inv + 2.0).to_u64()
         if cell >= n || cnt[cell] <= 0.0 { continue }
         let c = s.particle_color[i]
         s.particle_color[i] = [

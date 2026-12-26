@@ -50,7 +50,7 @@ test "angular velocity prescribes both face components and swept markers leave s
     p.omega = 2.0
     p.place(mut water)
     assert water.moving.len() == 4 && water.particles.len() == 1
-    let marker = water.particles[0]
+    let marker = water.particles.at(0)
     assert water.solid[g.cell(marker.x,marker.y,marker.z)] == 0
     for face in water.moving {
         if face.dof%3 == 0 { assert std.f32.abs(face.speed+0.10) < 0.00001 }

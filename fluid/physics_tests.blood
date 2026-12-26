@@ -28,15 +28,18 @@ test "midpoint RK2 advection preserves circular vortex radius better than forwar
         if r2 < 0.09 && z > 0.1 && z < 0.4 { .Some([-(y-0.5)*2.0, x*2.0, 0.0]) } else { .None }
     }
     let r0 = 0.0f64
-    for p in rk2.particles { r0 += std.f32.sqrt(p.x*p.x+(p.y-0.5)*(p.y-0.5)).to_f64() }
+    let rkv = rk2.particles.view_of()
+    for i in 0..rkv.x.len() { r0 += std.f32.sqrt(rkv.x[i]*rkv.x[i]+(rkv.y[i]-0.5)*(rkv.y[i]-0.5)).to_f64() }
     for _ in 0..8u64 {
         euler.step(0.015)
         rk2.step(0.015)
     }
     let re = 0.0f64
     let rm = 0.0f64
-    for p in euler.particles { re += std.f32.sqrt(p.x*p.x+(p.y-0.5)*(p.y-0.5)).to_f64() }
-    for p in rk2.particles { rm += std.f32.sqrt(p.x*p.x+(p.y-0.5)*(p.y-0.5)).to_f64() }
+    let ev = euler.particles.view_of()
+    for i in 0..ev.x.len() { re += std.f32.sqrt(ev.x[i]*ev.x[i]+(ev.y[i]-0.5)*(ev.y[i]-0.5)).to_f64() }
+    let rkv2 = rk2.particles.view_of()
+    for i in 0..rkv2.x.len() { rm += std.f32.sqrt(rkv2.x[i]*rkv2.x[i]+(rkv2.y[i]-0.5)*(rkv2.y[i]-0.5)).to_f64() }
     assert std.f64.abs(rm - r0) <= std.f64.abs(re - r0) + 1.0
     assert rk2.particles.len() == euler.particles.len()
 }
@@ -60,8 +63,10 @@ test "non-Newtonian shear-thinning Carreau and Bingham rheologies modulate dissi
     assert thin.viscous_stats.iterations > 0 && bingham.viscous_stats.iterations > 0
     let e_thin = 0.0f32
     let e_bingham = 0.0f32
-    for p in thin.particles { e_thin += p.vx*p.vx+p.vy*p.vy+p.vz*p.vz }
-    for p in bingham.particles { e_bingham += p.vx*p.vx+p.vy*p.vy+p.vz*p.vz }
+    let tv = thin.particles.view_of()
+    for i in 0..tv.x.len() { e_thin += tv.vx[i]*tv.vx[i]+tv.vy[i]*tv.vy[i]+tv.vz[i]*tv.vz[i] }
+    let bv = bingham.particles.view_of()
+    for i in 0..bv.x.len() { e_bingham += bv.vx[i]*bv.vx[i]+bv.vy[i]*bv.vy[i]+bv.vz[i]*bv.vz[i] }
     assert e_bingham < e_thin
 }
 

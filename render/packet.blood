@@ -1,0 +1,237 @@
+// 4-ray coherent SIMD packet tracing (`Ray4` via 128-bit `std.simd.f32x4`)
+// for BVH scene intersection and hierarchical trilinear Volume culling.
+// Matches 4 scalar ray intersections while accelerating coherent 2x2 pixel quads.
+namespace optics
+
+pub struct Ray4 {
+    pub ox: simd<f32, 4>
+    pub oy: simd<f32, 4>
+    pub oz: simd<f32, 4>
+    pub dx: simd<f32, 4>
+    pub dy: simd<f32, 4>
+    pub dz: simd<f32, 4>
+    pub ix: simd<f32, 4>
+    pub iy: simd<f32, 4>
+    pub iz: simd<f32, 4>
+}
+
+/// Pack four scalar rays into a 4-wide SoA SIMD ray packet.
+@inline(always)
+pub fn Ray4.from_rays(r0: Ray, r1: Ray, r2: Ray, r3: Ray) -> Ray4 {
+    Ray4 {
+        ox: std.simd.f32x4.from_array([r0.origin.x, r1.origin.x, r2.origin.x, r3.origin.x]),
+        oy: std.simd.f32x4.from_array([r0.origin.y, r1.origin.y, r2.origin.y, r3.origin.y]),
+        oz: std.simd.f32x4.from_array([r0.origin.z, r1.origin.z, r2.origin.z, r3.origin.z]),
+        dx: std.simd.f32x4.from_array([r0.direction.x, r1.direction.x, r2.direction.x, r3.direction.x]),
+        dy: std.simd.f32x4.from_array([r0.direction.y, r1.direction.y, r2.direction.y, r3.direction.y]),
+        dz: std.simd.f32x4.from_array([r0.direction.z, r1.direction.z, r2.direction.z, r3.direction.z]),
+        ix: std.simd.f32x4.from_array([r0.inverse.x, r1.inverse.x, r2.inverse.x, r3.inverse.x]),
+        iy: std.simd.f32x4.from_array([r0.inverse.y, r1.inverse.y, r2.inverse.y, r3.inverse.y]),
+        iz: std.simd.f32x4.from_array([r0.inverse.z, r1.inverse.z, r2.inverse.z, r3.inverse.z]),
+    }
+}
+
+/// Extract scalar `Ray` for lane `k` (`0..4`).
+@inline(always)
+pub fn Ray4.lane_ray(r4: Ray4, k: u64) -> Ray {
+    Ray {
+        origin: v3(std.simd.f32x4.lane(r4.ox, k), std.simd.f32x4.lane(r4.oy, k), std.simd.f32x4.lane(r4.oz, k)),
+        direction: v3(std.simd.f32x4.lane(r4.dx, k), std.simd.f32x4.lane(r4.dy, k), std.simd.f32x4.lane(r4.dz, k)),
+        inverse: v3(std.simd.f32x4.lane(r4.ix, k), std.simd.f32x4.lane(r4.iy, k), std.simd.f32x4.lane(r4.iz, k)),
+    }
+}
+
+/// 4-wide SIMD slab intersection against axis-aligned box `[lo, hi]`.
+/// Returns `(t_enter_4, t_exit_4)`.
+@inline(always)
+pub fn Ray4.interval(r4: Ray4, lo: V3, hi: V3) -> (simd<f32, 4>, simd<f32, 4>) {
+    let ax = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.splat(lo.x), r4.ox), r4.ix)
+    let bx = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.splat(hi.x), r4.ox), r4.ix)
+    let nx = std.simd.f32x4.min(ax, bx)
+    let fx = std.simd.f32x4.max(ax, bx)
+
+    let ay = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.splat(lo.y), r4.oy), r4.iy)
+    let by = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.splat(hi.y), r4.oy), r4.iy)
+    let ny = std.simd.f32x4.min(ay, by)
+    let fy = std.simd.f32x4.max(ay, by)
+
+    let az = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.splat(lo.z), r4.oz), r4.iz)
+    let bz = std.simd.f32x4.mul(std.simd.f32x4.sub(std.simd.f32x4.splat(hi.z), r4.oz), r4.iz)
+    let nz = std.simd.f32x4.min(az, bz)
+    let fz = std.simd.f32x4.max(az, bz)
+
+    let enter = std.simd.f32x4.max(nx, std.simd.f32x4.max(ny, nz))
+    let exit = std.simd.f32x4.min(fx, std.simd.f32x4.min(fy, fz))
+    (enter, exit)
+}
+
+/// Coherent 4-ray SIMD packet BVH traversal. Returns `(ids[4], hit_t[4])`
+/// matching 4 scalar `Bvh.intersect` calls bit-for-bit.
+@overflow(wrap)
+pub fn Bvh.intersect4(bvh: Bvh, objects: [Object], r4: Ray4, limits: [f32; 4]) -> ([u64; 4], [f32; 4]) {
+    if bvh.nodes.is_empty() { return ([0u64, 0, 0, 0], limits) }
+    let best_t = limits
+    let best_id = [0u64, 0, 0, 0]
+    let stack: [u32; 64] = [0u32; 64]
+    let sp = 1u64
+    while sp > 0 {
+        sp -= 1
+        let ni = stack[sp].to_u64()
+        let node = bvh.nodes[ni]
+        let (ea, eb) = r4.interval(node.lo, node.hi)
+        let a = std.simd.f32x4.to_array(ea)
+        let b = std.simd.f32x4.to_array(eb)
+        let any_hit = for lane in 0..4u64 {
+            if b[lane] >= 0.00001 && a[lane] < best_t[lane] && a[lane] <= b[lane] {
+                break true
+            }
+        } else { false }
+        if !any_hit { continue }
+        if node.count > 0 {
+            let start = node.first.to_u64()
+            for k in start..start + node.count.to_u64() {
+                let oi = bvh.order[k].to_u64()
+                let obj = objects[oi]
+                let (oa, ob) = r4.interval(obj.lo, obj.hi)
+                let t0 = std.simd.f32x4.to_array(oa)
+                let t1 = std.simd.f32x4.to_array(ob)
+                for lane in 0..4u64 {
+                    if t0[lane] > 0.00001 && t0[lane] < best_t[lane] && t0[lane] <= t1[lane] {
+                        best_t[lane] = t0[lane]
+                        best_id[lane] = oi + 1
+                    }
+                }
+            }
+        } else {
+            let left = (ni + 1).to_u32()
+            let right = node.first
+            let lnode = bvh.nodes[left.to_u64()]
+            let rnode = bvh.nodes[right.to_u64()]
+            let (la4, lb4) = r4.interval(lnode.lo, lnode.hi)
+            let (ra4, rb4) = r4.interval(rnode.lo, rnode.hi)
+            let la = std.simd.f32x4.to_array(la4); let lb = std.simd.f32x4.to_array(lb4)
+            let ra = std.simd.f32x4.to_array(ra4); let rb = std.simd.f32x4.to_array(rb4)
+            let hit_l = false; let hit_r = false
+            let min_l = 1.0e30f32; let min_r = 1.0e30f32
+            for lane in 0..4u64 {
+                if lb[lane] >= 0.00001 && la[lane] < best_t[lane] && la[lane] <= lb[lane] {
+                    hit_l = true
+                    min_l = std.num.min(min_l, la[lane])
+                }
+                if rb[lane] >= 0.00001 && ra[lane] < best_t[lane] && ra[lane] <= rb[lane] {
+                    hit_r = true
+                    min_r = std.num.min(min_r, ra[lane])
+                }
+            }
+            if hit_l && hit_r {
+                if min_l <= min_r {
+                    if sp + 2 <= 64 { stack[sp] = right; stack[sp + 1] = left; sp += 2 }
+                } else {
+                    if sp + 2 <= 64 { stack[sp] = left; stack[sp + 1] = right; sp += 2 }
+                }
+            } else if hit_l {
+                if sp < 64 { stack[sp] = left; sp += 1 }
+            } else if hit_r {
+                if sp < 64 { stack[sp] = right; sp += 1 }
+            }
+        }
+    }
+    (best_id, best_t)
+}
+
+/// Coherent 4-ray SIMD packet volume intersection.
+/// Performs 4-wide SIMD AABB rejection first, skips empty packets in one shot,
+/// and evaluates exact hierarchical DDA + trilinear cubic roots on active lanes.
+@overflow(wrap)
+pub fn Volume.intersect4(v: Volume, r4: Ray4, near: [f32; 4], far: [f32; 4]) -> [Option<Crossing>; 4] {
+    let out: [Option<Crossing>; 4] = [.None, .None, .None, .None]
+    let (enter4, exit4) = r4.interval(v.lo, v.hi)
+    let near4 = std.simd.f32x4.from_array(near)
+    let far4 = std.simd.f32x4.from_array(far)
+    let t0_4 = std.simd.f32x4.max(enter4, near4)
+    let t1_4 = std.simd.f32x4.min(exit4, far4)
+    let span4 = std.simd.f32x4.sub(t1_4, t0_4)
+    if std.simd.f32x4.reduce_max(span4) <= 0.0 {
+        return out
+    }
+    let spans = std.simd.f32x4.to_array(span4)
+    for lane in 0..4u64 {
+        if spans[lane] > 0.0 {
+            out[lane] = v.intersect(r4.lane_ray(lane), near[lane], far[lane])
+        }
+    }
+    out
+}
+
+/// Coherent 2×2 quad packet camera exposure (primary ray packets use `Ray4`
+/// SIMD culling against BVH and Volume before scalar refraction bounces).
+@overflow(wrap)
+pub fn View.expose_packet_serial(viewer: View, settings: Exposure) -> Vec<f32> {
+    assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
+    let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
+    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
+    let out = Vec.filled<f32>(3 * settings.width * settings.height, 0.0)
+    let cam = viewer.scene.projection.lens
+    let scale = viewer.scene.projection.frame_width / settings.width.to_f32()
+    let dy = viewer.scene.projection.frame_height / settings.height.to_f32()
+    let has_dof = settings.aperture_radius > 0.0
+    if has_dof || settings.samples != 1 || viewer.scene.bvh.is_empty() || !viewer.drops.is_empty() || !viewer.foam.is_empty() || !viewer.scene.instances.is_empty() || !viewer.scene.meshes.is_empty() {
+        draw_rows(viewer, drops, fi, settings, 0, mut out, SolidColour {})
+        return out
+    }
+    // Fast coherent 2×2 quad primary ray packet pass for pinhole 1-spp preview / GI rays.
+    let w = settings.width
+    let h = settings.height
+    let eps = 0.0017 * viewer.volume.field.dx
+    let far_clip = viewer.scene.far_clip
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            if x + 1 < w && y + 1 < h {
+                let coords = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
+                let rays: [Ray; 4] = [ray(ZERO, ONE), ray(ZERO, ONE), ray(ZERO, ONE), ray(ZERO, ONE)]
+                let states: [u64; 4] = [0u64, 0, 0, 0]
+                for k in 0..4u64 {
+                    let (px, py) = coords[k]
+                    let idx = py * w + px
+                    let st = deluge.advance(1 + settings.seed + 1097 * idx + 37 * idx % 189761)
+                    st = deluge.advance(deluge.advance(st))
+                    let jx = random(mut st)
+                    let jy = random(mut st)
+                    let rx = std.f32.fract(jx) - 0.5
+                    let ry = std.f32.fract(jy) - 0.5
+                    st = deluge.advance(deluge.advance(st))
+                    let u = ((px.to_f32() + 0.5 + rx * settings.pixel_filter) * scale - cam.cx) / cam.focal
+                    let v = (cam.cy - (py.to_f32() + 0.5 + ry * settings.pixel_filter) * dy) / cam.focal
+                    rays[k] = ray(cam.eye, cam.forward.mad(cam.right, u).mad(cam.up, v).unit())
+                    states[k] = st
+                }
+                let r4 = Ray4.from_rays(rays[0], rays[1], rays[2], rays[3])
+                let (ids, bts) = viewer.scene.bvh.intersect4(viewer.scene.objects, r4, [far_clip, far_clip, far_clip, far_clip])
+                let hits = viewer.volume.intersect4(r4, [eps, eps, eps, eps], bts)
+                for k in 0..4u64 {
+                    let (px, py) = coords[k]
+                    let rgb = if hits[k].is_none() && ids[k] == 0 {
+                        if viewer.scene.sky_map is .Some(map) { map.sample(rays[k].direction) } else { viewer.scene.sky }
+                    } else {
+                        let st = states[k]
+                        radiance_with_foam(viewer, rays[k], .None, fi, mut st, SolidColour {})
+                    }
+                    let o = 3 * (py * w + px)
+                    out[o] = rgb.x * settings.gain
+                    out[o + 1] = rgb.y * settings.gain
+                    out[o + 2] = rgb.z * settings.gain
+                }
+                x += 2
+            } else {
+                let rgb = trace_pixel_with_foam(viewer, drops, fi, settings, cam, scale, dy, false, x, y, SolidColour {})
+                let o = 3 * (y * w + x)
+                out[o] = rgb.x; out[o + 1] = rgb.y; out[o + 2] = rgb.z
+                x += 1
+            }
+        }
+        y += if y + 1 < h { 2 } else { 1 }
+    }
+    out
+}

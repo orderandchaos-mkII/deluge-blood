@@ -102,8 +102,9 @@ pub fn Whitewater.step(mut ww: Whitewater, sim: Solver, dt: f32) {
     // Build fresh occupancy from current markers so Whitewater works even
     // before the first pressure solve or after loading a frame.
     let occ = Vec.filled<u8>(n, 0u8)
-    for p in sim.particles {
-        let c = g.cell(p.x, p.y, p.z)
+    let pv = sim.particles.view_of()
+    for i in 0..pv.x.len() {
+        let c = g.cell(pv.x[i], pv.y[i], pv.z[i])
         if c < n { occ[c] = 1u8 }
     }
     let has_vel = sim.wet > 0 && sim.velocity.len() == 3 * n

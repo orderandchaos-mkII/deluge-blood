@@ -165,10 +165,14 @@ priv fn append_faces(mut body: Pivot,mut sim: Solver) {
     }
     body.end_face = sim.moving.len()
     if body.angle == 0.0 && body.omega == 0.0 { return }
-    for p in mut sim.particles {
+    for i in 0..sim.particles.len() {
+        let p = sim.particles.at(i)
         if p.x < near_x || p.x > far_x || p.y < near_y || p.y > far_y { continue }
         let q = g.cell(p.x,p.y,p.z)
-        if sim.solid[q] != 0 { evacuate(mut p,g,sim.solid,q,body.x,body.y,body.omega) }
+        if sim.solid[q] != 0 {
+            evacuate(mut p,g,sim.solid,q,body.x,body.y,body.omega)
+            sim.particles.put(i, p)
+        }
     }
 }
 

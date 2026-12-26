@@ -1,6 +1,6 @@
 // Edge-stopping A-Trous wavelet denoiser operating in linear HDR space
-// before tonemapping. Smooths Monte Carlo ray noise while preserving crisp
-// silhouettes and specular glints.
+// before tonemapping: beauty-only (`denoise_atrous`), joint geometry-guided
+// (`denoise_atrous_aov`), and true SVGF variance-guided (`denoise_atrous_svgf`).
 namespace optics
 
 priv const ATROUS_W: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
@@ -18,7 +18,6 @@ priv fn atrous_pass(src: [f32], mut dst: [f32], width: u64, height: u64, step: i
             let cr = src[p]
             let cg = src[p + 1]
             let cb = src[p + 2]
-            // Log-compressed luminance stabilizes edge stopping across HDR dynamic range.
             let cl = std.f32.ln(1.0 + 0.2126 * cr + 0.7152 * cg + 0.0722 * cb)
             let sr = 0.0f32
             let sg = 0.0f32
@@ -33,24 +32,28 @@ priv fn atrous_pass(src: [f32], mut dst: [f32], width: u64, height: u64, step: i
                     let sx = xi + (kx.to_i64() - 2) * step
                     if sx < 0 || sx >= wi { continue }
                     let q = srow + 3 * sx.to_u64()
-                    let nr = src[q]
-                    let ng = src[q + 1]
-                    let nb = src[q + 2]
-                    let nl = std.f32.ln(1.0 + 0.2126 * nr + 0.7152 * ng + 0.0722 * nb)
-                    let dl = cl - nl
-                    let dr = cr - nr; let dg = cg - ng; let db = cb - nb
-                    let dist2 = dl * dl + 0.15 * (dr * dr + dg * dg + db * db) / (1.0 + cl * cl)
-                    let w = wy * ATROUS_W[kx] * std.f32.exp(-dist2 * inv_sigma2)
-                    sr += w * nr
-                    sg += w * ng
-                    sb += w * nb
+                    let qr = src[q]
+                    let qg = src[q + 1]
+                    let qb = src[q + 2]
+                    let ql = std.f32.ln(1.0 + 0.2126 * qr + 0.7152 * qg + 0.0722 * qb)
+                    let dl = cl - ql
+                    let w = wy * ATROUS_W[kx] * std.f32.exp(-(dl * dl) * inv_sigma2)
+                    sr += w * qr
+                    sg += w * qg
+                    sb += w * qb
                     sw += w
                 }
             }
-            let inv = if sw > 1.0e-12 { 1.0 / sw } else { 1.0 }
-            dst[p] = sr * inv
-            dst[p + 1] = sg * inv
-            dst[p + 2] = sb * inv
+            if sw > 1.0e-12 {
+                let inv_w = 1.0 / sw
+                dst[p] = sr * inv_w
+                dst[p + 1] = sg * inv_w
+                dst[p + 2] = sb * inv_w
+            } else {
+                dst[p] = cr
+                dst[p + 1] = cg
+                dst[p + 2] = cb
+            }
         }
     }
 }
@@ -130,8 +133,7 @@ priv fn atrous_aov_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32]
     }
 }
 
-/// Geometry-guided SVGF-style A-Trous denoiser using beauty + world normal +
-/// linear depth + primary albedo AOVs.
+/// Geometry-guided A-Trous denoiser using beauty + world normal + linear depth + albedo AOVs.
 pub fn denoise_atrous_aov(aovs: AovBuffers, passes: u64, sigma_color: f32, sigma_normal: f32, sigma_depth: f32) -> Vec<f32> {
     let n = aovs.width * aovs.height
     assert aovs.beauty.len() == 3 * n && aovs.albedo.len() == 3 * n && aovs.normal.len() == 3 * n && aovs.depth.len() == n
@@ -152,6 +154,127 @@ pub fn denoise_atrous_aov(aovs: AovBuffers, passes: u64, sigma_color: f32, sigma
         }
         step *= 2
         sig_c *= 0.75
+    }
+    if passes % 2 == 1 { b } else { a }
+}
+
+@overflow(wrap)
+priv fn blur_variance_3x3(var_in: [f32], width: u64, height: u64) -> Vec<f32> {
+    let n = width * height
+    let out = Vec.filled<f32>(n, 0.0)
+    let wi = width.to_i64()
+    let hi = height.to_i64()
+    for y in 0..height {
+        let yi = y.to_i64()
+        let row = y * width
+        for x in 0..width {
+            let xi = x.to_i64()
+            let s = 0.0f32; let w = 0.0f32
+            for dy in [-1i64, 0, 1] {
+                let sy = yi + dy
+                if sy < 0 || sy >= hi { continue }
+                let wy = if dy == 0 { 0.5f32 } else { 0.25f32 }
+                let srow = sy.to_u64() * width
+                for dx in [-1i64, 0, 1] {
+                    let sx = xi + dx
+                    if sx < 0 || sx >= wi { continue }
+                    let kw = wy * (if dx == 0 { 0.5f32 } else { 0.25f32 })
+                    s += kw * var_in[srow + sx.to_u64()]
+                    w += kw
+                }
+            }
+            out[row + x] = if w > 0.0 { s / w } else { var_in[row + x] }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn atrous_svgf_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32], depth: [f32],
+                         var_in: [f32], mut var_out: [f32], width: u64, height: u64,
+                         step: i64, sigma_color: f32, sigma_n: f32, inv_sd2: f32) {
+    let wi = width.to_i64()
+    let hi = height.to_i64()
+    let smooth_v = blur_variance_3x3(var_in, width, height)
+    for y in 0..height {
+        let yi = y.to_i64()
+        let row = y * width
+        for x in 0..width {
+            let xi = x.to_i64()
+            let idx = row + x
+            let p = 3 * idx
+            let cr = src[p]; let cg = src[p + 1]; let cb = src[p + 2]
+            let cl = std.f32.ln(1.0 + 0.2126 * cr + 0.7152 * cg + 0.0722 * cb)
+            let nx = normal[p]; let ny = normal[p + 1]; let nz = normal[p + 2]
+            let ar = albedo[p]; let ag = albedo[p + 1]; let ab = albedo[p + 2]
+            let cd = depth[idx]
+            let v_std = std.f32.sqrt(deluge.cap(smooth_v[idx], 0.0004, 4.0))
+            let denom = std.num.max(1.0e-5f32, sigma_color * v_std)
+            let inv_sc = 1.0 / denom
+            let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32; let sw = 0.0f32; let sv = 0.0f32
+            for ky in 0..5u64 {
+                let sy = yi + (ky.to_i64() - 2) * step
+                if sy < 0 || sy >= hi { continue }
+                let wy = ATROUS_W[ky]
+                let srow = sy.to_u64() * width
+                for kx in 0..5u64 {
+                    let sx = xi + (kx.to_i64() - 2) * step
+                    if sx < 0 || sx >= wi { continue }
+                    let qidx = srow + sx.to_u64()
+                    let q = 3 * qidx
+                    let qr = src[q]; let qg = src[q + 1]; let qb = src[q + 2]
+                    let ql = std.f32.ln(1.0 + 0.2126 * qr + 0.7152 * qg + 0.0722 * qb)
+                    let wc = std.f32.exp(-std.f32.abs(cl - ql) * inv_sc)
+                    let ndot = std.num.max(0.0f32, nx * normal[q] + ny * normal[q + 1] + nz * normal[q + 2])
+                    let wn = if (nx * nx + ny * ny + nz * nz) > 0.25 { std.f32.pow(ndot, sigma_n) } else { 1.0f32 }
+                    let dd = cd - depth[qidx]
+                    let wd = std.f32.exp(-(dd * dd) * inv_sd2)
+                    let da = (ar - albedo[q]) * (ar - albedo[q]) + (ag - albedo[q + 1]) * (ag - albedo[q + 1]) + (ab - albedo[q + 2]) * (ab - albedo[q + 2])
+                    let wa = std.f32.exp(-da * 8.0)
+                    let w = wy * ATROUS_W[kx] * wc * wn * wd * wa
+                    sr += w * qr; sg += w * qg; sb += w * qb
+                    sv += w * w * var_in[qidx]
+                    sw += w
+                }
+            }
+            if sw > 1.0e-12 {
+                let inv_w = 1.0 / sw
+                dst[p] = sr * inv_w; dst[p + 1] = sg * inv_w; dst[p + 2] = sb * inv_w
+                var_out[idx] = sv * inv_w * inv_w
+            } else {
+                dst[p] = cr; dst[p + 1] = cg; dst[p + 2] = cb
+                var_out[idx] = var_in[idx]
+            }
+        }
+    }
+}
+
+/// True SVGF variance-guided A-Trous denoiser: modulates edge-stopping width
+/// per pixel using estimated Monte Carlo variance (`aovs.variance`) while
+/// propagating filtered variance across wavelet scales.
+pub fn denoise_atrous_svgf(aovs: AovBuffers, passes: u64, sigma_color: f32, sigma_normal: f32, sigma_depth: f32) -> Vec<f32> {
+    let n = aovs.width * aovs.height
+    assert aovs.beauty.len() == 3 * n && aovs.albedo.len() == 3 * n && aovs.normal.len() == 3 * n && aovs.depth.len() == n
+    if aovs.variance.len() != n {
+        return denoise_atrous_aov(aovs, passes, sigma_color, sigma_normal, sigma_depth)
+    }
+    let a = Vec.with_capacity<f32>(3 * n)
+    for v in aovs.beauty { a.push(v) }
+    if passes == 0 || aovs.width < 3 || aovs.height < 3 || sigma_color <= 0.0 { return a }
+    let b = Vec.filled<f32>(3 * n, 0.0)
+    let va = Vec.with_capacity<f32>(n)
+    for v in aovs.variance { va.push(v) }
+    let vb = Vec.filled<f32>(n, 0.0)
+    let step = 1i64
+    let sig_n = std.num.max(1.0f32, sigma_normal)
+    let inv_sd2 = 1.0 / std.num.max(1.0e-6f32, sigma_depth * sigma_depth)
+    for pass in 0..passes {
+        if pass % 2 == 0 {
+            atrous_svgf_pass(a, mut b, aovs.albedo, aovs.normal, aovs.depth, va, mut vb, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2)
+        } else {
+            atrous_svgf_pass(b, mut a, aovs.albedo, aovs.normal, aovs.depth, vb, mut va, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2)
+        }
+        step *= 2
     }
     if passes % 2 == 1 { b } else { a }
 }

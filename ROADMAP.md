@@ -38,11 +38,11 @@ A `v1.0.0` release commits to six hard bars:
 - [x] Arbitrary SDF rigid bodies (beyond box unions: spheres, cylinders, bowls, propellers, CSG, mesh SDFs)
 - [x] Light-traced refractive floor caustics in `optics` + AOV outputs (albedo, normal, depth) + joint AOV-guided denoising
 
-### v0.6.0 — Packet SIMD, Native `Particle.SoA` Storage & Live GPU Backend
-- [ ] Migrate `Solver.particles` storage natively to `Particle.SoA` (zero AoS scatter/gather)
-- [ ] 4-ray coherent SIMD packet tracing (`Ray4` via `f32x4`) in `Volume.intersect` & `Bvh.intersect`
-- [ ] Variance-adaptive default presets coupled with A-Trous denoising
-- [ ] Live Metal / WebGPU backend for `extras/gpu` (real-time interactive preview)
+### v0.6.0 — Packet SIMD, Native `Particle.SoA` Storage & Live GPU Backend *(released 2026-12-26)*
+- [x] Migrate `Solver.particles` storage natively to `Particle.SoA` (zero AoS scatter/gather) + Yao & Zhao (2026) support-adaptive APIC/PIC soft-switch
+- [x] 4-ray coherent SIMD packet tracing (`Ray4` via `f32x4`) in `Volume.intersect4` & `Bvh.intersect4` + `View.expose_packet_serial`
+- [x] Variance-adaptive default presets coupled with SVGF variance-guided A-Trous denoising (`AovBuffers.variance`, `denoise_atrous_svgf`, `RenderSettings.render_parallel`)
+- [x] Live Metal / WebGPU backend for `extras/gpu` (fixed-point atomic WGSL P2G, MSL & WGSL real-time dielectric raymarcher, WebGPU HTML5 preview exporter, and native Apple Silicon Metal harness)
 
 ### v1.0.0 — API Freeze & Long-Term Stability
 - [ ] Audit & consolidate overlapping legacy vs. v0.3+ APIs (remove redundant config paths)

@@ -19,8 +19,8 @@ test "a pooled step is bitwise equivalent for PIC, FLIP and APIC including parti
             provide { std.tasks.PoolTasks } { right.step_parallel(0.003) }
             assert left.stats.final_rms == right.stats.final_rms
             for j in 0..left.particles.len() {
-                let a = left.particles[j]
-                let b = right.particles[j]
+                let a = left.particles.at(j)
+                let b = right.particles.at(j)
                 let l = [a.x,a.y,a.z,a.vx,a.vy,a.vz]
                 let r = [b.x,b.y,b.z,b.vx,b.vy,b.vz]
                 for k in 0..6u64 { assert std.f32.to_bits(l[k]) == std.f32.to_bits(r[k]) }
@@ -70,8 +70,9 @@ test "scoped tasks run independent solvers concurrently with identical results" 
     }
     assert a.stats.final_rms == b.stats.final_rms
     for j in 0..a.particles.len() {
-        assert std.f32.to_bits(a.particles[j].x) == std.f32.to_bits(b.particles[j].x)
-        assert std.f32.to_bits(a.particles[j].z) == std.f32.to_bits(b.particles[j].z)
+        let pa = a.particles.at(j); let pb = b.particles.at(j)
+        assert std.f32.to_bits(pa.x) == std.f32.to_bits(pb.x)
+        assert std.f32.to_bits(pa.z) == std.f32.to_bits(pb.z)
     }
 }
 
@@ -86,11 +87,12 @@ test "parallel grid faces and projection match serial bits on larger grids" {
     provide { std.tasks.PoolTasks } { right.step_parallel(0.003) }
     assert left.stats.final_rms == right.stats.final_rms
     for j in 0..left.particles.len() {
-        assert std.f32.to_bits(left.particles[j].x) == std.f32.to_bits(right.particles[j].x)
-        assert std.f32.to_bits(left.particles[j].y) == std.f32.to_bits(right.particles[j].y)
-        assert std.f32.to_bits(left.particles[j].z) == std.f32.to_bits(right.particles[j].z)
-        assert std.f32.to_bits(left.particles[j].vx) == std.f32.to_bits(right.particles[j].vx)
-        assert std.f32.to_bits(left.particles[j].vy) == std.f32.to_bits(right.particles[j].vy)
-        assert std.f32.to_bits(left.particles[j].vz) == std.f32.to_bits(right.particles[j].vz)
+        let l = left.particles.at(j); let r = right.particles.at(j)
+        assert std.f32.to_bits(l.x) == std.f32.to_bits(r.x)
+        assert std.f32.to_bits(l.y) == std.f32.to_bits(r.y)
+        assert std.f32.to_bits(l.z) == std.f32.to_bits(r.z)
+        assert std.f32.to_bits(l.vx) == std.f32.to_bits(r.vx)
+        assert std.f32.to_bits(l.vy) == std.f32.to_bits(r.vy)
+        assert std.f32.to_bits(l.vz) == std.f32.to_bits(r.vz)
     }
 }

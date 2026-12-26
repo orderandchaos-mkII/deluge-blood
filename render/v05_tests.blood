@@ -126,6 +126,7 @@ test "AOV buffers match serial vs parallel and guide joint A-Trous denoising" {
         albedo: Vec.filled<f32>(16 * 16 * 3, 0.5),
         normal: Vec.filled<f32>(16 * 16 * 3, 0.0),
         depth: Vec.filled<f32>(16 * 16, 1.0),
+        variance: Vec.filled<f32>(16 * 16, 0.12),
     }
     for y in 0..16u64 {
         for x in 0..16u64 {

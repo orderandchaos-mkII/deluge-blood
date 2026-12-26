@@ -1,24 +1,38 @@
 namespace deluge.gpu
 
-test "abi derivers emit Metal, WGSL and HLSL headers from shared Blood GPU structs" {
+test "abi derivers emit Metal, WGSL and HLSL headers and frontier GPU shaders" {
     let msl = metal_shader_header()
     let wgsl = wgsl_shader_header()
     let hlsl = hlsl_shader_header()
-    assert msl.contains("GpuParticle") && msl.contains("GpuVolumeHeader") && msl.contains("GpuLiquid")
-    assert wgsl.contains("struct GpuParticle") && wgsl.contains("struct GpuVolumeHeader")
-    assert hlsl.contains("GpuParticle") && hlsl.contains("GpuLiquid")
+    assert msl.contains("GpuParticle") && msl.contains("GpuVolumeHeader") && msl.contains("GpuLiquid") && msl.contains("GpuCamera")
+    assert wgsl.contains("struct GpuParticle") && wgsl.contains("struct GpuVolumeHeader") && wgsl.contains("struct GpuCamera")
+    assert hlsl.contains("GpuParticle") && hlsl.contains("GpuLiquid") && hlsl.contains("GpuCamera")
+
+    let p2g = wgsl_p2g_fixedpoint_shader()
+    assert p2g.contains("atomic<i32>") && p2g.contains("p2g_scatter")
+    let ray_wgsl = wgsl_raymarch_shader()
+    assert ray_wgsl.contains("raymarch_preview") && ray_wgsl.contains("GpuCamera")
+    let preview_msl = msl_preview_shader()
+    assert preview_msl.contains("kernel void classify_leaf") && preview_msl.contains("kernel void raymarch_preview")
+    let html = export_webgpu_html(320u32, 240u32)
+    assert html.contains("navigator.gpu") && html.contains("raymarch_preview")
 }
 
-test "capability-safe GPU compute dispatch executes cleanly under Gpu.Sim" {
+test "capability-safe GPU classify and raymarch dispatches execute cleanly with zero handle leaks" {
     let f = deluge.Field {
         nx: 8, ny: 8, nz: 8, plane: 64, dx: 0.05,
-        x0: 0.0, y0: 0.0, z0: 0.0, iso: 0.5,
+        x0: -0.2, y0: 0.0, z0: 0.0, iso: 0.5,
         density: Vec.filled<f32>(512, 0.6), support: []
     }
+    let lens = optics.Lens.look_at(optics.v3(0.0, -0.5, 0.3), optics.v3(0.0, 0.2, 0.2), optics.v3(0.0, 0.0, 1.0), 32.0, 16.0, 12.0)
+    let cam = GpuCamera.from_lens(lens, 32u32, 24u32)
     provide { gpu.Gpu.Sim } {
-        let res: Result<gpu.Fence, gpu.Error> = try { Result.Ok(dispatch_classify(f)?) } catch { e => Result.Err(e) }
-        let .Ok(fence) = res else { assert false; return }
-        assert gpu.Gpu.poll_fence(fence)
+        let f1 = dispatch_classify(f)?
+        assert gpu.Gpu.poll_fence(f1)
+        let (f2, rgba_wgsl) = dispatch_raymarch(f, optics.Liquid.water(), cam, .Wgsl)?
+        assert gpu.Gpu.poll_fence(f2) && rgba_wgsl.len() == 32 * 24 * 4
+        let (f3, rgba_msl) = dispatch_raymarch(f, optics.Liquid.emerald(), cam, .Msl)?
+        assert gpu.Gpu.poll_fence(f3) && rgba_msl.len() == 32 * 24 * 4
         assert gpu.SimGpuTape.live_buffers() == 0u64
         assert gpu.SimGpuTape.live_shaders() == 0u64
         assert gpu.SimGpuTape.live_pipelines() == 0u64

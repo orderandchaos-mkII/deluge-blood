@@ -1,0 +1,86 @@
+// Verification suite for v0.6.0 optics upgrades: 4-ray coherent SIMD packet
+// tracing (Ray4, Bvh.intersect4, Volume.intersect4, expose_packet_serial)
+// and variance-adaptive default presets coupled with SVGF denoising.
+namespace optics
+
+test "Ray4 SIMD packet BVH and Volume intersection match scalar rays bit-for-bit" {
+    let g = deluge.Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
+    let sim = deluge.Solver.from_options(g, g.capacity(0.08), deluge.Options.water())?
+    sim.fill(deluge.bounds(0.0, 0.24, 0.18, 0.24, 0.24, 0.24), 0.0, 0.0, 0.0)
+    let frame = sim.snapshot()
+    let settings = RenderSettings.new(.Preview, 32, 24)
+    let lens = Lens.from_look_at(v3(0.45, -0.35, 0.35), v3(0.0, 0.24, 0.16), v3(0.0, 0.0, 1.0), 42.0, 16.0, 12.0)?
+    let proj = Projection { lens, frame_width: 32.0, frame_height: 24.0 }
+    let scene = Environment { projection: proj, sky: v3(0.12, 0.18, 0.28) }
+    scene.objects.push(block(deluge.bounds(0.0, 0.24, -0.02, 2.0, 2.0, 0.04), v3(0.5, 0.5, 0.5)))
+    scene.objects.push(block(deluge.bounds(-0.22, 0.24, 0.16, 0.06, 0.30, 0.30), v3(0.8, 0.2, 0.2)))
+    scene.objects.push(block(deluge.bounds(0.22, 0.24, 0.16, 0.06, 0.30, 0.30), v3(0.2, 0.8, 0.2)))
+    scene.objects.push(block(deluge.bounds(0.0, 0.48, 0.16, 0.50, 0.06, 0.30), v3(0.2, 0.2, 0.8)))
+    scene.build_bvh()
+    let view = settings.prepare_serial(frame.xyz, frame.h, Liquid.water(), scene, [])?
+
+    // Compare 4-ray SIMD packet BVH + Volume hits against scalar across a grid of 2x2 quads.
+    let eps = 0.0017 * view.volume.field.dx
+    for qy in 0..6u64 {
+        for qx in 0..8u64 {
+            let u0 = (qx * 4).to_f32() + 0.5
+            let v0 = (qy * 4).to_f32() + 0.5
+            let r0 = lens.pinhole(u0, v0)
+            let r1 = lens.pinhole(u0 + 1.0, v0)
+            let r2 = lens.pinhole(u0, v0 + 1.0)
+            let r3 = lens.pinhole(u0 + 1.0, v0 + 1.0)
+            let r4 = Ray4.from_rays(r0, r1, r2, r3)
+            let (ids, ts) = view.scene.bvh.intersect4(view.scene.objects, r4, [100.0, 100.0, 100.0, 100.0])
+            let rays = [r0, r1, r2, r3]
+            for k in 0..4u64 {
+                let (sid, st) = view.scene.bvh.intersect(view.scene.objects, rays[k], 100.0)
+                assert ids[k] == sid && std.f32.to_bits(ts[k]) == std.f32.to_bits(st)
+            }
+            let vh4 = view.volume.intersect4(r4, [eps, eps, eps, eps], ts)
+            for k in 0..4u64 {
+                let sv = view.volume.intersect(rays[k], eps, ts[k])
+                assert vh4[k].is_some() == sv.is_some()
+                if vh4[k] is .Some(a) && sv is .Some(b) {
+                    assert std.f32.to_bits(a.t) == std.f32.to_bits(b.t)
+                }
+            }
+        }
+    }
+
+    // Packet exposure matches serial exposure bit-for-bit on pinhole 1-spp BVH scene.
+    let ex = Exposure { width: 32, height: 24, samples: 1 }
+    let ref_px = view.expose_serial(ex)
+    let pkt_px = view.expose_packet_serial(ex)
+    assert pkt_px.len() == ref_px.len()
+    for i in 0..ref_px.len() {
+        assert std.f32.to_bits(pkt_px[i]) == std.f32.to_bits(ref_px[i])
+    }
+}
+
+test "variance-adaptive presets and SVGF variance-guided denoiser work end-to-end" {
+    let std_cfg = RenderSettings.new(.Standard, 32, 24)
+    let fin_cfg = RenderSettings.new(.Final, 32, 24)
+    assert std_cfg.exposure.noise_limit > 0.0 && std_cfg.denoise_passes == 2
+    assert fin_cfg.exposure.noise_limit > 0.0 && fin_cfg.denoise_passes == 3
+
+    let g = deluge.Grid.from_dimensions(0.40, 0.40, 0.40, 0.08)?
+    let sim = deluge.Solver.from_options(g, g.capacity(0.05), deluge.Options.water())?
+    sim.fill(deluge.bounds(0.0, 0.20, 0.16, 0.20, 0.20, 0.20), 0.0, 0.0, 0.0)
+    let frame = sim.snapshot()
+    let lens = Lens.from_look_at(v3(0.4, -0.3, 0.3), v3(0.0, 0.2, 0.14), v3(0.0, 0.0, 1.0), 40.0, 16.0, 12.0)?
+    let proj = Projection { lens, frame_width: 32.0, frame_height: 24.0 }
+    let scene = Environment { projection: proj, sky_map: .Some(SkyMap.studio()) }
+    scene.objects.push(block(deluge.bounds(0.0, 0.2, -0.02, 2.0, 2.0, 0.04), v3(0.4, 0.4, 0.4)))
+    scene.build_bvh()
+    let view = std_cfg.prepare_serial(frame.xyz, frame.h, Liquid.water(), scene, [])?
+
+    let serial = std_cfg.render_serial(view)
+    assert serial.len() == 32 * 24 * 3
+    provide { std.tasks.PoolTasks } {
+        let par = std_cfg.render_parallel(view)
+        assert par.len() == serial.len()
+        for i in 0..serial.len() {
+            assert std.f32.to_bits(par[i]) == std.f32.to_bits(serial[i])
+        }
+    }
+}

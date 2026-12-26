@@ -40,6 +40,8 @@ pub struct Options {
     pub restitution: [f32; 3] = [0.0,0.0,0.0]
     pub seeding: Seeding = .Lattice
     pub transfer: Transfer = .Flip { fraction: 0.98 }
+    /// Support-adaptive APIC/PIC soft-switch (Yao & Zhao, 2026) stabilizing thin sheets & droplets.
+    pub adaptive_apic: bool = false
     pub advection: Advection = .Euler
     pub preconditioner: Preconditioner = .Mic
     pub residual_advection: f32 = 0.0
@@ -68,7 +70,7 @@ pub struct Solver {
     pub tick: u64 = 0
     pub time: f64 = 0.0
     pub wet: u64 = 0
-    pub particles: Vec<Particle>
+    pub particles: Particle.SoA
     pub phases: Vec<Phase> = []
     pub particle_phase: Vec<u8> = []
     pub particle_color: Vec<[f32; 3]> = []
@@ -105,7 +107,7 @@ pub fn Solver.new(grid: Grid, capacity: u64, move config: Options) -> Solver {
     assert config.transfer.blend() >= 0.0 && config.transfer.blend() <= 1.0
     Solver {
         grid, config,
-        particles: Vec.with_capacity<Particle>(capacity),
+        particles: Particle.SoA.with_capacity(capacity),
         gradients: Vec.with_capacity<f32>(if config.transfer.is_affine() { 9*capacity } else { 0 }),
         diffusion: [],
         solid: grid.boundary(), pressure: Vec.filled<f32>(n,0.0),
@@ -170,11 +172,7 @@ pub fn Solver.reset_affine(mut s: Solver) {
 }
 
 pub fn Solver.speed(s: Solver) -> f32 {
-    let peak: f32 = 0.0
-    for p in s.particles {
-        peak = std.num.max(peak,p.vx*p.vx+p.vy*p.vy+p.vz*p.vz)
-    }
-    std.f32.sqrt(peak)
+    s.particles.max_speed()
 }
 
 pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
@@ -211,7 +209,7 @@ priv fn drain_outflows(mut s: Solver) {
     let has_color = !s.particle_color.is_empty()
     let write = 0u64
     for i in 0..s.particles.len() {
-        let p = s.particles[i]
+        let p = s.particles.at(i)
         let drop = for f in s.outflows {
             let hit = match f {
                 .MinX => p.x <= -half_x + eps,
@@ -224,7 +222,7 @@ priv fn drain_outflows(mut s: Solver) {
             if hit { break true }
         } else { false }
         if !drop {
-            s.particles[write] = p
+            s.particles.put(write, p)
             if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
             if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
             write += 1
@@ -339,7 +337,7 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     if s.config.transfer.is_affine() {
         if s.gradients.len() > 9*s.particles.len() { s.gradients.truncate(9*s.particles.len()) }
         while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
-        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
+        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g,s.config.adaptive_apic)
     } else {
         deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
     }
@@ -385,14 +383,8 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
 }
 
-priv fn gather(mut particles: [Particle], v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
-    if cfg.advection is .Midpoint {
-        transport_midpoint(mut particles,v,old,walls,g.nx,g.slab,1.0/g.h,dt,cfg.transfer.blend(),
-                           cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag,cfg.restitution)
-    } else {
-        transport(mut particles,v,old,walls,g.nx,g.slab,1.0/g.h,dt,cfg.transfer.blend(),
-                  cfg.residual_advection,(g.ny-4).to_f32()*g.h,cfg.floor_drag,cfg.restitution)
-    }
+priv fn gather(mut particles: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
+    soa_gather(mut particles, v, old, walls, g, cfg, dt)
 }
 
 /// Narrow-band helper: prune excess particles deeper than `band_cells` inside
@@ -405,7 +397,8 @@ pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) 
     let dist = Vec.filled<u32>(g.size, 0xffffu32)
     let queue = Vec.with_capacity<u32>(g.size / 4)
     let occ = Vec.filled<u8>(g.size, 0u8)
-    for p in s.particles { occ[g.cell(p.x, p.y, p.z)] = 1u8 }
+    let pv = s.particles.view_of()
+    for i in 0..pv.x.len() { occ[g.cell(pv.x[i], pv.y[i], pv.z[i])] = 1u8 }
     for i in g.slab..g.size - g.slab {
         if occ[i] == 0u8 && s.solid[i] == 0u8 {
             dist[i] = 0u32
@@ -433,13 +426,13 @@ pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) 
     let counts = Vec.filled<u32>(g.size, 0u32)
     let write = 0u64
     for i in 0..s.particles.len() {
-        let p = s.particles[i]
+        let p = s.particles.at(i)
         let cell = g.cell(p.x, p.y, p.z)
         if dist[cell].to_u64() > band_cells {
             if counts[cell].to_u64() >= keep_per_cell { continue }
             counts[cell] += 1
         }
-        s.particles[write] = p
+        s.particles.put(write, p)
         if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
         if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
         write += 1
@@ -465,16 +458,15 @@ pub fn Solver.step(mut s: Solver, dt: f32) {
 
 /// A task owns only the particles it advances. All tasks read the same
 /// projected field. A separate barrier protects APIC's gradient sampling.
-priv fn gather_parallel(mut particles: [Particle], v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) needs { std.tasks.Tasks } {
-    std.tasks.par_for_chunks_mut(mut particles,4096) { _,mut batch =>
-        gather(mut batch,v,old,walls,g,cfg,dt)
-    }
+priv fn gather_parallel(mut particles: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) needs { std.tasks.Tasks } {
+    soa_gather_parallel(mut particles, v, old, walls, g, cfg, dt)
 }
 
-priv fn gradients_parallel(points: [Particle], v: [f32], mut c: [f32], g: Grid) needs { std.tasks.Tasks } {
+priv fn gradients_parallel(points: Particle.SoA, v: [f32], mut c: [f32], g: Grid) needs { std.tasks.Tasks } {
+    let view = points.view_of()
     std.tasks.par_for_chunks_mut(mut c,9*4096) { i,mut part =>
         let start = i*4096
-        affine_gradients(points[start..start+part.len()/9],v,mut part,g)
+        affine_gradients_range(view,start,part.len()/9,v,mut part,g)
     }
 }
 
@@ -509,7 +501,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     if s.config.transfer.is_affine() {
         if s.gradients.len() > 9*s.particles.len() { s.gradients.truncate(9*s.particles.len()) }
         while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
-        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g)
+        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g,s.config.adaptive_apic)
     } else {
         deposit_parallel(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.nz,g.slab,1.0/g.h)
     }

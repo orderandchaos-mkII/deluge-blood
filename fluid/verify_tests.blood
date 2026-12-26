@@ -45,7 +45,7 @@ test "verify property: DLG1 and DLG2 zstd codecs round-trip within half quantiza
         }
         let tol = 1.0 / 65535.0
         for p_i in 0..count {
-            let p = sim.particles[p_i]
+            let p = sim.particles.at(p_i)
             if std.f32.abs(a.xyz[3 * p_i] - p.x) > tol { return false }
             if std.f32.abs(a.xyz[3 * p_i + 1] - p.y) > tol { return false }
             if std.f32.abs(a.xyz[3 * p_i + 2] - p.z) > tol { return false }

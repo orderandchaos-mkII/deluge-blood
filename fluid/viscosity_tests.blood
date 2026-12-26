@@ -53,7 +53,8 @@ test "stiff viscosity keeps the advection bound and dissipates shear" {
         for _ in 0..4u64 { sim.step(0.01) }
         assert sim.volume() == volume
         let energy = 0.0f32
-        for p in sim.particles { energy += p.vx*p.vx+p.vy*p.vy+p.vz*p.vz }
+        let pv = sim.particles.view_of()
+        for i in 0..pv.x.len() { energy += pv.vx[i]*pv.vx[i]+pv.vy[i]*pv.vy[i]+pv.vz[i]*pv.vz[i] }
         assert energy > 0.0 && std.f32.is_finite(energy)
         if nu < 0.1 {
             assert sim.viscous_stats.iterations == 0

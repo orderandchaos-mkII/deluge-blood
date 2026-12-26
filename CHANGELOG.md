@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.0 (2026-12-26)
+- **Native `Particle.SoA` & frontier APIC (`fluid/particle.blood`, `fluid/grid.blood`, `fluid/affine.blood`)**: Migrated `Solver.particles` natively to Blood's `@derive(std.SoA)` `Particle.SoA` with contiguous column slices, `f32x4` SIMD `Particle.SoA.max_speed()`, zero-allocation warmed `@budget` serial transport, bit-identical parallel chunk gather, and optional Yao & Zhao (2026) support-adaptive APIC/PIC soft-switch (`Options.adaptive_apic`).
+- **4-ray SIMD packet tracing (`render/packet.blood`)**: Added `Ray4` (`simd<f32, 4>`), `Ray4.interval`, coherent `Bvh.intersect4`, `Volume.intersect4`, and `View.expose_packet_serial` (verified bit-identical to scalar rays).
+- **SVGF variance-guided denoising & adaptive presets (`render/aov.blood`, `render/denoise.blood`, `render/settings.blood`)**: Added per-pixel Welford Monte Carlo variance AOV (`AovBuffers.variance`), true SVGF variance-guided `denoise_atrous_svgf`, variance-adaptive `Quality.Standard` / `Quality.Final` presets coupled with denoising, and `RenderSettings.render_parallel` / `render_serial`.
+- **Live Metal & WebGPU backend (`extras/gpu/`)**: Added `GpuCamera`, frontier fixed-point `atomic<i32>` WebGPU P2G shader (`wgsl_p2g_fixedpoint_shader`), complete MSL & WGSL real-time dielectric raymarcher (`msl_preview_shader`, `wgsl_raymarch_shader`), WebGPU-compliant staging readback `dispatch_raymarch`, interactive HTML5 WebGPU exporter (`export_webgpu_html`), and native Apple Silicon Metal harness (`extras/gpu/metal_host.m`).
+
 ## v0.5.0 (2026-12-26)
 - **Multi-phase physics (`fluid/phase.blood`)**: Added per-particle phase tags (`Phase`, `Solver.add_phase`, `add_phased`, `fill_phase`, `seed_phase`), variable-density symmetric pressure projection (`rhs_multiphase` / `solve_pressure_multiphase` / `project_multiphase`) for buoyancy/Rayleigh-Taylor overturning, per-cell phase viscosity in the coupled strain solver, miscible vs. immiscible RGB color diffusion (`Solver.diffuse_color`), and backwards-compatible `CKP2` multi-phase checkpoints.
 - **Narrow-band adaptive reseeding (`fluid/reseed.blood`)**: Added `Solver.reseed(ReseedOptions)` to split sparse stretched sheets in the free-surface narrow band and merge over-dense pockets while conserving local momentum and phase identity.

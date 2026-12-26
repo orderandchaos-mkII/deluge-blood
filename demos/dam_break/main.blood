@@ -25,13 +25,14 @@ priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
     let bins = Vec.filled<u32>(g.ny,0)
     // Integrate the smooth column over one cell behind the back wall.
     // Record the furthest centre AND a more robust cross-section estimate.
-    for p in s.particles {
-        let x = p.x
-        let y = p.y
-        let z = p.z
-        let u = p.vx
-        let v = p.vy
-        let w = p.vz
+    let pv = s.particles.view_of()
+    for i in 0..pv.x.len() {
+        let x = pv.x[i]
+        let y = pv.y[i]
+        let z = pv.z[i]
+        let u = pv.vx[i]
+        let v = pv.vy[i]
+        let w = pv.vz[i]
         assert std.f32.is_finite(x+y+z+u+v+w)
         assert s.solid[g.cell(x,y,z)] == 0
         ymax = std.num.max(ymax,y)
