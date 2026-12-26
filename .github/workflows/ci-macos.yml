@@ -1,0 +1,71 @@
+name: CI (macOS arm64)
+
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_TARGET: "macos-arm64"
+  BLOOD_SHA256: "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4"
+
+jobs:
+  verify:
+    name: Verify (macOS arm64)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ env.BLOOD_VERSION }}-${{ env.BLOOD_TARGET }}-${{ env.BLOOD_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          archive="blood-${BLOOD_VERSION}-${BLOOD_TARGET}.tar.gz"
+          url="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$tmp/$archive"
+          actual=$(shasum -a 256 "$tmp/$archive" | awk '{print tolower($1)}')
+          if [ "$actual" != "$BLOOD_SHA256" ]; then
+            echo "SHA-256 mismatch for $archive: got $actual, expected $BLOOD_SHA256" >&2
+            exit 1
+          fi
+          dest="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$dest" "$HOME/.blood/bin"
+          tar -xzf "$tmp/$archive" -C "$dest"
+          chmod +x "$dest/blood"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+
+      - name: Check toolchain versions
+        run: |
+          tools/blood --version
+          clang --version
+
+      - name: Cache Blood dependencies
+        uses: actions/cache@v4
+        with:
+          path: .blood/pkgs
+          key: blood-pkgs-${{ env.BLOOD_TARGET }}-${{ hashFiles('package.lock') }}
+
+      - name: Run full release verification suite
+        run: ./tools/verify-release.sh
