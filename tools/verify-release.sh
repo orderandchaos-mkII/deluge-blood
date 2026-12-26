@@ -46,7 +46,7 @@ sys.path.insert(0, "extras/cabi")
 from deluge import DelugeSolver
 
 sim = DelugeSolver(sys.argv[1], width=0.4, depth=0.4, height=0.4, cell_h=0.08)
-assert sim.abi_version == 0x00040000
+assert sim.abi_version == 0x01000000
 xyz = sim.step(steps=3)
 assert len(xyz) > 0 and len(xyz) % 3 == 0
 ply = sim.extract_ply(xyz, samples_per_cell=1.0)

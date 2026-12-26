@@ -2,6 +2,12 @@
 // Observer effect for zero-overhead simulation telemetry.
 namespace deluge
 
+/// Frozen v1.0.0 SemVer and wire-format constants.
+pub const VERSION: str = "1.0.0"
+pub const FRAME_FORMAT: str = "DLG2"
+pub const WET_FORMAT: str = "WET2"
+pub const CHECKPOINT_FORMAT: str = "CKP2"
+
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
     InvalidGrid

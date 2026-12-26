@@ -72,9 +72,10 @@ pub fn c_types_header() -> str {
     ])
 }
 
+/// Frozen v1.0.0 C11 ABI version (`(major << 16) | (minor << 8) | patch`).
 @export("deluge_abi_version")
 pub fn deluge_abi_version() -> u32 {
-    0x0004_0000u32
+    0x0100_0000u32
 }
 
 priv fn make_options_c(cfg: SimConfigC) -> deluge.Options {

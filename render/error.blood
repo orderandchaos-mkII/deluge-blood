@@ -1,6 +1,9 @@
 // Typed validation errors and ergonomic sampling controls for optics.
 namespace optics
 
+/// Frozen v1.0.0 SemVer constant.
+pub const VERSION: str = "1.0.0"
+
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
     InvalidLens
@@ -108,4 +111,16 @@ pub fn View.expose_serial_checked(viewer: View, settings: Exposure) -> Vec<f32> 
     settings.validate()?
     viewer.validate()?
     viewer.expose_serial(settings)
+}
+
+pub fn View.expose_aov_checked(viewer: View, settings: Exposure) -> AovBuffers needs { std.tasks.Tasks } fails { Error } {
+    settings.validate()?
+    viewer.validate()?
+    viewer.expose_aov(settings)
+}
+
+pub fn View.expose_aov_serial_checked(viewer: View, settings: Exposure) -> AovBuffers fails { Error } {
+    settings.validate()?
+    viewer.validate()?
+    viewer.expose_aov_serial(settings)
 }

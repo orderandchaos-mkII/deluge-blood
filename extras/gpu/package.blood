@@ -1,6 +1,6 @@
 Package {
     name: "deluge.gpu"
-    version: "0.6.0"
+    version: "1.0.0"
     deps: [
         Dep { name: "deluge", caps: [.Scheduler] }
         Dep { name: "optics", caps: [.Scheduler] }

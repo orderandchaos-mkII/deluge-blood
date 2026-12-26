@@ -39,9 +39,9 @@ jobs:
 
       - name: Ensure Clang is installed
         run: |
-          if ! command -v clang >/dev/null 2>&1; then
+          if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang
+            sudo apt-get install -y --no-install-recommends clang lld
           fi
           clang --version
 
@@ -89,3 +89,9 @@ jobs:
 
       - name: Run full release verification suite
         run: ./tools/verify-release.sh
+
+      - name: Verify Wasm32 SIMD128 build
+        if: matrix.blood_target == 'linux-x86_64'
+        run: |
+          tools/blood build deluge.cabi --emit cdylib --target wasm32-unknown-unknown -o .work/deluge.wasm
+          ls -lh .work/deluge.wasm

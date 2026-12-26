@@ -1,0 +1,36 @@
+// Frozen v1.0.0 SemVer & integrated full-pipeline optics verification test.
+namespace optics
+
+test "v1.0.0 optics full pipeline: checked AOVs, caustics, foam, SVGF, AgX 16-bit PNG & HDR PFM" {
+    assert VERSION == "1.0.0"
+
+    let g = deluge.Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
+    let sim = deluge.Solver.from_options(g, g.capacity(0.08), deluge.Options.water())?
+    sim.fill(deluge.bounds(0.0, 0.24, 0.16, 0.24, 0.24, 0.20), 0.0, 0.0, 0.0)
+    let frame = sim.snapshot()
+
+    let cfg = RenderSettings.new(.Standard, 32, 24)
+    cfg.surface.samples_per_cell = 1.5
+    let lens = Lens.from_look_at(v3(0.42, -0.34, 0.36), v3(0.0, 0.24, 0.12), v3(0.0, 0.0, 1.0), 42.0, 16.0, 12.0)?
+    let proj = Projection { lens, frame_width: 32.0, frame_height: 24.0 }
+    let scene = Environment { projection: proj, sky_map: .Some(SkyMap.sunset()) }
+    scene.objects.push(block(deluge.bounds(0.0, 0.24, -0.02, 2.0, 2.0, 0.04), v3(0.45, 0.48, 0.50)))
+    scene.build_bvh()
+
+    let rws = RenderWorkspace.new()
+    provide { std.tasks.PoolTasks } {
+        let view = cfg.prepare_with_workspace(mut rws, frame.xyz, frame.h, Liquid.water(), scene, [])?
+        view.build_caustics_parallel(CausticSettings { photons: 2048, resolution: 48, receiver_z: 0.0 })
+        view.foam.push(deluge.WhitewaterParticle {
+            x: 0.0, y: 0.24, z: 0.26, vx: 0.0, vy: 0.0, vz: 0.0,
+            life: 1.0, max_life: 1.0, radius: 0.02, kind: .Foam,
+        })
+        let aovs = view.expose_aov_checked(cfg.exposure)?
+        let denoised = denoise_atrous_svgf(aovs, cfg.denoise_passes, cfg.denoise_sigma, 32.0, 0.20)
+        let img8 = develop_with_parallel(denoised, 32, 24, .AgX)
+        let img16 = develop_16(denoised, 32, 24, .AgX)
+        let pfm = encode_pfm(denoised, 32, 24)
+        rws.encode_png(img8)
+        assert rws.png_bytes.len() > 64 && img16.png().len() > 64 && pfm.len() > 32 * 24 * 12
+    }
+}

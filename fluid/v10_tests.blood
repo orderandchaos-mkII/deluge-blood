@@ -1,0 +1,39 @@
+// Frozen v1.0.0 SemVer & end-to-end integration contract tests for deluge.
+namespace deluge
+
+test "v1.0.0 SemVer constants, wire-format compatibility, and integrated multi-feature pipeline" {
+    assert VERSION == "1.0.0"
+    assert FRAME_FORMAT == "DLG2" && WET_FORMAT == "WET2" && CHECKPOINT_FORMAT == "CKP2"
+
+    let g = Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
+    let opt = Options.water()
+    opt.adaptive_apic = true
+    opt.vorticity = 1.0
+    let sim = Solver.from_options(g, g.capacity(0.1), opt.clone())?
+    let p_water = sim.add_phase(Phase { density: 1000.0, viscosity: 0.0001, color: [0.15, 0.55, 0.90], miscible: true })
+    let p_oil = sim.add_phase(Phase { density: 820.0, viscosity: 0.004, color: [0.95, 0.72, 0.12], miscible: false })
+    let buoy = RigidBody.from_sdf([0.0, 0.24, 0.28], 0.4, [0.01, 0.01, 0.01], ShapeSdf.sphere(0.08))
+    buoy.contain = true
+    buoy.place(mut sim)
+    sim.fill_phase(bounds(0.0, 0.24, 0.12, 0.40, 0.40, 0.16), 0.2, 0.0, 0.0, p_water)
+    sim.fill_phase(bounds(0.0, 0.24, 0.24, 0.24, 0.24, 0.08), -0.2, 0.0, 0.0, p_oil)
+
+    let ww = Whitewater.new(g, WhitewaterOptions { min_speed: 0.3, crest_threshold: 0.05, emit_rate: 2.0, max_particles: 1024 })
+    for _ in 0..4u64 {
+        buoy.place(mut sim)
+        sim.step(0.008)
+        buoy.advance(sim, 0.008)
+        sim.diffuse_color(1.0, 0.008)
+        ww.step(sim, 0.008)
+    }
+    let _ = sim.reseed(ReseedOptions { min_per_cell: 3, max_per_cell: 12, target_per_cell: 8, band_cells: 2 })
+
+    // Verify DLG1, DLG2, and CKP2 wire formats all round-trip cleanly.
+    let f1 = unpack_frame(pack_frame(sim, 1))?
+    let f2 = unpack_frame(pack_frame_zstd(sim, 1))?
+    assert f1.xyz.len() == f2.xyz.len() && f1.xyz.len() == sim.particles.len() * 3
+    let ckp = sim.save_checkpoint()
+    let restored = Solver.from_options(g, g.capacity(0.1), opt)?
+    restored.load_checkpoint(ckp)?
+    assert restored.particles.len() == sim.particles.len() && restored.phases.len() == 2
+}

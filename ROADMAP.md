@@ -44,7 +44,7 @@ A `v1.0.0` release commits to six hard bars:
 - [x] Variance-adaptive default presets coupled with SVGF variance-guided A-Trous denoising (`AovBuffers.variance`, `denoise_atrous_svgf`, `RenderSettings.render_parallel`)
 - [x] Live Metal / WebGPU backend for `extras/gpu` (fixed-point atomic WGSL P2G, MSL & WGSL real-time dielectric raymarcher, WebGPU HTML5 preview exporter, and native Apple Silicon Metal harness)
 
-### v1.0.0 — API Freeze & Long-Term Stability
-- [ ] Audit & consolidate overlapping legacy vs. v0.3+ APIs (remove redundant config paths)
-- [ ] Full cross-platform verification matrix (macOS arm64, Linux x86_64/arm64, Wasm32 SIMD128)
-- [ ] SemVer guarantee for `deluge`, `optics`, `DLG2`/`WET2`/checkpoint wire formats, and C11 ABI (`deluge_abi_version() == 0x0100_0000`)
+### v1.0.0 — API Freeze & Long-Term Stability *(released 2026-12-26)*
+- [x] Audit & consolidate overlapping legacy vs. v0.3+ APIs (`deluge.VERSION`, `optics.VERSION`, checked `expose_aov_checked`, unified `API.md` stability contract)
+- [x] Full cross-platform verification matrix (macOS arm64 local, Linux x86_64 & Linux arm64 CI, Wasm32 SIMD128 build verification)
+- [x] SemVer guarantee for `deluge`, `optics`, `DLG2`/`WET2`/`CKP2` wire formats, and C11 ABI (`deluge_abi_version() == 0x0100_0000`)

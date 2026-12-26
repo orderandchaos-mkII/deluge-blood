@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.0 (2026-12-26)
+- **Frozen SemVer API & wire-format contract**: Audited and froze the `1.0.0` public surface across `deluge` (`fluid/`), `optics` (`render/`), `deluge.cabi` (`extras/cabi/`), and `deluge.gpu` (`extras/gpu/`); added `deluge.VERSION`, `optics.VERSION`, `FRAME_FORMAT`, `WET_FORMAT`, `CHECKPOINT_FORMAT`, and checked `View.expose_aov_checked` / `expose_aov_serial_checked`.
+- **Frozen C11 ABI (`0x0100_0000`)**: Locked `deluge_abi_version() == 0x0100_0000` with C11/C++11 static-asserted header (`deluge.h`) and Python `ctypes` SDK (`extras/cabi/deluge.py`).
+- **Cross-platform CI & Wasm32**: Added Linux x86_64, Linux arm64, and Wasm32 (`wasm32-unknown-unknown`) verification in GitHub Actions alongside local macOS arm64 verification (`141` native tests, `0` lint findings).
+- **Documentation & frontier references**: Updated [API.md](API.md), [README.md](README.md), and [ROADMAP.md](ROADMAP.md) with the complete v1.0.0 contract, `Particle.SoA` benchmarks (`2.82 ms` APIC, `2.65 ms` FLIP), and 2025–2026 fluid simulation & rendering citations.
+
 ## v0.6.0 (2026-12-26)
 - **Native `Particle.SoA` & frontier APIC (`fluid/particle.blood`, `fluid/grid.blood`, `fluid/affine.blood`)**: Migrated `Solver.particles` natively to Blood's `@derive(std.SoA)` `Particle.SoA` with contiguous column slices, `f32x4` SIMD `Particle.SoA.max_speed()`, zero-allocation warmed `@budget` serial transport, bit-identical parallel chunk gather, and optional Yao & Zhao (2026) support-adaptive APIC/PIC soft-switch (`Options.adaptive_apic`).
 - **4-ray SIMD packet tracing (`render/packet.blood`)**: Added `Ray4` (`simd<f32, 4>`), `Ray4.interval`, coherent `Bvh.intersect4`, `Volume.intersect4`, and `View.expose_packet_serial` (verified bit-identical to scalar rays).

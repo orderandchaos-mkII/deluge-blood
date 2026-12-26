@@ -1,7 +1,7 @@
 namespace deluge.cabi
 
 test "C ABI exports stateful checkpoints, PLY extraction, denoised render, and C11 headers" {
-    assert deluge_abi_version() == 0x0004_0000u32
+    assert deluge_abi_version() == 0x0100_0000u32
     let hdr = c_types_header()
     assert hdr.contains("DELUGE_CABI_TYPES_H") && hdr.contains("SimConfigC") && hdr.contains("BoxC") && hdr.contains("RenderConfigC")
     let cfg = SimConfigC {
