@@ -65,19 +65,29 @@ pub fn RenderSettings.render_serial(settings: RenderSettings, view: View) -> Vec
 pub fn RenderSettings.prepare(settings: RenderSettings,xyz: [f32],spacing: f32,liquid: Liquid,
                               move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
                               needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
-    let field = deluge.reconstruct_parallel(xyz,spacing,settings.surface)?
-    let volume = Volume.new_parallel(field)
-    let light = if settings.scatter is .Some(lights) { Irradiance.new_parallel(volume.field,lights) } else { Irradiance {} }
-    let beads = if settings.spray { drops } else { Vec.new<deluge.Droplet>() }
-    View { volume,scene,liquid,light,drops:beads,transport:settings.transport }
+    settings.prepare_weighted(xyz,[],spacing,liquid,move scene,move drops)?
+}
+
+pub fn RenderSettings.prepare_weighted(settings: RenderSettings,xyz: [f32],weights: [f32],spacing: f32,liquid: Liquid,
+                                       move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
+                                       needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let ws = deluge.SurfaceWorkspace.new()
+    settings.prepare_weighted_into(mut ws,xyz,weights,spacing,liquid,move scene,move drops)?
 }
 
 /// Like `prepare`, reusing a caller-owned `deluge.SurfaceWorkspace` across frames.
 pub fn RenderSettings.prepare_into(settings: RenderSettings,mut ws: deluge.SurfaceWorkspace,xyz: [f32],spacing: f32,
                                    liquid: Liquid,move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
                                    needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
-    let field = deluge.Field { nx:0, ny:0, nz:0, plane:0, dx:0.0, x0:0.0, y0:0.0, z0:0.0, iso:0.0, density:[], support:[] }
-    ws.reconstruct_parallel_into(xyz,spacing,settings.surface,mut field)?
+    settings.prepare_weighted_into(mut ws,xyz,[],spacing,liquid,move scene,move drops)?
+}
+
+/// Use the solver's relative volumes for both kernel fitting and splatting.
+pub fn RenderSettings.prepare_weighted_into(settings: RenderSettings,mut ws: deluge.SurfaceWorkspace,xyz: [f32],weights: [f32],
+                                            spacing: f32,liquid: Liquid,move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
+                                            needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let field = deluge.Field.empty()
+    ws.reconstruct_weighted_parallel_into(xyz,weights,spacing,settings.surface,mut field)?
     let volume = Volume.new_parallel(field)
     let light = if settings.scatter is .Some(lights) { Irradiance.new_parallel(volume.field,lights) } else { Irradiance {} }
     let beads = if settings.spray { drops } else { Vec.new<deluge.Droplet>() }
@@ -88,7 +98,13 @@ pub fn RenderSettings.prepare_into(settings: RenderSettings,mut ws: deluge.Surfa
 pub fn RenderSettings.prepare_serial(settings: RenderSettings,xyz: [f32],spacing: f32,liquid: Liquid,
                                      move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
                                      fails { deluge.SurfaceError } {
-    let field = deluge.reconstruct(xyz,spacing,settings.surface)?
+    settings.prepare_weighted_serial(xyz,[],spacing,liquid,move scene,move drops)?
+}
+
+pub fn RenderSettings.prepare_weighted_serial(settings: RenderSettings,xyz: [f32],weights: [f32],spacing: f32,liquid: Liquid,
+                                              move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
+                                              fails { deluge.SurfaceError } {
+    let field = deluge.reconstruct_weighted(xyz,weights,spacing,settings.surface)?
     assemble_view(settings,Volume.new(field),liquid,scene,drops)
 }
 

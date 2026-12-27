@@ -94,3 +94,40 @@ test "rewriting prescribed face speed uses one slot per boundary cell" {
     assert sim.imposed.len() == 1 && sim.imposed[0].speed == -1.0
     assert sim.particles.len() == 4
 }
+
+test "open boundaries only drain crossings and keep both guard layers intact" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    for face in [Face.MinX,Face.MaxX,Face.MinY,Face.MaxY,Face.MinZ,Face.MaxZ] {
+        let s = Solver.new(g,0,Options { transfer:.Pic, gravity:0.0 })
+        let (_,cell,sign) = boundary_face(g,face,3,3)
+        let (x,y,z) = g.center(cell)
+        s.add(x,y,z,0.0,0.0,0.0)
+        s.add_outflow(face)
+        s.step(0.01)
+        assert s.particles.len() == 1 && s.speed() == 0.0
+        let (dof,_,_) = boundary_face(g,face,3,3)
+        let vel = [0.0f32,0.0,0.0]
+        vel[dof%3] = -sign
+        s.particles.put(0,Particle { x,y,z,vx:vel[0],vy:vel[1],vz:vel[2] })
+        s.step(0.08)
+        assert s.particles.is_empty()
+        assert s.solid == g.boundary()
+    }
+}
+
+test "open outlet accepts prescribed inflow in a full tank without a sealed pressure mode" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { gravity:0.0, relative_tolerance:1.0e-6, max_iterations:150 })
+    s.fill(bounds(0.0,0.5,0.5,1.0,1.0,1.0),0.0,0.0,0.0)
+    let n = s.particles.len()
+    s.add_outflow(.MaxX)
+    for u in 0..8u64 { for v in 0..8u64 { s.prescribe(.MinX,u,v,0.25) } }
+    s.step(0.01)
+    assert s.stats.sealed_regions == 0 && s.stats.flux_mismatch == 0.0
+    assert s.particles.len() == n
+    let (dof,_,_) = boundary_face(g,.MaxX,2,2)
+    assert std.f32.abs(s.velocity[dof]-0.25) < 0.00001
+    s.clear_outflows()
+    s.step(0.01)
+    assert s.stats.sealed_regions == 1 && s.stats.flux_mismatch > 0.0
+}

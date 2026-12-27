@@ -96,3 +96,85 @@ test "pivots can exchange cells and each receives only its own pressure" {
     assert std.f32.abs(bodies[0].last_impulse-0.90) < 0.00001
     assert bodies[1].last_impulse == 0.0
 }
+
+test "rigid bodies rotate about world omega and conserve world angular momentum in free flight" {
+    let sim = Solver.new(Grid.new(1.0,1.0,1.0,0.125),0,Options {})
+    let b = RigidBody.new([0.0,0.5,0.5],1.0,[1.0,1.0,1.0])
+    b.orientation = Quat { w:0.70710678,x:0.70710678 }
+    b.omega = [0.0,0.0,2.0]
+    b.gravity = 0.0
+    b.advance(sim,0.25)
+    let x = b.orientation.rotate([1.0,0.0,0.0])
+    assert std.f32.abs(x[0]-std.f32.cos(0.5)) < 0.000001
+    assert std.f32.abs(x[1]-std.f32.sin(0.5)) < 0.000001 && std.f32.abs(x[2]) < 0.000001
+
+    b.inertia = [0.2,0.3,0.4]
+    b.orientation = Quat {}
+    b.omega = [1.0,2.0,3.0]
+    let momentum = [0.2f32,0.6,1.2]
+    for _ in 0..1000u64 { b.advance(sim,0.002) }
+    let local = b.orientation.rotate_inv(b.omega)
+    for i in 0..3u64 { local[i] *= b.inertia[i] }
+    let final_l = b.orientation.rotate(local)
+    let twice_energy = 0.0f32
+    for i in 0..3u64 {
+        assert std.f32.abs(final_l[i]-momentum[i]) < 0.0005
+        twice_energy += final_l[i]*b.omega[i]
+    }
+    assert std.f32.abs(twice_energy-5.0) < 0.002
+}
+
+test "integrated hydrostatic force matches displaced liquid for a submerged voxel sphere" {
+    let h = 0.0625f32
+    let dt = 0.002f32
+    for rho in [1000.0f32,650.0] {
+        let g = Grid.new(1.0,1.0,1.0,h)
+        let sim = Solver.new(g,0,Options { max_iterations:200,relative_tolerance:1.0e-6,absolute_tolerance:1.0e-8 })
+        if rho != 1000.0 {
+            let _ = sim.add_phase(Phase { density:rho })
+            let _ = sim.add_phase(Phase { density:1200.0 })
+        }
+        let b = RigidBody.from_sdf([0.0,0.5,0.375],1.0,[0.01,0.01,0.01],ShapeSdf.sphere(0.18))
+        b.place(mut sim)
+        sim.fill(bounds(0.0,0.5,0.375,1.0,1.0,0.75),0.0,0.0,0.0)
+        b.mass = rho*h*h*h*b.marked.len().to_f32()
+        sim.step(dt)
+        b.advance(sim,dt)
+        let expected = b.mass*b.gravity*dt
+        assert std.f32.abs(b.last_impulse[2]/expected-1.0) < 0.001
+        assert std.f32.abs(b.velocity[2]) < 0.00002
+    }
+}
+
+test "initial placement clears a deep marker from a resting pivot and a thick rigid" {
+    let g = Grid.new(1.0,1.0,1.0,1.0/32.0)
+    for pivot in [true,false] {
+        let sim = Solver.new(g,0,Options {})
+        sim.add(0.0,0.5,0.5,0.0,0.0,0.0)
+        if pivot {
+            let b = Pivot.new(0.0,0.5,1.0)
+            b.pieces.push(bounds(0.0,0.5,0.5,0.65,0.65,0.65))
+            b.place(mut sim)
+        } else {
+            let b = RigidBody.new([0.0,0.5,0.5],1.0,[1.0,1.0,1.0])
+            b.pieces.push(bounds(0.0,0.0,0.0,0.65,0.65,0.65))
+            b.place(mut sim)
+        }
+        let p = sim.particles.at(0)
+        assert sim.solid[g.cell(p.x,p.y,p.z)] == 0
+    }
+}
+
+test "a spinning sphere has orientation-independent contact and a vector angular speed cap" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let s = Solver.new(g,0,Options {})
+    let b = RigidBody.from_sdf([0.0,0.5,0.201],1.0,[1.0,1.0,1.0],ShapeSdf.sphere(0.2))
+    b.gravity = 0.0
+    b.omega = [10.0,10.0,10.0]
+    b.contain = true
+    b.max_omega = 2.0
+    b.advance(s,0.01)
+    let w = b.omega
+    assert b.position[2] == 0.201
+    assert std.f32.abs(w[0]*w[0]+w[1]*w[1]+w[2]*w[2]-4.0) < 0.00001
+}

@@ -78,9 +78,13 @@ priv fn prim_bounds(p: SdfPrimitive) -> ([f32; 3], [f32; 3]) {
             let r = radius + thickness
             ([center[0] - r, center[1] - r, center[2] - r], [center[0] + r, center[1] + r, center[2] + thickness])
         },
-        .Propeller { center, radius, thickness, .. } => {
-            let hz = std.num.max(thickness * 2.0, radius * 0.35)
-            ([center[0] - radius, center[1] - radius, center[2] - hz], [center[0] + radius, center[1] + radius, center[2] + hz])
+        .Propeller { center, radius, hub_radius, thickness, pitch, .. } => {
+            let (s,c) = std.f32.sin_cos(pitch)
+            let chord = 0.22*radius
+            let y = std.f32.abs(c)*chord+std.f32.abs(s)*0.5*thickness
+            let hz = std.num.max(thickness*1.5,std.f32.abs(s)*chord+std.f32.abs(c)*0.5*thickness)
+            let r = std.num.max(hub_radius,std.f32.sqrt(radius*radius+y*y))
+            ([center[0] - r, center[1] - r, center[2] - hz], [center[0] + r, center[1] + r, center[2] + hz])
         },
     }
 }
@@ -115,7 +119,7 @@ pub fn eval_primitive(prim: SdfPrimitive, p: [f32; 3]) -> f32 {
             let pax = p[0] - a[0]; let pay = p[1] - a[1]; let paz = p[2] - a[2]
             let bax = b[0] - a[0]; let bay = b[1] - a[1]; let baz = b[2] - a[2]
             let bb = bax * bax + bay * bay + baz * baz
-            let h = if bb > 1.0e-12 { cap((pax * bax + pay * bay + paz * baz) / bb, 0.0, 1.0) } else { 0.0 }
+            let h = if bb > 0.0 { cap((pax * bax + pay * bay + paz * baz) / bb, 0.0, 1.0) } else { 0.0 }
             let dx = pax - bax * h; let dy = pay - bay * h; let dz = paz - baz * h
             std.f32.sqrt(dx * dx + dy * dy + dz * dz) - radius
         },
@@ -225,7 +229,7 @@ pub fn ShapeSdf.eval(sdf: ShapeSdf, p: [f32; 3]) -> f32 {
 
 /// Unit outward surface normal via central finite differences of the SDF.
 pub fn ShapeSdf.normal(sdf: ShapeSdf, p: [f32; 3], eps: f32) -> [f32; 3] {
-    let e = std.num.max(eps, 1.0e-4f32)
+    let e = if eps > 0.0 { eps } else { 1.0e-4f32 }
     let gx = sdf.eval([p[0] + e, p[1], p[2]]) - sdf.eval([p[0] - e, p[1], p[2]])
     let gy = sdf.eval([p[0], p[1] + e, p[2]]) - sdf.eval([p[0], p[1] - e, p[2]])
     let gz = sdf.eval([p[0], p[1], p[2] + e]) - sdf.eval([p[0], p[1], p[2] - e])
@@ -265,10 +269,19 @@ pub fn ShapeSdf.with_term(move sdf: ShapeSdf, op: CsgOp, prim: SdfPrimitive) -> 
     let (plo, phi) = prim_bounds(prim)
     let lo = sdf.bounds_lo
     let hi = sdf.bounds_hi
-    if !(op is .Subtract) {
+    if sdf.mesh_sdf is .None && sdf.terms.is_empty() {
+        lo = plo; hi = phi
+    } else if op is .Intersect {
         for a in 0..3u64 {
-            lo[a] = std.num.min(lo[a], plo[a])
-            hi[a] = std.num.max(hi[a], phi[a])
+            lo[a] = std.num.max(lo[a],plo[a])
+            hi[a] = std.num.max(lo[a],std.num.min(hi[a],phi[a]))
+        }
+    } else if !(op is .Subtract) {
+        // Polynomial smooth-min can extend the zero surface by k/4.
+        let pad = if op is .SmoothUnion { k } { std.num.max(0.0f32,k)*0.25 } else { 0.0f32 }
+        for a in 0..3u64 {
+            lo[a] = std.num.min(lo[a], plo[a])-pad
+            hi[a] = std.num.max(hi[a], phi[a])+pad
         }
     }
     sdf.terms.push(SdfTerm { op, prim })
@@ -322,6 +335,7 @@ pub fn ShapeSdf.from_mesh(mesh: Mesh, dx: f32) -> ShapeSdf fails { Error } {
     if !(dx > 0.0 && std.f32.is_finite(dx)) {
         fail Error { kind: .InvalidOptions, field: "dx", detail: "SDF cell spacing must be finite and > 0" }
     }
+    mesh.validate()?
     if mesh.positions.len() < 9 || mesh.indices.len() < 3 {
         fail Error { kind: .InvalidBody, field: "mesh", detail: "mesh must contain at least one triangle" }
     }
@@ -334,10 +348,19 @@ pub fn ShapeSdf.from_mesh(mesh: Mesh, dx: f32) -> ShapeSdf fails { Error } {
     }
     let pad = 2.0 * dx
     let glo = [lo[0] - pad, lo[1] - pad, lo[2] - pad]
+    for a in 0..3u64 {
+        let span = (hi[a]-lo[a]+2.0*pad)/dx
+        if !(span >= 0.0 && span < 134217728.0 && std.f32.is_finite(glo[a])) {
+            fail Error { kind:.InvalidOptions,field:"dx",detail:"unrepresentable SDF grid" }
+        }
+    }
     let nx = std.num.max(2u64, std.f32.ceil((hi[0] - lo[0] + 2.0 * pad) / dx).to_u64() + 1)
     let ny = std.num.max(2u64, std.f32.ceil((hi[1] - lo[1] + 2.0 * pad) / dx).to_u64() + 1)
     let nz = std.num.max(2u64, std.f32.ceil((hi[2] - lo[2] + 2.0 * pad) / dx).to_u64() + 1)
     let plane = nx * ny
+    if plane > 134217728u64/nz {
+        fail Error { kind:.InvalidOptions,field:"dx",detail:"SDF exceeds 512 MiB, increase grid spacing" }
+    }
     let values = Vec.filled<f32>(plane * nz, 1.0e6)
     let nt = mesh.indices.len() / 3
     for k in 0..nz {

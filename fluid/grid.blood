@@ -49,112 +49,138 @@ priv fn deposit(pts: Particle.SoA, mut g: [f32], mut mass: [f32], mut occupied: 
     }
 }
 
-@inline(always)
-@overflow(wrap)
-priv fn scatter_zband(mut g: [f32], mut mass: [f32], b: u64, row: u64, slab: u64, z0: u64, z1: u64, u: f32, x: f32, y: f32, z: f32) {
-    let ix = x.to_u64()
-    let iy = y.to_u64()
-    let iz = z.to_u64()
-    let dx = x - ix.to_f32()
-    let dy = y - iy.to_f32()
-    let dz = z - iz.to_f32()
-    let wz = 1.0 - dz
-    for k in 0..2u64 {
-        let kz = iz + k
-        if kz >= z0 && kz < z1 {
-            let wy = 1.0 - dy
-            let base = ix * 3 + iy * row + (kz - z0) * slab + b
-            for j in 0..2u64 {
-                let q = base + row * j
-                let w = wz * wy
-                let r = w * dx
-                let l = w - r
-                mass[q] += l
-                mass[q + 3] += r
-                g[q] += l * u
-                g[q + 3] += r * u
-                wy = dy
-            }
-        }
-        wz = dz
-    }
-}
-
 priv struct DepositBand {
     z0: u64
     z1: u64
     g: Vec<f32>
     mass: Vec<f32>
     occ: Vec<u8>
+    inertia: Vec<f32> = []
+}
+
+priv struct DepositWorkspace {
+    bands: Vec<DepositBand> = []
+    counts: Vec<u64> = []
+    cursor: Vec<u64> = []
+    order: Vec<u32> = []
+}
+
+// Band b owns [floor(b*nz/workers), floor((b+1)*nz/workers)).
+@inline(always)
+@overflow(wrap)
+priv fn deposit_bands(z: f32, nz: u64, workers: u64) -> (u64,u64) {
+    let lo = (z-0.5).to_u64()
+    let hi = z.to_u64()+1
+    (((lo+1)*workers-1)/nz, ((hi+1)*workers-1)/nz)
+}
+
+@overflow(wrap)
+priv fn scatter_band(mut local: DepositBand, grid: Grid, order: [u32], v: Particle.SoA.View, gradients: [f32],
+                     weights: [f32], phases: [Phase], tags: [u8], support: [u8], multiphase: bool, adaptive: bool) {
+    let nx = grid.nx
+    let slab = grid.slab
+    let inv = 1.0/grid.h
+    let row3 = 3*nx
+    let slab3 = 3*slab
+    let half = nx.to_f32()*0.5
+    let z0 = local.z0
+    let z1 = local.z1
+    std.slice.fill(mut local.g,0.0)
+    std.slice.fill(mut local.mass,0.0)
+    std.slice.fill(mut local.occ,0u8)
+    if multiphase {
+        if local.inertia.is_empty() { local.inertia = Vec.filled<f32>((z1-z0)*slab3,0.0) }
+        else { std.slice.fill(mut local.inertia,0.0) }
+    } else { local.inertia.clear() }
+    for id in order {
+        let p = id.to_u64()
+        let x = v.x[p]*inv+half
+        let y = v.y[p]*inv+2.0
+        let z = v.z[p]*inv+2.0
+        let iz = z.to_u64()
+        let cell = x.to_u64()+nx*y.to_u64()+iz*slab
+        if iz >= z0 && iz < z1 { local.occ[cell-z0*slab] = 1u8 }
+        let alpha = if adaptive { support[cell].to_f32()*0.25 } else { 1.0f32 }
+        let volume = if weights.is_empty() { 1.0f32 } else { weights[p] }
+        let rho = if multiphase { cap(phases[tags[p].to_u64()].density/phases[0].density,0.05,20.0) } else { 1.0f32 }
+        affine_scatter(mut local.g,mut local.mass,mut local.inertia,volume,rho,gradients,9*p,0,row3,slab3,z0,z1,v.vx[p],alpha,x,y-0.5,z-0.5)
+        affine_scatter(mut local.g,mut local.mass,mut local.inertia,volume,rho,gradients,9*p+3,1,row3,slab3,z0,z1,v.vy[p],alpha,x-0.5,y,z-0.5)
+        affine_scatter(mut local.g,mut local.mass,mut local.inertia,volume,rho,gradients,9*p+6,2,row3,slab3,z0,z1,v.vz[p],alpha,x-0.5,y-0.5,z)
+    }
 }
 
 /// Parallel Z-slab particle deposition for large marker counts. Deterministic
 /// and bit-identical to serial `deposit` in every cell.
 @overflow(wrap)
-priv fn deposit_parallel(pts: Particle.SoA, mut g: [f32], mut mass: [f32], mut occupied: [u8], nx: u64, nz: u64, slab: u64, inv: f32) needs { std.tasks.Tasks } {
-    let v = pts.view_of()
-    let n = v.x.len()
+priv fn deposit_parallel(mut s: Solver) needs { std.tasks.Tasks } {
+    let grid = s.grid
+    let nx = grid.nx
+    let nz = grid.nz
+    let slab = grid.slab
+    let inv = 1.0/grid.h
+    let n = s.particles.len()
+    let multiphase = s.is_multiphase()
+    let adaptive = s.config.transfer.is_affine() && s.config.adaptive_apic
     if n < 65536 || nz < 12 || std.tasks.Tasks.width() < 2 {
-        deposit(pts, mut g, mut mass, mut occupied, nx, slab, inv)
+        if s.config.transfer.is_affine() || multiphase || !s.particle_weights.is_empty() {
+            deposit_weighted(mut s)
+        } else {
+            deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,nx,slab,inv)
+        }
         return
     }
-    let counts = Vec.filled<u32>(nz + 1, 0u32)
-    for i in 0..n {
-        let iz = (v.z[i] * inv + 2.0).to_u64()
-        let bin = if iz < nz { iz } else { nz - 1 }
-        counts[bin + 1] += 1
-    }
-    for k in 0..nz { counts[k + 1] += counts[k] }
-    let cursor = counts.clone()
-    let order = Vec.filled<u32>(n, 0u32)
-    for i in 0..n {
-        let iz = (v.z[i] * inv + 2.0).to_u64()
-        let bin = if iz < nz { iz } else { nz - 1 }
-        let slot = cursor[bin].to_u64()
-        order[slot] = i.to_u32()
-        cursor[bin] += 1
-    }
+    prepare_scatter(mut s)
+    let v = s.particles.view_of()
+    // A marker touches at most three z planes. Assign it to every
+    // intersected output band in source order. Sorting by particle z would
+    // reorder contributions to shared faces after the first advection.
     let workers = std.num.min(std.tasks.Tasks.width() * 2, nz / 3)
-    let ranges = Vec.with_capacity<(u64, u64)>(workers)
-    for w in 0..workers {
-        let z0 = (w * nz) / workers
-        let z1 = ((w + 1) * nz) / workers
-        if z1 > z0 { ranges.push((z0, z1)) }
-    }
-    let row3 = 3 * nx
-    let slab3 = 3 * slab
-    let half = nx.to_f32() * 0.5
-    let bands = std.tasks.par_map_dynamic(ranges, 1) { rng =>
-        let (z0, z1) = rng
-        let depth = z1 - z0
-        let bg = Vec.filled<f32>(depth * slab3, 0.0)
-        let bmass = Vec.filled<f32>(depth * slab3, 0.0)
-        let bocc = Vec.filled<u8>(depth * slab, 0u8)
-        let k_lo = if z0 > 0 { z0 - 1 } else { 0u64 }
-        let k_hi = if z1 + 1 < nz { z1 + 2 } else { nz }
-        let p_lo = counts[k_lo].to_u64()
-        let p_hi = counts[k_hi].to_u64()
-        for t in p_lo..p_hi {
-            let p = order[t].to_u64()
-            let x = v.x[p] * inv + half
-            let y = v.y[p] * inv + 2.0
-            let z = v.z[p] * inv + 2.0
-            let iz = z.to_u64()
-            if iz >= z0 && iz < z1 {
-                bocc[x.to_u64() + nx * y.to_u64() + (iz - z0) * slab] = 1u8
-            }
-            scatter_zband(mut bg, mut bmass, 0, row3, slab3, z0, z1, v.vx[p], x, y - 0.5, z - 0.5)
-            scatter_zband(mut bg, mut bmass, 1, row3, slab3, z0, z1, v.vy[p], x - 0.5, y, z - 0.5)
-            scatter_zband(mut bg, mut bmass, 2, row3, slab3, z0, z1, v.vz[p], x - 0.5, y - 0.5, z)
+    if s.deposit.bands.len() != workers {
+        s.deposit.counts = Vec.filled<u64>(workers+1,0)
+        s.deposit.cursor = Vec.filled<u64>(workers+1,0)
+        s.deposit.bands.clear()
+        for b in 0..workers {
+            let z0 = b*nz/workers
+            let z1 = (b+1)*nz/workers
+            let cells = (z1-z0)*slab
+            s.deposit.bands.push(DepositBand { z0,z1,g:Vec.filled<f32>(3*cells,0.0),
+                mass:Vec.filled<f32>(3*cells,0.0),occ:Vec.filled<u8>(cells,0) })
         }
-        DepositBand { z0, z1, g: bg, mass: bmass, occ: bocc }
+    } else { std.slice.fill(mut s.deposit.counts,0u64) }
+    for i in 0..n {
+        let (first,last) = deposit_bands(v.z[i]*inv + 2.0,nz,workers)
+        for b in first..=last { s.deposit.counts[b+1] += 1 }
     }
-    for b in bands {
-        let off = b.z0 * slab
-        let len = (b.z1 - b.z0) * slab
-        std.slice.copy_from(mut g[3 * off..3 * (off + len)], b.g)
-        std.slice.copy_from(mut mass[3 * off..3 * (off + len)], b.mass)
-        std.slice.copy_from(mut occupied[off..off + len], b.occ)
+    for b in 0..workers { s.deposit.counts[b+1] += s.deposit.counts[b] }
+    let counts = s.deposit.counts.view_of()
+    std.slice.copy_from(mut s.deposit.cursor,counts)
+    if s.deposit.order.len() < counts[workers] {
+        // At least three planes per band, so each marker visits at most two.
+        s.deposit.order = Vec.filled<u32>(2*n,0u32)
+    }
+    for i in 0..n {
+        let (first,last) = deposit_bands(v.z[i]*inv + 2.0,nz,workers)
+        for b in first..=last {
+            s.deposit.order[s.deposit.cursor[b]] = i.to_u32()
+            s.deposit.cursor[b] += 1
+        }
+    }
+    let order = s.deposit.order.view_of()
+    let gradients = s.gradients.view_of()
+    let weights = s.particle_weights.view_of()
+    let phases = s.phases.view_of()
+    let tags = s.particle_phase.view_of()
+    let support = s.apic_support.view_of()
+    std.tasks.par_for_chunks_mut(mut s.deposit.bands,1) { rng, mut band =>
+        scatter_band(mut band[0],grid,order[counts[rng]..counts[rng+1]],v,gradients,weights,phases,tags,support,multiphase,adaptive)
+    }
+    for b in s.deposit.bands {
+        let lo = b.z0*slab
+        let hi = b.z1*slab
+        std.slice.copy_from(mut s.velocity[3*lo..3*hi],b.g)
+        std.slice.copy_from(mut s.mass[3*lo..3*hi],b.mass)
+        std.slice.copy_from(mut s.occupied[lo..hi],b.occ)
+        if multiphase { std.slice.copy_from(mut s.face_inertia[3*lo..3*hi],b.inertia) }
     }
 }
 
@@ -397,8 +423,19 @@ priv fn step_particle_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: 
     if cz != iz && solid[cx + nx * cy + slab * cz] == 1 {
         tz = (iz.to_f32() - 2.0 + cap(zp - iz.to_f32(), 0.025, 0.975)) / inv
         pvz[p] *= -restitution[2]
+        cz = iz
     }
-    if tz < radius {
+    // Only open guards can be entered. Leave the trial position outside
+    // until the solver compacts all particle attributes after the gather.
+    if (cx != ix && (cx < 2 || cx >= nx-2)) ||
+       (cy != iy && (cy < 2 || cy >= slab/nx-2)) ||
+       (cz != iz && (cz < 2 || cz >= solid.len()/slab-2)) {
+        px[p] = tx
+        py[p] = ty
+        pz[p] = tz
+        return
+    }
+    if tz < radius && solid[cx+nx*cy+slab] != 0 {
         tz = radius
         pvx[p] *= 1.0 - floor_drag * 0.01282
         pvy[p] *= 1.0 - floor_drag * 0.01282
@@ -507,48 +544,6 @@ priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut 
         let v = sample_field(g, 1, row3, slab3, mx - 0.5, my, mz - 0.5) + advect * free * mix * dv
         let w = sample_field(g, 2, row3, slab3, mx - 0.5, my - 0.5, mz) + advect * free * mix * dw
         step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
-    }
-}
-
-// Ghost-fluid free-surface pressure scaling and CSF curvature surface tension.
-// Estimates cell fill fraction phi in [0,1] from deposited face mass weights.
-@overflow(wrap)
-priv fn apply_surface_terms(mass: [f32], solid: [u8], occupied: [u8], mut stencil: [f32], cells: [u32], g: Grid, dt: f32, ghost: bool, sigma: f32) {
-    let nx = g.nx
-    let slab = g.slab
-    let n = cells.len()
-    if n == 0 { return }
-    let phi = Vec.filled<f32>(g.size, 0.0)
-    for j in 0..n {
-        let i = cells[j].to_u64()
-        let b = 3 * i
-        let sum = mass[b] + mass[b + 3] + mass[b + 1] + mass[b + 3 * nx + 1] + mass[b + 2] + mass[b + 3 * slab + 2]
-        phi[i] = cap(sum / 48.0, 0.0, 1.0)
-    }
-    let strides = [1u64, nx, slab]
-    let scale = sigma * dt / (g.h * g.h)
-    for j in 0..n {
-        let i = cells[j].to_u64()
-        let air_faces = 0u64
-        for d in strides {
-            if solid[i - d] == 0 && occupied[i - d] == 0 { air_faces += 1 }
-            if solid[i + d] == 0 && occupied[i + d] == 0 { air_faces += 1 }
-        }
-        if air_faces == 0 { continue }
-        if ghost {
-            // Sub-cell air interface distance theta in [0.15, 1.0] tightens
-            // the Dirichlet pressure gradient on partially filled surface cells.
-            let theta = cap(phi[i], 0.15, 1.0)
-            let extra = air_faces.to_f32() * (1.0 / theta - 1.0)
-            stencil[2 * j + 1] += extra
-        }
-        if sigma > 0.0 {
-            // Discrete 7-point Laplacian of smoothed fill fraction approximates
-            // negative mean curvature; positive curvature pulls surface inward.
-            let lap = (phi[i - 1] + phi[i + 1] + phi[i - nx] + phi[i + nx] + phi[i - slab] + phi[i + slab]) - 6.0 * phi[i]
-            let kappa = cap(-lap * 0.5, -2.0, 2.0)
-            stencil[2 * j] -= scale * kappa * air_faces.to_f32()
-        }
     }
 }
 

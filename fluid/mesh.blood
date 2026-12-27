@@ -56,22 +56,39 @@ priv fn emit_vertex(mut m: Mesh, px: f32, py: f32, pz: f32, nx: f32, ny: f32, nz
     idx
 }
 
-@inline(always)
-priv fn interp_vertex(mut m: Mesh, pos: [[f32; 3]; 4], norm: [[f32; 3]; 4], val: [f32; 4], a: u64, b: u64) -> u32 {
+// The six tetrahedra use only the seven positive lattice directions.
+// Cache one vertex per canonical edge, plus a slot for exact isovalue
+// endpoints. Two adjacent z planes suffice regardless of volume depth.
+priv struct EdgeCache {
+    vertices: Vec<u32>
+    plane: u64
+}
+
+priv fn interp_vertex(mut m: Mesh, mut cache: EdgeCache, corners: [u64; 4], tet: [u64; 4],
+                      pos: [[f32; 3]; 4], norm: [[f32; 3]; 4], val: [f32; 4], a: u64, b: u64) -> u32 {
     let va = val[a]
     let vb = val[b]
-    let denom = va - vb
-    let t = if std.f32.abs(denom) > 1.0e-12 { cap(va / denom, 0.0, 1.0) } else { 0.5f32 }
+    let start = std.num.min(corners[a],corners[b])
+    let direction = tet[a] ^ tet[b]
+    if va == 0.0 { start = corners[a]; direction = 0 }
+    if vb == 0.0 { start = corners[b]; direction = 0 }
+    let key = 8*(start % (2*cache.plane))+direction
+    let id = cache.vertices[key]
+    if id != 0 { return id-1 }
+    let t = cap(va / (va-vb), 0.0, 1.0)
     let px = std.f32.lerp(pos[a][0], pos[b][0], t)
     let py = std.f32.lerp(pos[a][1], pos[b][1], t)
     let pz = std.f32.lerp(pos[a][2], pos[b][2], t)
     let nx = std.f32.lerp(norm[a][0], norm[b][0], t)
     let ny = std.f32.lerp(norm[a][1], norm[b][1], t)
     let nz = std.f32.lerp(norm[a][2], norm[b][2], t)
-    emit_vertex(mut m, px, py, pz, nx, ny, nz)
+    let vertex = emit_vertex(mut m, px, py, pz, nx, ny, nz)
+    cache.vertices[key] = vertex+1
+    vertex
 }
 
-priv fn emit_oriented_tri(mut m: Mesh, i0: u32, i1: u32, i2: u32) {
+priv fn emit_oriented_tri(mut m: Mesh, outward: [f32; 3], i0: u32, i1: u32, i2: u32) {
+    if i0 == i1 || i1 == i2 || i2 == i0 { return }
     let p0 = i0.to_u64() * 3
     let p1 = i1.to_u64() * 3
     let p2 = i2.to_u64() * 3
@@ -84,10 +101,9 @@ priv fn emit_oriented_tri(mut m: Mesh, i0: u32, i1: u32, i2: u32) {
     let cx = ay * bz - az * by
     let cy = az * bx - ax * bz
     let cz = ax * by - ay * bx
-    let nx = m.normals[p0] + m.normals[p1] + m.normals[p2]
-    let ny = m.normals[p0 + 1] + m.normals[p1 + 1] + m.normals[p2 + 1]
-    let nz = m.normals[p0 + 2] + m.normals[p1 + 2] + m.normals[p2 + 2]
-    if cx * nx + cy * ny + cz * nz >= 0.0 {
+    if cx == 0.0 && cy == 0.0 && cz == 0.0 { return }
+    // Use tetrahedron occupancy, not smoothed shading normals, for winding.
+    if cx*outward[0] + cy*outward[1] + cz*outward[2] >= 0.0 {
         m.indices.push(i0)
         m.indices.push(i1)
         m.indices.push(i2)
@@ -98,7 +114,7 @@ priv fn emit_oriented_tri(mut m: Mesh, i0: u32, i1: u32, i2: u32) {
     }
 }
 
-priv fn polygonize_tet(mut m: Mesh, pos: [[f32; 3]; 4], norm: [[f32; 3]; 4], val: [f32; 4]) {
+priv fn polygonize_tet(mut m: Mesh, mut cache: EdgeCache, corners: [u64; 4], tet: [u64; 4], pos: [[f32; 3]; 4], norm: [[f32; 3]; 4], val: [f32; 4]) {
     let inside = [0u64, 0, 0, 0]
     let outside = [0u64, 0, 0, 0]
     let ni = 0u64
@@ -113,30 +129,33 @@ priv fn polygonize_tet(mut m: Mesh, pos: [[f32; 3]; 4], norm: [[f32; 3]; 4], val
         }
     }
     if ni == 0 || no == 0 { return }
+    let a0 = pos[inside[0]]
+    let b0 = pos[outside[0]]
+    let outward = [b0[0]-a0[0],b0[1]-a0[1],b0[2]-a0[2]]
     if ni == 1 {
         let a = inside[0]
-        let v0 = interp_vertex(mut m, pos, norm, val, a, outside[0])
-        let v1 = interp_vertex(mut m, pos, norm, val, a, outside[1])
-        let v2 = interp_vertex(mut m, pos, norm, val, a, outside[2])
-        emit_oriented_tri(mut m, v0, v1, v2)
+        let v0 = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, a, outside[0])
+        let v1 = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, a, outside[1])
+        let v2 = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, a, outside[2])
+        emit_oriented_tri(mut m, outward, v0, v1, v2)
     } else if no == 1 {
         let a = outside[0]
-        let v0 = interp_vertex(mut m, pos, norm, val, inside[0], a)
-        let v1 = interp_vertex(mut m, pos, norm, val, inside[1], a)
-        let v2 = interp_vertex(mut m, pos, norm, val, inside[2], a)
-        emit_oriented_tri(mut m, v0, v1, v2)
+        let v0 = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, inside[0], a)
+        let v1 = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, inside[1], a)
+        let v2 = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, inside[2], a)
+        emit_oriented_tri(mut m, outward, v0, v1, v2)
     } else {
         // 2 inside, 2 outside -> quad split into 2 triangles.
         let i0 = inside[0]
         let i1 = inside[1]
         let o0 = outside[0]
         let o1 = outside[1]
-        let a = interp_vertex(mut m, pos, norm, val, i0, o0)
-        let b = interp_vertex(mut m, pos, norm, val, i0, o1)
-        let c = interp_vertex(mut m, pos, norm, val, i1, o1)
-        let d = interp_vertex(mut m, pos, norm, val, i1, o0)
-        emit_oriented_tri(mut m, a, b, c)
-        emit_oriented_tri(mut m, a, c, d)
+        let a = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, i0, o0)
+        let b = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, i0, o1)
+        let c = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, i1, o1)
+        let d = interp_vertex(mut m, mut cache, corners, tet, pos, norm, val, i1, o0)
+        emit_oriented_tri(mut m, outward, a, b, c)
+        emit_oriented_tri(mut m, outward, a, c, d)
     }
 }
 
@@ -150,7 +169,10 @@ pub fn extract_mesh(f: Field) -> Mesh {
     let iso = f.iso
     let dx = f.dx
     let d = f.density.view_of()
+    let cache = EdgeCache { vertices:Vec.filled<u32>(16*plane,0),plane }
     for iz in 0..f.nz - 1 {
+        let upper = ((iz+1)%2)*8*plane
+        std.slice.fill(mut cache.vertices.slice_mut(upper,upper+8*plane),0u32)
         let z0 = f.z0 + iz.to_f32() * dx
         for iy in 0..f.ny - 1 {
             let y0 = f.y0 + iy.to_f32() * dx
@@ -182,11 +204,13 @@ pub fn extract_mesh(f: Field) -> Mesh {
                     field_grad(f, ix, iy + 1, iz + 1),
                     field_grad(f, ix + 1, iy + 1, iz + 1),
                 ]
+                let ids = [b,b+1,b+nx,b+nx+1,b+plane,b+plane+1,b+plane+nx,b+plane+nx+1]
                 for tet in TETS {
                     let tp = [cpos[tet[0]], cpos[tet[1]], cpos[tet[2]], cpos[tet[3]]]
                     let tn = [cnorm[tet[0]], cnorm[tet[1]], cnorm[tet[2]], cnorm[tet[3]]]
                     let tv = [vals[tet[0]], vals[tet[1]], vals[tet[2]], vals[tet[3]]]
-                    polygonize_tet(mut m, tp, tn, tv)
+                    let corners = [ids[tet[0]],ids[tet[1]],ids[tet[2]],ids[tet[3]]]
+                    polygonize_tet(mut m,mut cache,corners,tet,tp,tn,tv)
                 }
             }
         }
@@ -203,7 +227,8 @@ pub fn Mesh.to_obj(m: Mesh) -> Vec<u8> {
         let p = 3 * i
         out.push_str("v ${m.positions[p]} ${m.positions[p+1]} ${m.positions[p+2]}\n")
     }
-    for i in 0..nv {
+    let smooth = m.normals.len() == m.positions.len()
+    for i in 0..m.normals.len()/3 {
         let p = 3 * i
         out.push_str("vn ${m.normals[p]} ${m.normals[p+1]} ${m.normals[p+2]}\n")
     }
@@ -212,7 +237,8 @@ pub fn Mesh.to_obj(m: Mesh) -> Vec<u8> {
         let a = m.indices[3 * i].to_u64() + 1
         let b = m.indices[3 * i + 1].to_u64() + 1
         let c = m.indices[3 * i + 2].to_u64() + 1
-        out.push_str("f $a//$a $b//$b $c//$c\n")
+        if smooth { out.push_str("f $a//$a $b//$b $c//$c\n") }
+        else { out.push_str("f $a $b $c\n") }
     }
     out
 }
@@ -272,167 +298,251 @@ priv fn split_ws_bytes(b: [u8]) -> Vec<str> {
     out
 }
 
-priv fn parse_obj_index(tok: str, count: u64) -> Option<u32> {
-    let tb = Vec.with_capacity<u8>(tok.len())
-    tb.push_str(tok)
-    let slash = find_byte_slice(tb, 47u8)
-    let head = if slash is .Some(pos) { std.text.from_utf8_lossy(tb[..pos]) } else { tok.clone() }
-    if head.is_empty() { return .None }
-    let parsed: Option<i64> = try std.num.parse_i64(head)
+priv fn obj_index(tok: str, count: u64) -> u32 fails { Error } {
+    let parsed: Option<i64> = try std.num.parse_i64(tok)
     if parsed is .Some(raw) {
-        if raw > 0 && raw.to_u64() <= count { return .Some((raw - 1).to_u32()) }
-        if raw < 0 {
-            let off = (-raw).to_u64()
-            if off <= count { return .Some((count - off).to_u32()) }
-        }
+        if raw > 0 && raw.to_u64() <= count { return (raw - 1).to_u32() }
+        if raw < 0 && raw >= -count.to_i64() { return (count - (-raw).to_u64()).to_u32() }
     }
-    .None
+    fail Error { kind:.InvalidBody,field:"obj.f",detail:"face index out of bounds" }
 }
 
-/// Parse a Wavefront OBJ string into a triangle `Mesh` (triangulating quads/n-gons
-/// and computing smooth area-weighted vertex normals if absent).
+@derive(Copy)
+priv struct ObjCorner {
+    vertex: u32
+    normal: u32 = 0 // one-based, 0 requests an area-weighted normal
+}
+
+priv fn obj_corner(tok: str, nv: u64, nn: u64) -> ObjCorner fails { Error } {
+    let tb = Vec.with_capacity<u8>(tok.len())
+    tb.push_str(tok)
+    let first = find_byte_slice(tb,47u8) ?? tb.len()
+    let vertex = obj_index(std.text.from_utf8_lossy(tb[..first]),nv)?
+    if first < tb.len() {
+        let tail = tb[first+1..]
+        if find_byte_slice(tail,47u8) is .Some(k) {
+            let normal = obj_index(std.text.from_utf8_lossy(tail[k+1..]),nn)?
+            return ObjCorner { vertex,normal:normal+1 }
+        }
+    }
+    ObjCorner { vertex }
+}
+
+priv fn obj_turn(p: [f32], a: ObjCorner, b: ObjCorner, c: ObjCorner, axis: u64) -> f64 {
+    let i = 3*a.vertex.to_u64()
+    let j = 3*b.vertex.to_u64()
+    let k = 3*c.vertex.to_u64()
+    let u = (axis+1)%3
+    let v = (axis+2)%3
+    let x = p[i+u].to_f64()
+    let y = p[i+v].to_f64()
+    (p[j+u].to_f64()-x)*(p[k+v].to_f64()-y)-(p[j+v].to_f64()-y)*(p[k+u].to_f64()-x)
+}
+
+// Project onto the dominant plane and clip ears for simple concave faces.
+// The common triangle path needs no projection, convex faces use a fan.
+priv fn obj_triangulate(p: [f32], mut face: Vec<ObjCorner>, mut out: Vec<ObjCorner>) fails { Error } {
+    if face.len() < 3 { fail Error { kind:.InvalidBody,field:"obj.f",detail:"face requires at least three vertices" } }
+    if face.len() > 3 {
+        let area = 0.0f64
+        let axis = 0u64
+        for a in 0..3u64 {
+            let sum = 0.0f64
+            for i in 1..face.len()-1 { sum += obj_turn(p,face[0],face[i],face[i+1],a) }
+            if std.f64.abs(sum) > std.f64.abs(area) { area = sum; axis = a }
+        }
+        if area == 0.0 { fail Error { kind:.InvalidBody,field:"obj.f",detail:"degenerate polygon" } }
+        let sign = if area < 0.0 { -1.0f64 } else { 1.0f64 }
+        let n = face.len()
+        let convex = for i in 0..n {
+            if sign*obj_turn(p,face[i],face[(i+1)%n],face[(i+2)%n],axis) <= 0.0 { break false }
+        } else { true }
+        while !convex && face.len() > 3 {
+            let size = face.len()
+            let clipped_ear = for i in 0..size {
+                let left = (i+size-1)%size
+                let right = (i+1)%size
+                let a = face[left]
+                let b = face[i]
+                let c = face[right]
+                if sign*obj_turn(p,a,b,c,axis) <= 0.0 { continue }
+                let clear = for j in 0..size {
+                    if j == i || j == left || j == right { continue }
+                    let q = face[j]
+                    if sign*obj_turn(p,a,b,q,axis) >= 0.0 && sign*obj_turn(p,b,c,q,axis) >= 0.0 &&
+                       sign*obj_turn(p,c,a,q,axis) >= 0.0 { break false }
+                } else { true }
+                if !clear { continue }
+                out.push(a); out.push(b); out.push(c)
+                for j in i..size-1 { face[j] = face[j+1] }
+                face.truncate(size-1)
+                break true
+            } else { false }
+            if !clipped_ear { fail Error { kind:.InvalidBody,field:"obj.f",detail:"cannot triangulate polygon" } }
+        }
+    }
+    for i in 1..face.len()-1 { out.push(face[0]); out.push(face[i]); out.push(face[i+1]) }
+}
+
+// OBJ can index positions and normals independently. Only split vertices
+// at actual normal seams so an indexed smooth mesh round-trips unchanged.
+priv fn obj_finish(mut m: Mesh, normals: [f32], corners: [ObjCorner]) {
+    let refs = Vec.filled<u32>(m.vertex_count(),4294967295u32)
+    let next = Vec.filled<u32>(m.vertex_count(),0)
+    for c in corners {
+        let i = c.vertex.to_u64()
+        while refs[i] != 4294967295u32 && refs[i] != c.normal {
+            if next[i] == 0 {
+                next[i] = m.vertex_count().to_u32()
+                for k in 0..3u64 { let v = m.positions[3*i+k]; m.positions.push(v) }
+                refs.push(c.normal)
+                next.push(0)
+            }
+            i = next[i].to_u64()
+        }
+        refs[i] = c.normal
+        m.indices.push(i.to_u32())
+    }
+    let sums = Vec.filled<f64>(m.positions.len(),0.0)
+    let p = m.positions.view_of()
+    for t in 0..m.triangle_count() {
+        let i = 3*m.indices[3*t].to_u64()
+        let j = 3*m.indices[3*t+1].to_u64()
+        let k = 3*m.indices[3*t+2].to_u64()
+        for a in 0..3u64 {
+            let u = (a+1)%3
+            let v = (a+2)%3
+            let x = p[i+u].to_f64()
+            let y = p[i+v].to_f64()
+            let area = (p[j+u].to_f64()-x)*(p[k+v].to_f64()-y)-(p[j+v].to_f64()-y)*(p[k+u].to_f64()-x)
+            sums[i+a] += area; sums[j+a] += area; sums[k+a] += area
+        }
+    }
+    for i in 0..refs.len() {
+        let n = [sums[3*i],sums[3*i+1],sums[3*i+2]]
+        if refs[i] > 0 && refs[i] != 4294967295u32 {
+            for a in 0..3u64 { n[a] = normals[3*(refs[i].to_u64()-1)+a].to_f64() }
+        }
+        let len = std.f64.sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2])
+        if len > 0.0 {
+            for a in 0..3u64 { m.normals.push((n[a]/len).to_f32()) }
+        } else {
+            m.normals.push(0.0); m.normals.push(0.0); m.normals.push(1.0)
+        }
+    }
+}
+
+/// Read Wavefront OBJ positions, normals and simple planar polygons.
+/// Texture coordinates, groups and material declarations are ignored.
 pub fn parse_obj(src: str) -> Mesh fails { Error } {
     let m = Mesh {}
+    let normals = Vec.new<f32>()
+    let corners = Vec.new<ObjCorner>()
+    let face = Vec.new<ObjCorner>()
     let buf = Vec.with_capacity<u8>(src.len())
     buf.push_str(src)
     let line_start = 0u64
-    let n = buf.len()
-    while line_start < n {
-        let nl = find_byte_slice(buf[line_start..], 10u8)
-        let line_end = if nl is .Some(off) { line_start + off } else { n }
-        let line = trim_bytes(buf[line_start..line_end])
-        line_start = line_end + 1
-        if line.len() < 3 || line[0] == 35u8 { continue }
-        if line[0] == 118u8 && line[1] == 32u8 {
-            // Vertex position: `v x y z`
-            let parts = split_ws_bytes(line[2..])
-            if parts.len() < 3 {
-                fail Error { kind: .InvalidBody, field: "obj.v", detail: "vertex requires 3 coordinates" }
-            }
-            let x: Option<f32> = try std.num.parse_f32(parts[0])
-            let y: Option<f32> = try std.num.parse_f32(parts[1])
-            let z: Option<f32> = try std.num.parse_f32(parts[2])
-            if x is .Some(vx) && y is .Some(vy) && z is .Some(vz) {
-                m.positions.push(vx)
-                m.positions.push(vy)
-                m.positions.push(vz)
-            } else {
-                fail Error { kind: .InvalidBody, field: "obj.v", detail: "invalid float coordinate" }
-            }
-        } else if line[0] == 102u8 && line[1] == 32u8 {
-            // Face: `f a b c [d ...]` -> fan triangulate.
-            let parts = split_ws_bytes(line[2..])
-            if parts.len() < 3 { continue }
-            let nv = m.positions.len() / 3
-            let .Some(i0) = parse_obj_index(parts[0], nv) else {
-                fail Error { kind: .InvalidBody, field: "obj.f", detail: "face vertex index out of bounds" }
-            }
-            for k in 1..parts.len() - 1 {
-                let .Some(i1) = parse_obj_index(parts[k], nv) else {
-                    fail Error { kind: .InvalidBody, field: "obj.f", detail: "face vertex index out of bounds" }
+    while line_start < buf.len() {
+        let len = find_byte_slice(buf[line_start..],10u8) ?? (buf.len()-line_start)
+        let raw = buf[line_start..line_start+len]
+        let line = trim_bytes(raw[..find_byte_slice(raw,35u8) ?? raw.len()])
+        line_start += len+1
+        if line.is_empty() || (line[0] != 118u8 && line[0] != 102u8) { continue }
+        let parts = split_ws_bytes(line)
+        if parts[0] == "v" || parts[0] == "vn" {
+            if parts.len() < 4 { fail Error { kind:.InvalidBody,field:"obj.v",detail:"expected three coordinates" } }
+            for k in 1..4u64 {
+                let parsed: Option<f32> = try std.num.parse_f32(parts[k])
+                if parsed is .Some(value) && std.f32.is_finite(value) {
+                    if parts[0] == "v" { m.positions.push(value) } else { normals.push(value) }
+                } else {
+                    fail Error { kind:.InvalidBody,field:"obj.v",detail:"invalid coordinate" }
                 }
-                let .Some(i2) = parse_obj_index(parts[k + 1], nv) else {
-                    fail Error { kind: .InvalidBody, field: "obj.f", detail: "face vertex index out of bounds" }
-                }
-                m.indices.push(i0)
-                m.indices.push(i1)
-                m.indices.push(i2)
             }
+        } else if parts[0] == "f" {
+            face.clear()
+            for i in 1..parts.len() { face.push(obj_corner(parts[i],m.vertex_count(),normals.len()/3)?) }
+            obj_triangulate(m.positions,mut face,mut corners)?
         }
     }
-    // Compute smooth area-weighted vertex normals.
-    m.normals = Vec.filled<f32>(m.positions.len(), 0.0)
-    let nt = m.triangle_count()
-    for t in 0..nt {
-        let i0 = m.indices[3 * t].to_u64() * 3
-        let i1 = m.indices[3 * t + 1].to_u64() * 3
-        let i2 = m.indices[3 * t + 2].to_u64() * 3
-        let ax = m.positions[i1] - m.positions[i0]
-        let ay = m.positions[i1 + 1] - m.positions[i0 + 1]
-        let az = m.positions[i1 + 2] - m.positions[i0 + 2]
-        let bx = m.positions[i2] - m.positions[i0]
-        let by = m.positions[i2 + 1] - m.positions[i0 + 1]
-        let bz = m.positions[i2 + 2] - m.positions[i0 + 2]
-        let cx = ay * bz - az * by
-        let cy = az * bx - ax * bz
-        let cz = ax * by - ay * bx
-        for idx in [i0, i1, i2] {
-            m.normals[idx] += cx
-            m.normals[idx + 1] += cy
-            m.normals[idx + 2] += cz
-        }
-    }
-    let nv = m.vertex_count()
-    for i in 0..nv {
-        let p = 3 * i
-        let nx = m.normals[p]
-        let ny = m.normals[p + 1]
-        let nz = m.normals[p + 2]
-        let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
-        if len > 1.0e-12 {
-            m.normals[p] = nx / len
-            m.normals[p + 1] = ny / len
-            m.normals[p + 2] = nz / len
-        } else {
-            m.normals[p + 2] = 1.0
-        }
-    }
+    obj_finish(mut m,normals,corners)
     m
 }
 
-/// Voxelize a closed triangle `Mesh` into `solid` using +X ray-triangle parity.
+/// Check index and attribute storage before baking a distance field or BVH.
+pub fn Mesh.validate(m: Mesh) fails { Error } {
+    if m.positions.len()%3 != 0 || m.indices.len()%3 != 0 ||
+        (!m.normals.is_empty() && m.normals.len() != m.positions.len()) {
+        fail Error { kind:.InvalidBody, field:"mesh", detail:"expected complete triples and one normal per vertex when supplied" }
+    }
+    for i in m.indices {
+        if i.to_u64() >= m.vertex_count() { fail Error { kind:.InvalidBody, field:"mesh.indices", detail:"vertex index out of range" } }
+    }
+    for v in m.positions {
+        if !std.f32.is_finite(v) { fail Error { kind:.InvalidBody, field:"mesh.positions", detail:"non-finite coordinate" } }
+    }
+    for v in m.normals {
+        if !std.f32.is_finite(v) { fail Error { kind:.InvalidBody, field:"mesh.normals", detail:"non-finite component" } }
+    }
+}
+
+@inline(always)
+priv fn covers_edge(e: f64, ya: f64, za: f64, yb: f64, zb: f64) -> bool {
+    // Half-open top-left rule: exactly one of two opposite directed edges
+    // accepts a sample on their common diagonal.
+    e > 0.0 || (e == 0.0 && (zb > za || (zb == za && yb < ya)))
+}
+
+/// Scan-convert closed triangle meshes. Project each triangle onto the YZ
+/// grid once, record crossing parity at the first affected x centre, then
+/// integrate along rows. No world-space perturbation or scale-dependent epsilon.
 @overflow(wrap)
 pub fn Grid.voxelize_mesh(g: Grid, mut solid: [u8], m: Mesh) {
     assert solid.len() == g.size
-    let nt = m.triangle_count()
-    if nt == 0 || m.positions.is_empty() { return }
-    let lo = [1.0e9f32, 1.0e9, 1.0e9]
-    let hi = [-1.0e9f32, -1.0e9, -1.0e9]
-    let nv = m.vertex_count()
-    for i in 0..nv {
-        let p = 3 * i
-        lo[0] = std.num.min(lo[0], m.positions[p])
-        hi[0] = std.num.max(hi[0], m.positions[p])
-        lo[1] = std.num.min(lo[1], m.positions[p + 1])
-        hi[1] = std.num.max(hi[1], m.positions[p + 1])
-        lo[2] = std.num.min(lo[2], m.positions[p + 2])
-        hi[2] = std.num.max(hi[2], m.positions[p + 2])
+    if m.indices.is_empty() { return }
+    assert (try m.validate()).is_ok()
+    let crossings = Vec.filled<u8>(g.size,0u8)
+    let h = g.h.to_f64()
+    let half = g.nx.to_f64()*0.5
+    let p = m.positions.view_of()
+    for t in 0..m.triangle_count() {
+        let a = 3*m.indices[3*t].to_u64()
+        let b = 3*m.indices[3*t+1].to_u64()
+        let c = 3*m.indices[3*t+2].to_u64()
+        let ay = p[a+1].to_f64()
+        let az = p[a+2].to_f64()
+        let area = (p[b+1].to_f64()-ay)*(p[c+2].to_f64()-az) - (p[b+2].to_f64()-az)*(p[c+1].to_f64()-ay)
+        if area == 0.0 { continue }
+        if area < 0.0 { let swap = b; b = c; c = swap; area = -area }
+        let by = p[b+1].to_f64()
+        let bz = p[b+2].to_f64()
+        let cy = p[c+1].to_f64()
+        let cz = p[c+2].to_f64()
+        let (y0,y1) = clipped(2.0+std.num.min(p[a+1],std.num.min(p[b+1],p[c+1]))/g.h,
+                              2.0+std.num.max(p[a+1],std.num.max(p[b+1],p[c+1]))/g.h,g.ny)
+        let (z0,z1) = clipped(2.0+std.num.min(p[a+2],std.num.min(p[b+2],p[c+2]))/g.h,
+                              2.0+std.num.max(p[a+2],std.num.max(p[b+2],p[c+2]))/g.h,g.nz)
+        for k in z0..z1 {
+            let z = (k.to_f64()-1.5)*h
+            for j in y0..y1 {
+                let y = (j.to_f64()-1.5)*h
+                let u = (by-y)*(cz-z)-(bz-z)*(cy-y)
+                let v = (cy-y)*(az-z)-(cz-z)*(ay-y)
+                let w = (ay-y)*(bz-z)-(az-z)*(by-y)
+                if !covers_edge(u,by,bz,cy,cz) || !covers_edge(v,cy,cz,ay,az) || !covers_edge(w,ay,az,by,bz) { continue }
+                let x = (u*p[a].to_f64()+v*p[b].to_f64()+w*p[c].to_f64())/area
+                let first = std.num.max(2.0f64,std.f64.ceil(x/h+half-0.5))
+                if first < (g.nx-2).to_f64() { crossings[k*g.slab+j*g.nx+first.to_u64()] ^= 1u8 }
+            }
+        }
     }
-    let half = g.nx.to_f32() * 0.5
-    let (x0, x1) = clipped(half + lo[0] / g.h, half + hi[0] / g.h, g.nx)
-    let (y0, y1) = clipped(2.0 + lo[1] / g.h, 2.0 + hi[1] / g.h, g.ny)
-    let (z0, z1) = clipped(2.0 + lo[2] / g.h, 2.0 + hi[2] / g.h, g.nz)
-    for k in z0..z1 {
-        // Tiny deterministic offset avoids hitting triangle edges/vertices exactly.
-        let pz = (k.to_f32() - 1.5) * g.h + 1.37e-5
-        for j in y0..y1 {
-            let py = (j.to_f32() - 1.5) * g.h + 2.11e-5
-            for i in x0..x1 {
-                let px = (i.to_f32() + 0.5 - half) * g.h
-                let hits = 0u64
-                for t in 0..nt {
-                    let i0 = m.indices[3 * t].to_u64() * 3
-                    let i1 = m.indices[3 * t + 1].to_u64() * 3
-                    let i2 = m.indices[3 * t + 2].to_u64() * 3
-                    let v0x = m.positions[i0]; let v0y = m.positions[i0 + 1]; let v0z = m.positions[i0 + 2]
-                    let e1x = m.positions[i1] - v0x; let e1y = m.positions[i1 + 1] - v0y; let e1z = m.positions[i1 + 2] - v0z
-                    let e2x = m.positions[i2] - v0x; let e2y = m.positions[i2 + 1] - v0y; let e2z = m.positions[i2 + 2] - v0z
-                    // Ray dir = (1, 0, 0) -> P = D x E2 = (0, -e2z, e2y)
-                    let det = -e1y * e2z + e1z * e2y
-                    if std.f32.abs(det) < 1.0e-10 { continue }
-                    let inv = 1.0 / det
-                    let tx = px - v0x; let ty = py - v0y; let tz = pz - v0z
-                    let u = (-ty * e2z + tz * e2y) * inv
-                    if u < 0.0 || u > 1.0 { continue }
-                    let qx = ty * e1z - tz * e1y
-                    let qy = tz * e1x - tx * e1z
-                    let qz = tx * e1y - ty * e1x
-                    let v = qx * inv
-                    if v < 0.0 || u + v > 1.0 { continue }
-                    let dist = (e2x * qx + e2y * qy + e2z * qz) * inv
-                    if dist > 0.0 { hits += 1 }
-                }
-                if hits % 2 == 1 { solid[g.slab * k + g.nx * j + i] = 1 }
+    for k in 2..g.nz-2 {
+        for j in 2..g.ny-2 {
+            let row = k*g.slab+j*g.nx
+            let inside = 0u8
+            for i in row+2..row+g.nx-2 {
+                inside ^= crossings[i]
+                if inside != 0 { solid[i] = 1u8 }
             }
         }
     }

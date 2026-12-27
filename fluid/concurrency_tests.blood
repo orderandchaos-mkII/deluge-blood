@@ -1,5 +1,37 @@
 namespace deluge
 
+priv fn mixed_slabs(method: Preconditioner) -> Solver {
+    let g = Grid.new(1.0,1.0,1.0,1.0/24.0)
+    let s = Solver.new(g,0,Options { preconditioner:method, ghost_surface:true,
+        seeding:.Stratified { seed:17,jitter:0.9 }, surface_tension:0.0000728 })
+    s.seed { x,y,z => if z < 0.8 { .Some([y*z-0.3,x-z,z*x+0.1]) } else { .None } }
+    // A lattice in increasing z order masks changes in accumulation order.
+    let n = s.particles.len()
+    for i in 0..n/2 {
+        let j = (i*79+17)%n
+        let p = s.particles.at(i)
+        s.particles.put(i,s.particles.at(j))
+        s.particles.put(j,p)
+    }
+    s
+}
+
+test "actual parallel deposition and red-black smoothing preserve shuffled marker order" {
+    let a = mixed_slabs(.Multigrid)
+    let b = mixed_slabs(.Multigrid)
+    let g = a.grid
+    assert a.particles.len() >= 65536 && (g.nx-2)*(g.ny-2)*(g.nz-2) >= 16384
+    for _ in 0..2u64 {
+        a.step(0.002)
+        provide { std.tasks.PoolTasks } { b.step_parallel(0.002) }
+        assert a.wet >= 8192
+        for i in 0..a.mass.len() { assert std.f32.to_bits(a.mass[i]) == std.f32.to_bits(b.mass[i]) }
+        for i in 0..a.velocity.len() { assert std.f32.to_bits(a.velocity[i]) == std.f32.to_bits(b.velocity[i]) }
+        assert a.stats.iterations == b.stats.iterations && a.stats.final_rms == b.stats.final_rms
+        assert a.stats.final_rms <= a.stats.initial * 0.001
+    }
+}
+
 priv fn pool_case(transfer: Transfer) -> Solver {
     let grid = Grid.new(1.0,1.5,1.0,0.0625)
     let tank = Solver.new(grid,35000,Options { transfer, viscosity:0.00012 })
@@ -94,5 +126,50 @@ test "parallel grid faces and projection match serial bits on larger grids" {
         assert std.f32.to_bits(l.vx) == std.f32.to_bits(r.vx)
         assert std.f32.to_bits(l.vy) == std.f32.to_bits(r.vy)
         assert std.f32.to_bits(l.vz) == std.f32.to_bits(r.vz)
+    }
+}
+
+test "warmed vorticity, adaptive APIC and surface tension reuse solver storage" {
+    let tank = pool_case(.Apic)
+    tank.config.vorticity = 0.25
+    tank.config.adaptive_apic = true
+    tank.config.surface_tension = 0.0000728
+    tank.config.ghost_surface = true
+    tank.step(0.0005)
+    warmed_step(mut tank)
+    assert tank.tick == 2 && tank.speed() > 0.0
+}
+
+priv fn weighted_slabs() -> Solver {
+    let s = mixed_slabs(.Mic)
+    s.config.transfer = .Apic
+    s.config.adaptive_apic = true
+    let _ = s.add_phase(Phase { density:1200.0 })
+    let _ = s.add_phase(Phase { density:600.0 })
+    for i in 0..s.particles.len() {
+        s.particle_phase[i] = (i%2).to_u8()
+        s.particle_weights.push(if i%3 == 0 { 0.5f32 } else { 1.25f32 })
+    }
+    s
+}
+
+test "parallel bands preserve APIC gradient contributions, marker weights and phase inertia" {
+    let a = weighted_slabs()
+    let b = weighted_slabs()
+    assert a.particles.len() > 65536
+    for it in 0..3u64 {
+        if it == 2 { a.config.transfer = .Pic; b.config.transfer = .Pic }
+        a.step(0.001)
+        provide { std.tasks.PoolTasks } { b.step_parallel(0.001) }
+        assert a.stats.final_rms == b.stats.final_rms
+        for i in 0..a.mass.len() {
+            assert std.f32.to_bits(a.mass[i]) == std.f32.to_bits(b.mass[i])
+            assert std.f32.to_bits(a.face_inertia[i]) == std.f32.to_bits(b.face_inertia[i])
+            assert std.f32.to_bits(a.velocity[i]) == std.f32.to_bits(b.velocity[i])
+        }
+        let serial = a.save_checkpoint()
+        let pooled = b.save_checkpoint()
+        assert serial.len() == pooled.len()
+        for i in 0..serial.len() { assert serial[i] == pooled[i] }
     }
 }

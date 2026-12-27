@@ -21,7 +21,8 @@ test "Solver.advance, open outflow drains, and vorticity confinement work cleanl
     sim.fill(bounds(0.0, 0.3, 0.2, 0.36, 0.36, 0.2), 1.5, 0.0, 0.0)
     let start_n = sim.particles.len()
     sim.add_outflow(.MaxX)
-    let steps = try sim.advance(0.12, 0.75)
+    // Reach the actual rounded-up wall, not just the last interior cell.
+    let steps = try sim.advance(0.18, 0.75)
     assert steps is .Ok(k) && k > 0
     assert sim.particles.len() < start_n && std.f32.is_finite(sim.speed())
     sim.clear_outflows()

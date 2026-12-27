@@ -505,7 +505,8 @@ pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
         if hero_only && f != target_hero { continue }
         extract_xyz(sim, mut xyz)
         let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
-        let view = build_view(settings, mut ws, xyz, grid.h, liquid, multiphase_env(monolith, sky, w, h, prog))?
+        let view = settings.prepare_weighted_into(mut ws, xyz, sim.particle_weights, grid.h, liquid,
+                                                  multiphase_env(monolith, sky, w, h, prog), [])?
         view.build_caustics_parallel(caustic_opt)
         let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
         let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)

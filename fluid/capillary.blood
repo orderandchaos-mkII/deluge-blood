@@ -1,0 +1,119 @@
+// Pressure boundary conditions at a liquid-air interface. The same face
+// conductance and capillary jump must enter both the linear system and the
+// final MAC gradient, otherwise a small CG residual can hide volume loss.
+namespace deluge
+
+@derive(Copy)
+priv struct SurfaceRow {
+    cell: u32
+    extra: f32
+    source: f32
+}
+
+priv struct SurfacePressure {
+    rows: Vec<SurfaceRow> = []
+    color: Vec<f32> = []
+    scratch: Vec<f32> = []
+}
+
+// Smooth the liquid indicator with a separable binomial filter. Extend the
+// field at a solid by reflection (neutral contact angle), not by zero air.
+@overflow(wrap)
+priv fn smooth_indicator(src: [f32], mut dst: [f32], solid: [u8], step: u64, slab: u64) {
+    for i in slab..src.len()-slab {
+        if solid[i] != 0 { continue }
+        let lo = if solid[i-step] == 0 { src[i-step] } else { src[i] }
+        let hi = if solid[i+step] == 0 { src[i+step] } else { src[i] }
+        dst[i] = 0.25 * (lo + 2.0*src[i] + hi)
+    }
+}
+
+priv fn smooth_surface(mut surface: SurfacePressure, occupied: [u8], solid: [u8], g: Grid) {
+    if surface.color.len() != g.size {
+        surface.color = Vec.filled<f32>(g.size,0.0)
+        surface.scratch = Vec.filled<f32>(g.size,0.0)
+    }
+    for i in 0..g.size { surface.color[i] = occupied[i].to_f32() }
+    for step in [1u64,g.nx,g.slab] {
+        smooth_indicator(surface.color,mut surface.scratch,solid,step,g.slab)
+        smooth_indicator(surface.scratch,mut surface.color,solid,step,g.slab)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn outward_component(color: [f32], solid: [u8], i: u64, strides: [u64; 3], axis: u64) -> f32 {
+    if solid[i] != 0 { return 0.0 }
+    let gradient = [0.0f32,0.0,0.0]
+    let len2 = 0.0f32
+    for a in 0..3u64 {
+        let d = strides[a]
+        let lo = if solid[i-d] == 0 { color[i-d] } else { color[i] }
+        let hi = if solid[i+d] == 0 { color[i+d] } else { color[i] }
+        gradient[a] = lo - hi
+        len2 += gradient[a]*gradient[a]
+    }
+    if len2 <= 1.0e-12 { return 0.0 }
+    gradient[axis] / std.f32.sqrt(len2)
+}
+
+// Dimensionless h*kappa = div_h(n). Outward normals give a positive pressure
+// jump inside a convex drop. A planar interface has zero curvature.
+@overflow(wrap)
+priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> f32 {
+    let k = 0.0f32
+    for a in 0..3u64 {
+        let d = strides[a]
+        let lo = outward_component(color,solid,i-d,strides,a)
+        let hi = outward_component(color,solid,i+d,strides,a)
+        k += 0.5 * (hi - lo)
+    }
+    k
+}
+
+@overflow(wrap)
+priv fn apply_surface_terms(mut s: Solver, dt: f32) {
+    let g = s.grid
+    let strides = [1u64,g.nx,g.slab]
+    let scale = s.config.surface_tension * dt / (g.h*g.h)
+    let weighted = s.is_multiphase()
+    s.surface_pressure.rows.clear()
+    if scale > 0.0 { smooth_surface(mut s.surface_pressure,s.occupied,s.solid,g) }
+    for j in 0..s.wet {
+        let i = s.active[j].to_u64()
+        let air = 0.0f32
+        for d in strides {
+            if s.solid[i-d] == 0 && s.occupied[i-d] == 0 { air += 1.0 }
+            if s.solid[i+d] == 0 && s.occupied[i+d] == 0 { air += 1.0 }
+        }
+        if air == 0.0 { continue }
+        let theta = 1.0f32
+        if s.config.ghost_surface {
+            let b = 3*i
+            let sum = s.mass[b]+s.mass[b+3]+s.mass[b+1]+s.mass[b+3*g.nx+1]+s.mass[b+2]+s.mass[b+3*g.slab+2]
+            theta = cap(sum/48.0,0.15,1.0)
+        }
+        let base = if weighted { 1.0 / s.cell_density[i] } else { 1.0f32 }
+        let w = base / theta
+        let jump = if scale > 0.0 { scale * surface_curvature(s.surface_pressure.color,s.solid,i,strides) } else { 0.0f32 }
+        let row = SurfaceRow { cell: s.active[j], extra: w - base, source: w * jump }
+        s.stencil[2*j+1] += air * row.extra
+        s.stencil[2*j] += air * row.source
+        s.surface_pressure.rows.push(row)
+    }
+}
+
+@overflow(wrap)
+priv fn project_surface(mut s: Solver) {
+    let strides = [1u64,s.grid.nx,s.grid.slab]
+    for row in s.surface_pressure.rows {
+        let i = row.cell.to_u64()
+        // The ordinary projection already supplied base*q. Complete w*(q-jump).
+        let correction = row.extra * s.pressure[i] - row.source
+        for axis in 0..3u64 {
+            let d = strides[axis]
+            if s.solid[i-d] == 0 && s.occupied[i-d] == 0 { s.velocity[3*i+axis] -= correction }
+            if s.solid[i+d] == 0 && s.occupied[i+d] == 0 { s.velocity[3*(i+d)+axis] += correction }
+        }
+    }
+}

@@ -31,6 +31,8 @@ priv struct Row {
 pub struct Projector {
     priv map: Vec<u32>
     priv row: Row.SoA
+    // Populated only for the variable-density Jacobi preconditioner.
+    priv weights: Vec<[f32; 6]> = []
     priv r: Vec<f32>
     priv z: Vec<f32>
     priv d: Vec<f32>
@@ -68,6 +70,7 @@ priv fn eliminated(rows: Row.SoA, idx: u64) -> f32 {
 @overflow(wrap)
 priv fn prepare(mut p: Projector, x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64) -> f64 {
     let n = active.len()
+    p.weights.clear()
     for j in 0..n { p.map[active[j].to_u64()] = (j+1).to_u32() }
     let rr: f64 = 0.0
     for j in 0..n {
@@ -129,6 +132,73 @@ requires n < rows.xm.len() && n < rows.ym.len() && n < rows.zm.len() && n < rows
     dot
 }
 
+// Reuse the pressure graph, null-space handling and CG iteration. Only
+// the six conductances and the diagonal preconditioner differ from MIC.
+@inline(always)
+@overflow(wrap)
+priv fn weighted_neighbours(w: [f32; 6], x: [f32], k: u64, nx: u64, slab: u64) -> f32 {
+    w[0]*x[k-1] + w[1]*x[k+1] + w[2]*x[k-nx] + w[3]*x[k+nx] + w[4]*x[k-slab] + w[5]*x[k+slab]
+}
+
+@overflow(wrap)
+priv fn prepare_weighted(mut p: Projector, x: [f32], stencil: [f32], active: [u32], rho: [f32], nx: u64, slab: u64) -> f64 {
+    let n = active.len()
+    if p.weights.len() <= n {
+        p.weights = Vec.filled<[f32; 6]>(p.row.len(), [0.0,0.0,0.0,0.0,0.0,0.0])
+    }
+    for j in 0..n { p.map[active[j].to_u64()] = (j+1).to_u32() }
+    let rr = 0.0f64
+    for j in 0..n {
+        let i = j + 1
+        let k = active[j].to_u64()
+        let diag = stencil[2*j+1]
+        p.row.xm[i] = p.map[k-1]
+        p.row.xp[i] = p.map[k+1]
+        p.row.ym[i] = p.map[k-nx]
+        p.row.yp[i] = p.map[k+nx]
+        p.row.zm[i] = p.map[k-slab]
+        p.row.zp[i] = p.map[k+slab]
+        p.row.diag[i] = diag
+        p.row.inv[i] = if diag > 0.0 { 1.0 / diag } else { 1.0f32 }
+        let neighbours = [k-1,k+1,k-nx,k+nx,k-slab,k+slab]
+        for d in 0..6u64 {
+            let nb = neighbours[d]
+            p.weights[i][d] = if p.map[nb] == 0 { 0.0f32 } else { 2.0 / (rho[k] + rho[nb]) }
+        }
+        let sum = weighted_neighbours(p.weights[i], x, k, nx, slab)
+        let residual = stencil[2*j] + (sum - diag*x[k])
+        p.r[i] = residual
+        rr += (residual * residual).to_f64()
+    }
+    for k in active { p.map[k.to_u64()] = 0 }
+    rr
+}
+
+@overflow(wrap)
+priv fn multiply_weighted(rows: Row.SoA, weights: [[f32; 6]], d: [f32], mut ad: [f32], n: u64) -> f64 {
+    let dot = 0.0f64
+    for i in 1..=n {
+        let w = weights[i]
+        let off = w[0]*d[rows.xm[i].to_u64()] + w[1]*d[rows.xp[i].to_u64()] +
+                  w[2]*d[rows.ym[i].to_u64()] + w[3]*d[rows.yp[i].to_u64()] +
+                  w[4]*d[rows.zm[i].to_u64()] + w[5]*d[rows.zp[i].to_u64()]
+        let v = rows.diag[i]*d[i] - off
+        ad[i] = v
+        dot += (d[i]*v).to_f64()
+    }
+    dot
+}
+
+@overflow(wrap)
+priv fn jacobi(rows: Row.SoA, r: [f32], mut z: [f32], n: u64) -> f64 {
+    let dot = 0.0f64
+    for i in 1..=n {
+        z[i] = rows.inv[i]*r[i]
+        dot += (z[i]*r[i]).to_f64()
+    }
+    dot
+}
+
 // The pressure graph has one constant null mode per connected component
 // with no face exposed to air. A missing neighbour with a contribution to
 // the diagonal is a free surface. Missing solid neighbours contribute zero.
@@ -160,7 +230,14 @@ priv fn fix_gauges(mut p: Projector,mut x: [f32],stencil: [f32],active: [u32],nx
                     tail = j
                 }
             }
-            if p.row.diag[head] > degree.to_f32() { sealed = false }
+            // Compare against the actual liquid conductance. Sum in the
+            // same face order as the diagonal to avoid a false air boundary.
+            let connected = degree.to_f32()
+            if !p.weights.is_empty() {
+                connected = 0.0
+                for w in p.weights[head] { connected += w }
+            }
+            if p.row.diag[head] > connected { sealed = false }
             head = p.map[head].to_u64()
         }
         if !sealed { continue }
@@ -183,7 +260,9 @@ priv fn fix_gauges(mut p: Projector,mut x: [f32],stencil: [f32],active: [u32],nx
         head = first
         while head != end.to_u64() {
             let k = active[head-1].to_u64()
-            let sum = x[k-1]+x[k+1]+x[k-nx]+x[k+nx]+x[k-slab]+x[k+slab]
+            let sum = if p.weights.is_empty() {
+                x[k-1]+x[k+1]+x[k-nx]+x[k+nx]+x[k-slab]+x[k+slab]
+            } else { weighted_neighbours(p.weights[head], x, k, nx, slab) }
             let rhs = (stencil[2*(head-1)].to_f64()-mean).to_f32()
             p.r[head] = rhs+(sum-p.row.diag[head]*x[k])
             head = p.map[head].to_u64()
@@ -235,7 +314,7 @@ pub fn Projector.solve_mg(mut p: Projector, mut mg: Multigrid, g: Grid, solid: [
         initial = 0.0
         for i in 1..=n { initial += (p.r[i] * p.r[i]).to_f64() }
     }
-    mg_setup(mut mg, g, solid, occupied)
+    mg_setup(mut mg, g, solid, occupied, active, p.row.diag)
     let rr = initial
     let target = std.num.max(initial * (rel * rel).to_f64(), n.to_f64() * (abs * abs).to_f64())
     let iterations: u64 = 0
@@ -287,7 +366,7 @@ pub fn Projector.solve_mg_parallel(mut p: Projector, mut mg: Multigrid, g: Grid,
         initial = 0.0
         for i in 1..=n { initial += (p.r[i] * p.r[i]).to_f64() }
     }
-    mg_setup(mut mg, g, solid, occupied)
+    mg_setup(mut mg, g, solid, occupied, active, p.row.diag)
     let rr = initial
     let target = std.num.max(initial * (rel * rel).to_f64(), n.to_f64() * (abs * abs).to_f64())
     let iterations: u64 = 0
@@ -326,12 +405,12 @@ pub fn Projector.solve_mg_parallel(mut p: Projector, mut mg: Multigrid, g: Grid,
 /// The pressure unknown has velocity units, p = dt * physical_p / (rho*h).
 /// 'active' must be sorted by cell index. The RHS builder enforces this.
 pub fn Projector.solve(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual {
-    solve_system(mut p,mut x,stencil,active,nx,slab,passes,rel,abs,false)
+    solve_system(mut p,mut x,stencil,active,nx,slab,passes,rel,abs,false,[])
 }
 
 pub fn Projector.solve_parallel(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual needs { std.tasks.Tasks } {
     if active.len() < 16384 || std.tasks.Tasks.width() < 2 {
-        return solve_system(mut p,mut x,stencil,active,nx,slab,passes,rel,abs,false)
+        return solve_system(mut p,mut x,stencil,active,nx,slab,passes,rel,abs,false,[])
     }
     let n = active.len()
     p.reserve(x.len(),n)
@@ -377,11 +456,14 @@ pub fn Projector.solve_parallel(mut p: Projector, mut x: [f32], stencil: [f32], 
 }
 
 @overflow(wrap)
-priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32, direct: bool) -> Residual {
+priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32, direct: bool, density: [f32]) -> Residual {
     let n = active.len()
     if n == 0 { return Residual {} }
     p.reserve(x.len(),n)
-    let initial = prepare(mut p,x,stencil,active,nx,slab)
+    let weighted = !density.is_empty()
+    let initial = if weighted {
+        prepare_weighted(mut p, x, stencil, active, density, nx, slab)
+    } else { prepare(mut p,x,stencil,active,nx,slab) }
     let sealed_regions = 0u64
     let flux_mismatch = 0.0f32
     if !direct {
@@ -397,10 +479,11 @@ priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u3
     let target = std.num.max(initial*(rel*rel).to_f64(), n.to_f64()*(abs*abs).to_f64())
     let iterations: u64 = 0
     if rr > target {
-        let rho = precondition(p.row,p.r,mut p.z,n)
+        let rho = if weighted { jacobi(p.row, p.r, mut p.z, n) } else { precondition(p.row,p.r,mut p.z,n) }
         for i in 1..=n { p.d[i] = p.z[i] }
         for step in 0..passes {
-            let dot = multiply(p.row,p.d,mut p.ad,n)
+            let dot = if weighted { multiply_weighted(p.row, p.weights, p.d, mut p.ad, n) }
+                      else { multiply(p.row,p.d,mut p.ad,n) }
             if dot <= 0.0 || rho <= 0.0 { break }
             let alpha = (rho/dot).to_f32()
             rr = 0.0
@@ -413,7 +496,7 @@ priv fn solve_system(mut p: Projector, mut x: [f32], stencil: [f32], active: [u3
             }
             iterations = step+1
             if rr <= target { break }
-            let next = precondition(p.row,p.r,mut p.z,n)
+            let next = if weighted { jacobi(p.row, p.r, mut p.z, n) } else { precondition(p.row,p.r,mut p.z,n) }
             let beta = (next/rho).to_f32()
             simd_comb_1(mut p.d,p.z,beta,n)
             rho = next

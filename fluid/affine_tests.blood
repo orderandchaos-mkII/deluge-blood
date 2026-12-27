@@ -7,14 +7,16 @@ test "all three affine rows survive P2G and G2P on a staggered grid" {
     p.push(pt)
     let c = [0.05f32,-0.2,0.14,0.2,-0.05,-0.08,-0.14,0.08,0.0]
     let out = Vec.filled<f32>(9,0.0)
-    let g = Vec.filled<f32>(grid.size*3,0.0)
-    let m = Vec.filled<f32>(grid.size*3,0.0)
-    let wet = Vec.filled<u8>(grid.size,0)
-    deposit_affine(p,c,mut g,mut m,mut wet,grid,false)
+    let sim = Solver.new(grid,1,Options { transfer:.Apic })
+    sim.particles = p
+    for v in c { sim.gradients.push(v) }
+    deposit_weighted(mut sim)
+    let g = sim.velocity
+    let m = sim.mass
     for i in 0..g.len() {
         if m[i] > 0.0 { g[i] /= m[i] }
     }
-    affine_gradients(p,g,mut out,grid)
+    affine_gradients(sim.particles,g,mut out,grid)
     for i in 0..9u64 { assert std.f32.abs(out[i]-c[i]) < 0.000001 }
     let x = pt.x/grid.h+0.5*grid.nx.to_f32()
     let y = pt.y/grid.h+2.0
@@ -51,4 +53,28 @@ test "switching away from APIC invalidates gradients and a dry step clears grid 
     assert sim.gradients.is_empty() && sim.wet == 0 && sim.stats.initial == 0.0
     for v in sim.velocity { assert v == 0.0 }
     for p in sim.pressure { assert p == 0.0 }
+}
+
+test "support switch attenuates only affine content and saturates at four markers" {
+    let grid = Grid.new(1.0,1.0,1.0,0.125)
+    for n in [1u64,2,3,4,8] {
+        let s = Solver.new(grid,n,Options { transfer:.Apic, adaptive_apic:true })
+        for _ in 0..n {
+            s.add(0.03125,0.40625,0.53125,0.75,0.0,0.0)
+            for a in 0..9u64 { s.gradients.push(if a == 0 { 0.5f32 } else { 0.0f32 }) }
+        }
+        deposit_weighted(mut s)
+        let amount = std.num.min(n,4u64).to_f32()*0.25
+        let momentum = 0.0f32
+        for i in 0..grid.size {
+            let f = 3*i
+            if s.mass[f] == 0.0 { continue }
+            let (x,_,_) = grid.center(i)
+            let u = s.velocity[f]/s.mass[f]
+            let dx = (x-0.5*grid.h-0.03125)/grid.h
+            assert std.f32.abs(u-0.75-amount*0.5*dx) < 0.000001
+            momentum += s.velocity[f]
+        }
+        assert std.f32.abs(momentum-0.75*n.to_f32()) < 0.000001
+    }
 }

@@ -69,7 +69,7 @@ priv fn viscous_component(mut s: Solver, axis: u64, a: f32) -> Residual {
         n += 1
     }
     let stats = solve_system(mut s.pcg,mut s.diffusion.slice_mut(0,g.size),s.stencil,s.active[..n],
-        g.nx,g.slab,s.config.max_iterations,s.config.relative_tolerance,s.config.absolute_tolerance/a,true)
+        g.nx,g.slab,s.config.max_iterations,s.config.relative_tolerance,s.config.absolute_tolerance/a,true,[])
     for i in 0..n {
         let k = s.active[i].to_u64()
         s.velocity[3*k+axis] += s.diffusion[k]
@@ -87,10 +87,12 @@ priv fn apply_viscosity_dt(mut s: Solver, a: f32, dt: f32) {
     let non_newtonian = !(s.config.rheology is .Newtonian)
     let phase_visc = has_phase_viscosity(s)
     if a == 0.0 && !non_newtonian && !phase_visc { return }
-    if s.config.viscosity_model is .Strain || non_newtonian || phase_visc {
+    if s.config.viscosity_model is .Strain || non_newtonian || phase_visc || s.is_multiphase() {
         let empty: [f32] = []
         let cell_nu = if phase_visc { s.cell_viscosity.view_of() } else { empty }
-        s.viscous_stats = solve_strain(mut s.strain,mut s.velocity,s.mass,s.occupied,s.solid,cell_nu,s.grid,s.config,a,dt)
+        let density = if s.is_multiphase() { s.cell_density.view_of() } else { empty }
+        let inertia = if s.is_multiphase() { s.face_inertia.view_of() } else { empty }
+        s.viscous_stats = solve_strain(mut s.strain,mut s.velocity,s.mass,s.occupied,s.solid,cell_nu,density,inertia,s.grid,s.config,a,dt)
         return
     }
     // Forward Euler has a six-neighbour stability bound of 1/6.

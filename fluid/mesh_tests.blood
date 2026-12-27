@@ -1,0 +1,111 @@
+namespace deluge
+
+priv fn sphere_field(radius2: f32) -> Field {
+    let n = 17u64
+    let d = Vec.filled<f32>(n*n*n,0.0)
+    for i in 0..d.len() {
+        let x = (i%n).to_f32()-8.0
+        let y = ((i/n)%n).to_f32()-8.0
+        let z = (i/(n*n)).to_f32()-8.0
+        d[i] = radius2-(x*x+y*y+z*z)
+    }
+    Field { nx:n,ny:n,nz:n,plane:n*n,dx:0.1,x0:-0.8,y0:-0.8,z0:-0.8,iso:0.0,density:d,support:[] }
+}
+
+priv fn check_manifold(m: Mesh) {
+    // Every undirected edge must occur exactly twice, in opposite directions.
+    let edges = Vec.with_capacity<u64>(m.indices.len())
+    let n = m.vertex_count()
+    for t in 0..m.triangle_count() {
+        for k in 0..3u64 {
+            let a = m.indices[3*t+k].to_u64()
+            let b = m.indices[3*t+(k+1)%3].to_u64()
+            assert a < n && b < n && a != b
+            let edge = std.num.min(a,b)*n+std.num.max(a,b)
+            edges.push(2*edge+(if a < b { 0u64 } else { 1u64 }))
+        }
+    }
+    edges.sort()
+    assert edges.len() > 0 && edges.len()%2 == 0
+    for j in 0..edges.len()/2 {
+        let e = 2*j
+        assert edges[e]%2 == 0 && edges[e]+1 == edges[e+1]
+        if j > 0 { assert edges[e-1] < edges[e] }
+    }
+    // Sphere topology has V - E + F = 2.
+    assert n + m.triangle_count() == edges.len()/2 + 2
+}
+
+test "marching tetrahedra shares watertight edges even at exact lattice isovalues" {
+    for radius2 in [25.0f32,25.3] {
+        let m = extract_mesh(sphere_field(radius2))
+        check_manifold(m)
+        let obj = m.to_obj()
+        let parsed = parse_obj(std.text.from_utf8_lossy(obj))?
+        check_manifold(parsed)
+    }
+}
+
+test "OBJ retains independent vertex normals, triangulates concave faces and accepts comments" {
+    // Shape of a U, with area 9 - 2 = 7. A naive triangle fan covers the gap.
+    let points = "v\t0 0 0\nv 3 0 0\nv 3 3 0\nv 2 3 0\nv 2 1 0\nv 1 1 0\nv 1 3 0\nv 0 3 0\n"
+    let u = parse_obj("${points}f\t-8 -7 -6 -5 -4 -3 -2 -1  # U\n")?
+    assert u.triangle_count() == 6
+    let twice_area = 0.0f32
+    for i in 0..u.triangle_count() {
+        let a = 3*u.indices[3*i].to_u64()
+        let b = 3*u.indices[3*i+1].to_u64()
+        let c = 3*u.indices[3*i+2].to_u64()
+        let p = u.positions.view_of()
+        let area = (p[b]-p[a])*(p[c+1]-p[a+1])-(p[c]-p[a])*(p[b+1]-p[a+1])
+        assert area > 0.0
+        twice_area += area
+    }
+    assert twice_area == 14.0
+    let sharp = parse_obj("${points}vn 0 2 0\nvn 0 0 1\nf 1//1 2//1 3//1\nf 1//-1 3//-1 4//-1\n")?
+    assert sharp.vertex_count() == 10 && sharp.indices[0] != sharp.indices[3]
+    assert sharp.normals[3*sharp.indices[0].to_u64()+1] == 1.0
+    assert sharp.normals[3*sharp.indices[3].to_u64()+2] == 1.0
+    sharp.normals.clear()
+    let again = parse_obj(std.text.from_utf8_lossy(sharp.to_obj()))?
+    assert again.vertex_count() == 10 && again.normals.len() == 30
+}
+
+test "OBJ and SDF reject malformed geometry before indexing or allocation" {
+    let points = "v 0 0 0\nv 1 0 0\nv 1 1 0\n"
+    for suffix in ["f 1//2 2 3","f -4 -3 -2","f 1 0 2","f 1 2","v 1e99 1 2","v","f"] {
+        assert (try parse_obj("${points}${suffix}")).is_err()
+    }
+    let m = Mesh { positions:[0.0,0.0,0.0,1.0,0.0,0.0,1.0,1.0,0.0],indices:[0,1,3] }
+    assert (try ShapeSdf.from_mesh(m,0.1)).is_err()
+    m.indices[2] = 2
+    assert (try ShapeSdf.from_mesh(m,1.0e-12)).is_err()
+    m.normals.push(0.0)
+    assert (try m.validate()).is_err()
+}
+
+test "voxelization handles centres on shared triangle diagonals at any scale or winding" {
+    let cube = "v -2 2 2\nv 2 2 2\nv 2 6 2\nv -2 6 2\nv -2 2 6\nv 2 2 6\nv 2 6 6\nv -2 6 6\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
+    for h in [1.0f32,0.000001,10000.0] {
+        let g = Grid.new(8.0*h,8.0*h,8.0*h,h)
+        let m = parse_obj(cube)?
+        for v in mut m.positions { v *= h }
+        for _ in 0..2u64 {
+            let solid = g.boundary()
+            g.voxelize_mesh(mut solid,m)
+            for k in 2..10u64 {
+                for j in 2..10u64 {
+                    for i in 2..10u64 {
+                        let inside = i >= 4 && i < 8 && j >= 4 && j < 8 && k >= 4 && k < 8
+                        assert (solid[i+j*g.nx+k*g.slab] != 0) == inside
+                    }
+                }
+            }
+            for i in 0..m.triangle_count() {
+                let a = m.indices[3*i]
+                m.indices[3*i] = m.indices[3*i+1]
+                m.indices[3*i+1] = a
+            }
+        }
+    }
+}

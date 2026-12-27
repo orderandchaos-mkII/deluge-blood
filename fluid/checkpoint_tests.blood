@@ -1,0 +1,62 @@
+namespace deluge
+
+// Build a correctly checksummed envelope around controlled invalid fields.
+// An integrity check alone must not commit part of a failed restore.
+priv fn wrap_checkpoint(version: u8, raw: [u8]) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(raw.len()+32)
+    data.push_str("CKP")
+    data.push(version)
+    data.push_u32_le(std.hash.crc32(raw))
+    data.push_u32_le(raw.len().to_u32())
+    data.push_bytes(std.compress.zstd.compress(raw))
+    data
+}
+
+test "checkpoint validation is transactional even after a successful CRC check" {
+    let s = make_mixed_cloud()
+    s.step(0.001)
+    let _ = s.reseed(ReseedOptions {})
+    let bytes = s.save_checkpoint()
+    assert bytes[3] == 51
+    let .Ok(raw) = try std.compress.zstd.decompress(bytes[12..],load32(bytes,8).to_u64()) else { assert false; return }
+    let base = 68+24*s.particles.len()+4*s.pressure.len()
+    let tags = base+12+21*s.phases.len()
+    let other = Solver.new(s.grid,0,Options {})
+    other.add(0.0,0.5,0.5,1.0,0.0,0.0)
+    other.step(0.002)
+    let previous = other.save_checkpoint()
+    let velocities = other.velocity.clone()
+    for pos in [8u64,40,44,52,60,68,80,base,base+4,base+12,base+32,tags,raw.len()-4] {
+        let bad = raw.clone()
+        let len = if pos == 8 || pos == 44 || pos == 52 || pos == 60 { 8u64 } else { 4u64 }
+        for i in pos..pos+len { bad[i] = 255u8 }
+        assert (try other.load_checkpoint(wrap_checkpoint(51u8,bad))) is .Err(_)
+        assert other.save_checkpoint() == previous && other.velocity == velocities
+    }
+    other.load_checkpoint(bytes)?
+    assert other.save_checkpoint() == bytes
+    other.load_checkpoint(previous)?
+    assert other.particle_weights.is_empty() && other.phases.is_empty()
+    assert other.save_checkpoint() == previous
+}
+
+test "legacy checkpoints retain partial APIC and phase metadata on append" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { transfer:.Apic })
+    let _ = s.add_phase(Phase { color:[0.3,0.7,0.5] })
+    let t = Solver.new(g,0,s.config.clone())
+    t.load_checkpoint(s.save_checkpoint())?
+    assert t.phases.len() == 1
+    s.add(0.0625,0.25,0.5,0.2,0.0,0.0)
+    s.step(0.005)
+    // Legacy ordinary appends could leave an untagged suffix.
+    s.particles.push(Particle { x:0.1,y:0.1,z:0.1 })
+    let legacy = s.save_checkpoint()
+    assert legacy[3] == 50
+    t.load_checkpoint(legacy)?
+    assert t.particle_color.len() == 2 && t.particle_color[1][1] == 0.7
+    assert t.particle_phase.len() == 2 && t.gradients.len() == 9
+    s.step(0.002)
+    t.step(0.002)
+    assert s.save_checkpoint() == t.save_checkpoint()
+}

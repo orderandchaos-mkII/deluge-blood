@@ -40,7 +40,7 @@ pub struct WhitewaterOptions {
     pub max_particles: u64 = 32768
     /// Upward buoyancy acceleration factor for submerged bubbles (fraction of g).
     pub bubble_buoyancy: f32 = 0.65
-    /// Drag coupling toward underlying liquid velocity for bubbles and foam.
+    /// Fraction of relative velocity relaxed per 1/60 second, independent of substeps.
     pub foam_drag: f32 = 0.85
     /// Aerodynamic drag coefficient for airborne spray.
     pub spray_drag: f32 = 0.15
@@ -55,10 +55,16 @@ pub struct Whitewater {
     pub options: WhitewaterOptions = WhitewaterOptions {}
     priv grid: Grid
     priv tick: u64 = 0
+    priv occupancy: Vec<u8> = []
 }
 
 pub fn Whitewater.new(grid: Grid, move options: WhitewaterOptions) -> Whitewater {
     assert options.radius > 0.0 && options.min_life > 0.0 && options.max_life >= options.min_life
+    for value in [options.min_speed,options.crest_threshold,options.trapped_air_threshold,
+                  options.emit_rate,options.bubble_buoyancy,options.foam_drag,options.spray_drag,options.radius,options.max_life] {
+        assert value >= 0.0 && std.f32.is_finite(value)
+    }
+    assert options.foam_drag <= 1.0 && options.crest_threshold <= 1.0
     Whitewater { grid, options }
 }
 
@@ -96,6 +102,58 @@ priv fn liquid_neighbors_27(occ: [u8], cell: u64, nx: u64, slab: u64) -> u64 {
     count
 }
 
+// Occupied MAC cells replace the particle neighbourhood of Ihmsen et al.
+// Exclude solid cells from the denominator, including at the tank walls.
+// A flat interface covering two of the three layers is foam.
+priv fn whitewater_kind(nb: u64, air: u64) -> WhitewaterKind {
+    let support = nb+air
+    if 27*nb > 20*support { return .Bubble }
+    if nb > 0 && 27*nb >= 6*support { return .Foam }
+    .Spray
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn centre_speed(v: [f32], q: u64, g: Grid) -> [f32;3] {
+    [0.5*(v[3*q]+v[3*(q+1)]),
+     0.5*(v[3*q+1]+v[3*(q+g.nx)+1]),
+     0.5*(v[3*q+2]+v[3*(q+g.slab)+2])]
+}
+
+// Estimate trapped air from relative motion, including transverse shear.
+// Diverging pairs contribute less than converging pairs. A translating
+// surface emits crests only where the velocity points out of the liquid.
+priv fn whitewater_motion(sim: Solver, occ: [u8], q: u64, u: [f32;3]) -> (f32,f32) {
+    let g = sim.grid
+    let strides = [1u64,g.nx,g.slab]
+    let direction = [0.0f32,0.0,0.0]
+    let shear = 0.0f32
+    for a in 0..3u64 {
+        for positive in [false,true] {
+            let j = if positive { q+strides[a] } else { q-strides[a] }
+            if sim.solid[j] != 0 { continue }
+            let sign = if positive { 1.0f32 } else { -1.0f32 }
+            if occ[j] == 0 { direction[a] += sign; continue }
+            let v = centre_speed(sim.velocity,j,g)
+            let dx = u[0]-v[0]; let dy = u[1]-v[1]; let dz = u[2]-v[2]
+            let relative = std.f32.sqrt(dx*dx+dy*dy+dz*dz)
+            shear = std.num.max(shear,relative+sign*(u[a]-v[a]))
+        }
+    }
+    let outward = direction[0]*u[0]+direction[1]*u[1]+direction[2]*u[2]
+    (shear,outward)
+}
+
+// Exact integral of dv/dt = drag*(u-v)+a with u and a frozen over dt.
+// Precompute once for each medium to keep the inner loop inexpensive.
+priv fn drag_coefficients(drag: f64, dt: f32) -> [f32;3] {
+    let t = dt.to_f64()
+    if drag*t < 1.0e-7 { return [1.0,dt,0.5*dt*dt] }
+    let retain = std.f64.exp(-drag*t)
+    let velocity_time = (1.0-retain)/drag
+    [retain.to_f32(),velocity_time.to_f32(),((t-velocity_time)/drag).to_f32()]
+}
+
 /// Advance existing whitewater particles and emit new foam/bubbles/spray from
 /// energetic wave crests and turbulent shear cells in `sim`.
 @overflow(wrap)
@@ -118,25 +176,31 @@ pub fn Whitewater.step(mut ww: Whitewater, sim: Solver, dt: f32) {
 
     // Build fresh occupancy from current markers so Whitewater works even
     // before the first pressure solve or after loading a frame.
-    let occ = Vec.filled<u8>(n, 0u8)
+    if ww.occupancy.len() != n { ww.occupancy = Vec.filled<u8>(n,0u8) }
+    else { std.slice.fill(mut ww.occupancy,0u8) }
     let pv = sim.particles.view_of()
     for i in 0..pv.x.len() {
         let c = g.cell(pv.x[i], pv.y[i], pv.z[i])
-        if c < n { occ[c] = 1u8 }
+        if c < n && sim.solid[c] == 0 { ww.occupancy[c] = 1u8 }
     }
+    let occ = ww.occupancy.view_of()
     let has_vel = sim.wet > 0 && sim.velocity.len() == 3 * n
 
+    let spray = drag_coefficients(opt.spray_drag.to_f64(),dt)
+    let liquid = if !has_vel { drag_coefficients(0.0,dt) }
+        else if opt.foam_drag >= 1.0 { [0.0f32,0.0,0.0] }
+        else { drag_coefficients(-60.0*std.f64.ln(1.0-opt.foam_drag.to_f64()),dt) }
     // 1. Classify and advect existing whitewater particles.
     let write = 0u64
     for i in 0..ww.particles.len() {
         let wp = ww.particles[i]
-        let cell = g.cell(wp.x, wp.y, wp.z)
-        let nb = if cell >= g.slab + g.nx + 1 && cell + g.slab + g.nx + 1 < n {
-            liquid_neighbors_27(occ, cell, g.nx, g.slab)
-        } else { 0u64 }
-        let kind = if nb >= 18 { WhitewaterKind.Bubble }
-                   else if nb >= 4 { WhitewaterKind.Foam }
-                   else { WhitewaterKind.Spray }
+        if write >= opt.max_particles { break }
+        if !interior_point(g,wp.x,wp.y,wp.z) { continue }
+        let cell = g.cell(wp.x,wp.y,wp.z)
+        if sim.solid[cell] != 0 { continue }
+        let nb = liquid_neighbors_27(occ,cell,g.nx,g.slab)
+        let air = air_neighbors_27(occ,sim.solid,cell,g.nx,g.slab)
+        let kind = whitewater_kind(nb,air)
         wp.kind = kind
         // Foam ages fastest, bubbles linger slightly longer, spray decays slowly.
         let decay = match kind {
@@ -147,32 +211,48 @@ pub fn Whitewater.step(mut ww: Whitewater, sim: Solver, dt: f32) {
         wp.life -= decay
         if wp.life <= 0.0 { continue }
 
-        if kind is .Spray {
-            let drag = 1.0 / (1.0 + opt.spray_drag * dt)
-            wp.vx *= drag
-            wp.vy *= drag
-            wp.vz = wp.vz * drag - grav * dt
-        } else {
-            let ux = wp.vx; let uy = wp.vy; let uz = wp.vz
-            if has_vel {
-                let gx = wp.x * inv + half
-                let gy = wp.y * inv + 2.0
-                let gz = wp.z * inv + 2.0
-                ux = sample_field(sim.velocity, 0, row3, slab3, gx, gy - 0.5, gz - 0.5)
-                uy = sample_field(sim.velocity, 1, row3, slab3, gx - 0.5, gy, gz - 0.5)
-                uz = sample_field(sim.velocity, 2, row3, slab3, gx - 0.5, gy - 0.5, gz)
-            }
-            let k = cap(opt.foam_drag, 0.0, 1.0)
-            wp.vx += k * (ux - wp.vx)
-            wp.vy += k * (uy - wp.vy)
-            wp.vz += k * (uz - wp.vz)
-            if kind is .Bubble {
-                wp.vz += opt.bubble_buoyancy * grav * dt
-            }
+        let coeff = if kind is .Spray { spray } else { liquid }
+        let az = match kind {
+            .Spray => -grav,
+            .Bubble => opt.bubble_buoyancy*grav,
+            .Foam => 0.0f32,
         }
-        let nx_p = cap(wp.x + wp.vx * dt, -side_x, side_x)
-        let ny_p = cap(wp.y + wp.vy * dt, 0.02 * h, max_y)
-        let nz_p = cap(wp.z + wp.vz * dt, 0.02 * h, max_z)
+        let ux = 0.0f32; let uy = 0.0f32; let uz = 0.0f32
+        if has_vel && !(kind is .Spray) {
+            let gx = wp.x * inv + half
+            let gy = wp.y * inv + 2.0
+            let gz = wp.z * inv + 2.0
+            ux = sample_field(sim.velocity,0,row3,slab3,gx,gy-0.5,gz-0.5)
+            uy = sample_field(sim.velocity,1,row3,slab3,gx-0.5,gy,gz-0.5)
+            uz = sample_field(sim.velocity,2,row3,slab3,gx-0.5,gy-0.5,gz)
+        }
+        let tx = wp.x+ux*dt+(wp.vx-ux)*coeff[1]
+        let ty = wp.y+uy*dt+(wp.vy-uy)*coeff[1]
+        let tz = wp.z+uz*dt+(wp.vz-uz)*coeff[1]+az*coeff[2]
+        wp.vx = ux+(wp.vx-ux)*coeff[0]
+        wp.vy = uy+(wp.vy-uy)*coeff[0]
+        wp.vz = uz+(wp.vz-uz)*coeff[0]+az*coeff[1]
+        let nx_p = cap(tx,-side_x,side_x)
+        let ny_p = cap(ty,0.02*h,max_y)
+        let nz_p = cap(tz,0.02*h,max_z)
+        if !interior_point(g,tx,ty,tz) {
+            let left = false
+            for face in sim.outflows {
+                left = match face {
+                    .MinX => tx < -0.5*(g.nx-4).to_f32()*h,
+                    .MaxX => tx >= 0.5*(g.nx-4).to_f32()*h,
+                    .MinY => ty < 0.0,
+                    .MaxY => ty >= (g.ny-4).to_f32()*h,
+                    .MinZ => tz < 0.0,
+                    .MaxZ => tz >= (g.nz-4).to_f32()*h,
+                }
+                if left { break }
+            }
+            if left { continue }
+            if nx_p != tx { wp.vx *= -0.2 }
+            if ny_p != ty { wp.vy *= -0.2 }
+            if nz_p != tz { wp.vz *= -0.2 }
+        }
         let next_cell = g.cell(nx_p, ny_p, nz_p)
         if next_cell < n && sim.solid[next_cell] == 0u8 {
             wp.x = nx_p; wp.y = ny_p; wp.z = nz_p
@@ -195,35 +275,27 @@ pub fn Whitewater.step(mut ww: Whitewater, sim: Solver, dt: f32) {
                 if ww.particles.len() >= opt.max_particles { return }
                 let q = row + i
                 if occ[q] == 0u8 || sim.solid[q] != 0u8 { continue }
-                let b = 3 * q
-                let ux = 0.5 * (sim.velocity[b] + sim.velocity[b + 3])
-                let uy = 0.5 * (sim.velocity[b + 1] + sim.velocity[b + 3 * g.nx + 1])
-                let uz = 0.5 * (sim.velocity[b + 2] + sim.velocity[b + 3 * g.slab + 2])
+                let u = centre_speed(sim.velocity,q,g)
+                let ux = u[0]; let uy = u[1]; let uz = u[2]
                 let v2 = ux * ux + uy * uy + uz * uz
                 if v2 < min_v2 { continue }
-                let speed = std.f32.sqrt(v2)
-                let phi_k = cap((speed - opt.min_speed) / std.num.max(0.5f32, opt.min_speed), 0.0, 1.0)
+                let phi_k = cap((v2-min_v2)/std.num.max(0.25f32,3.0*min_v2),0.0,1.0)
                 let nb = liquid_neighbors_27(occ, q, g.nx, g.slab)
                 let air_nb = air_neighbors_27(occ, sim.solid, q, g.nx, g.slab)
-                let air_frac = air_nb.to_f32() / 27.0
-                let phi_wc = if air_frac > opt.crest_threshold { cap((air_frac - opt.crest_threshold) * 2.0, 0.0, 1.0) } else { 0.0 }
-                // Local velocity-difference proxy for trapped-air entrainment.
-                let dvx = std.f32.abs(sim.velocity[b + 3] - sim.velocity[b])
-                let dvy = std.f32.abs(sim.velocity[b + 3 * g.nx + 1] - sim.velocity[b + 1])
-                let dvz = std.f32.abs(sim.velocity[b + 3 * g.slab + 2] - sim.velocity[b + 2])
-                let shear = dvx + dvy + dvz
+                let (shear,outward) = whitewater_motion(sim,occ,q,u)
+                let air_frac = air_nb.to_f32()/(nb+air_nb).to_f32()
+                let phi_wc = if outward > 0.0 { cap((air_frac-opt.crest_threshold)*2.0,0.0,1.0) } else { 0.0f32 }
                 let phi_ta = if shear > opt.trapped_air_threshold {
                     cap((shear - opt.trapped_air_threshold) / std.num.max(0.5f32, opt.trapped_air_threshold), 0.0, 1.0)
                 } else { 0.0 }
                 let potential = phi_k * std.num.max(phi_wc, phi_ta) * opt.emit_rate * dt * 60.0
-                if potential <= 0.02 { continue }
+                if potential <= 0.0 { continue }
+                potential = std.num.min(potential,(opt.max_particles-ww.particles.len()).to_f32())
                 stream = advance(stream)
                 let count = potential.to_u64() + (if uniform(stream) < std.f32.fract(potential) { 1u64 } else { 0u64 })
                 if count == 0 { continue }
                 let (cx, cy, cz) = g.center(q)
-                let init_kind = if nb >= 18 { WhitewaterKind.Bubble }
-                                else if nb >= 4 { WhitewaterKind.Foam }
-                                else { WhitewaterKind.Spray }
+                let init_kind = whitewater_kind(nb,air_nb)
                 for _ in 0..count {
                     if ww.particles.len() >= opt.max_particles { return }
                     stream = advance(stream); let ox = (uniform(stream) - 0.5) * h

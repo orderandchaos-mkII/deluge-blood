@@ -84,8 +84,8 @@ pub enum Viscosity {
 
 pub fn Options.with_viscosity(move opt: Options, v: Viscosity) -> Options {
     match v {
-        .Inviscid => Options { viscosity: 0.0, viscosity_model: .Component, wall_friction: 0.0, ..opt },
-        .Component { nu, wall_friction } => Options { viscosity: nu, viscosity_model: .Component, wall_friction, ..opt },
+        .Inviscid => Options { viscosity: 0.0, viscosity_model: .Component, rheology: .Newtonian, wall_friction: 0.0, ..opt },
+        .Component { nu, wall_friction } => Options { viscosity: nu, viscosity_model: .Component, rheology: .Newtonian, wall_friction, ..opt },
         .Strain { nu, wall_friction } => Options { viscosity: nu, viscosity_model: .Strain, wall_friction, ..opt },
     }
 }
@@ -189,8 +189,39 @@ pub fn Options.validate(opt: Options) fails { Error } {
     if !(opt.compression >= 0.0 && std.f32.is_finite(opt.compression)) {
         fail Error { kind: .InvalidOptions, field: "compression", detail: "must be finite and >= 0" }
     }
-    if !(opt.relative_tolerance >= 0.0 && opt.absolute_tolerance >= 0.0) {
-        fail Error { kind: .InvalidOptions, field: "tolerance", detail: "relative and absolute tolerances must be >= 0" }
+    if !(opt.residual_advection >= 0.0 && opt.residual_advection <= 1.0) {
+        fail Error { kind:.InvalidOptions, field:"residual_advection", detail:"expected a fraction in [0, 1]" }
+    }
+    if !(opt.floor_drag >= 0.0 && opt.floor_drag <= 1.0) {
+        fail Error { kind:.InvalidOptions, field:"floor_drag", detail:"expected a fraction in [0, 1]" }
+    }
+    for a in opt.acceleration {
+        if !std.f32.is_finite(a) { fail Error { kind:.InvalidOptions, field:"acceleration", detail:"expected three finite components" } }
+    }
+    match opt.rheology {
+        .Newtonian => {},
+        .PowerLaw { consistency,index,min_nu,max_nu } => {
+            if !(consistency >= 0.0 && index > 0.0 && min_nu >= 0.0 && max_nu >= min_nu &&
+                std.f32.is_finite(consistency) && std.f32.is_finite(index) && std.f32.is_finite(max_nu)) {
+                fail Error { kind:.InvalidOptions, field:"rheology.PowerLaw", detail:"expected finite nonnegative consistency, positive index and ordered nonnegative bounds" }
+            }
+        },
+        .Carreau { zero_nu,inf_nu,lambda,index } => {
+            if !(zero_nu >= 0.0 && inf_nu >= 0.0 && lambda >= 0.0 && index > 0.0 &&
+                std.f32.is_finite(zero_nu) && std.f32.is_finite(inf_nu) && std.f32.is_finite(lambda) && std.f32.is_finite(index)) {
+                fail Error { kind:.InvalidOptions, field:"rheology.Carreau", detail:"expected finite nonnegative viscosities and relaxation time, and a positive index" }
+            }
+        },
+        .Bingham { plastic_nu,yield_stress,max_nu } => {
+            if !(plastic_nu >= 0.0 && yield_stress >= 0.0 && max_nu >= plastic_nu &&
+                std.f32.is_finite(yield_stress) && std.f32.is_finite(max_nu)) {
+                fail Error { kind:.InvalidOptions, field:"rheology.Bingham", detail:"expected nonnegative yield stress and finite viscosity bounds with max_nu >= plastic_nu" }
+            }
+        },
+    }
+    if !(opt.relative_tolerance >= 0.0 && opt.absolute_tolerance >= 0.0 &&
+        std.f32.is_finite(opt.relative_tolerance) && std.f32.is_finite(opt.absolute_tolerance)) {
+        fail Error { kind: .InvalidOptions, field: "tolerance", detail: "relative and absolute tolerances must be finite and >= 0" }
     }
     if !std.f32.is_finite(opt.gravity) {
         fail Error { kind: .InvalidOptions, field: "gravity", detail: "must be finite" }
@@ -198,7 +229,7 @@ pub fn Options.validate(opt: Options) fails { Error } {
 }
 
 pub fn Grid.from_dimensions(width: f32, depth: f32, height: f32, h: f32) -> Grid fails { Error } {
-    if !(h > 0.0 && std.f32.is_finite(h)) {
+    if !(h > 0.0 && std.f32.is_finite(h) && std.f32.is_finite(1.0/h)) {
         fail Error { kind: .InvalidGrid, field: "h", detail: "cell spacing must be finite and > 0" }
     }
     if !(std.f32.is_finite(width) && std.f32.is_finite(depth) && std.f32.is_finite(height)) {
@@ -207,14 +238,21 @@ pub fn Grid.from_dimensions(width: f32, depth: f32, height: f32, h: f32) -> Grid
     if !(width >= 2.0*h && depth >= 2.0*h && height >= 2.0*h) {
         fail Error { kind: .InvalidGrid, field: "dimensions", detail: "each extent must be at least 2*h" }
     }
+    // Bound each quotient before casting or multiplying. A valid u32
+    // volume cannot contain a single axis this long (six-cell minimum).
+    for extent in [width,depth,height] {
+        if extent/h >= 120000000.0 {
+            fail Error { kind:.InvalidGrid, field:"size", detail:"grid exceeds u32 indexing capacity" }
+        }
+    }
     let nx = 2 * std.f32.ceil(0.5*width/h).to_u64() + 4
     let ny = std.f32.ceil(depth/h).to_u64() + 4
     let nz = std.f32.ceil(height/h).to_u64() + 4
     let slab = nx * ny
-    let size = slab * nz
-    if size >= 4_294_967_295 {
+    if slab > 4_294_967_294u64 / nz {
         fail Error { kind: .InvalidGrid, field: "size", detail: "voxel count exceeds u32 index limit" }
     }
+    let size = slab * nz
     Grid { h, nx, ny, nz, slab, size }
 }
 
@@ -223,40 +261,54 @@ pub fn Grid.from_bounds(box: Box3, h: f32) -> Grid fails { Error } {
     Grid.from_dimensions(box.width, box.depth, box.height, h)?
 }
 
-/// Advance the solver by `dt_frame` seconds using automatic CFL-bounded serial substeps.
-/// Returns the number of substeps executed.
-pub fn Solver.advance(mut s: Solver, dt_frame: f64, cfl: f32) -> u64 fails { Error } {
-    if !(dt_frame > 0.0 && std.f64.is_finite(dt_frame)) {
-        fail Error { kind: .InvalidStep, field: "dt_frame", detail: "must be finite and > 0" }
-    }
+priv fn frame_target(s: Solver, dt_frame: f64, cfl: f32) -> f64 fails { Error } {
     let target = s.time + dt_frame
+    if !(dt_frame > 0.0 && std.f64.is_finite(target) && target > s.time) {
+        fail Error { kind:.InvalidStep, field:"dt_frame", detail:"must advance the clock by a finite positive duration" }
+    }
+    if !(cfl > 0.0 && std.f32.is_finite(cfl)) {
+        fail Error { kind:.InvalidStep, field:"cfl", detail:"must be finite and > 0" }
+    }
+    s.config.validate()?
+    target
+}
+
+priv fn frame_step(s: Solver, target: f64, cfl: f32) -> (f32,bool) fails { Error } {
+    let peak = s.speed()
+    for flux in s.imposed { peak = std.num.max(peak,std.f32.abs(flux.speed)) }
+    for face in s.moving { peak = std.num.max(peak,std.f32.abs(face.speed)) }
+    let bound = s.step_bound(peak,cfl)
+    let remaining = (target-s.time).to_f32()
+    let dt = std.num.min(remaining,bound)
+    if !(dt > 0.0 && std.f32.is_finite(dt) && s.time + dt.to_f64() > s.time) {
+        fail Error { kind:.InvalidStep, field:"dt", detail:"CFL step is not representable at this clock value" }
+    }
+    (dt,dt == remaining)
+}
+
+/// Advance using CFL-bounded serial substeps. Snap only the final f32 step's
+/// rounding error to the requested f64 clock, even for sub-microsecond frames.
+pub fn Solver.advance(mut s: Solver, dt_frame: f64, cfl: f32) -> u64 fails { Error } {
+    let target = frame_target(s,dt_frame,cfl)?
     let steps = 0u64
-    while s.time + 1.0e-7 < target {
-        let rem = (target - s.time).to_f32()
-        let bound = s.step_bound(s.speed(), cfl)
-        let dt = std.num.min(rem, bound)
-        if dt <= 1.0e-7 { break }
+    while s.time < target {
+        let (dt,last) = frame_step(s,target,cfl)?
         s.step(dt)
         steps += 1
+        if last { s.time = target }
     }
     steps
 }
 
-/// Advance the solver by `dt_frame` seconds using automatic CFL-bounded parallel substeps.
-/// Returns the number of substeps executed.
+/// Advance using the same CFL schedule as the serial solver.
 pub fn Solver.advance_parallel(mut s: Solver, dt_frame: f64, cfl: f32) -> u64 needs { std.tasks.Tasks } fails { Error } {
-    if !(dt_frame > 0.0 && std.f64.is_finite(dt_frame)) {
-        fail Error { kind: .InvalidStep, field: "dt_frame", detail: "must be finite and > 0" }
-    }
-    let target = s.time + dt_frame
+    let target = frame_target(s,dt_frame,cfl)?
     let steps = 0u64
-    while s.time + 1.0e-7 < target {
-        let rem = (target - s.time).to_f32()
-        let bound = s.step_bound(s.speed(), cfl)
-        let dt = std.num.min(rem, bound)
-        if dt <= 1.0e-7 { break }
+    while s.time < target {
+        let (dt,last) = frame_step(s,target,cfl)?
         s.step_parallel(dt)
         steps += 1
+        if last { s.time = target }
     }
     steps
 }
@@ -266,20 +318,24 @@ pub fn Solver.from_options(grid: Grid, capacity: u64, move config: Options) -> S
     Solver.new(grid, capacity, move config)
 }
 
-/// Non-trapping marker insertion. Returns false if the coordinate lies outside
-/// the interior domain or inside a solid cell.
+// Match cell_at and the P2G kernels exactly, including rounding at a wall.
+priv fn interior_point(g: Grid, x: f32, y: f32, z: f32) -> bool {
+    let inv = 1.0 / g.h
+    let ix = x*inv + g.nx.to_f32()*0.5
+    let iy = y*inv + 2.0
+    let iz = z*inv + 2.0
+    ix >= 2.0 && ix < (g.nx-2).to_f32() && iy >= 2.0 && iy < (g.ny-2).to_f32() &&
+        iz >= 2.0 && iz < (g.nz-2).to_f32()
+}
+
+/// Non-trapping marker insertion. Returns false for invalid velocities,
+/// coordinates outside the interior domain or positions inside solids.
 pub fn Solver.try_add(mut s: Solver, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) -> bool {
-    if !std.f32.is_finite(x + y + z + vx + vy + vz) { return false }
     let g = s.grid
-    let ix = x / g.h + g.nx.to_f32() * 0.5
-    let iy = y / g.h + 2.0
-    let iz = z / g.h + 2.0
-    if ix < 2.0 || ix >= (g.nx - 2).to_f32() || iy < 2.0 || iy >= (g.ny - 2).to_f32() || iz < 2.0 || iz >= (g.nz - 2).to_f32() {
-        return false
-    }
+    if !interior_point(g,x,y,z) || !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz) { return false }
     let cell = g.cell(x, y, z)
     if cell >= s.solid.len() || s.solid[cell] != 0 { return false }
-    s.particles.push(Particle { x, y, z, vx, vy, vz })
+    s.add(x,y,z,vx,vy,vz)
     true
 }
 

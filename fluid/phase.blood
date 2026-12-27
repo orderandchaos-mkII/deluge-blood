@@ -20,13 +20,15 @@ pub struct Phase {
 pub fn Solver.add_phase(mut s: Solver, phase: Phase) -> u8 {
     assert phase.density > 0.0 && std.f32.is_finite(phase.density)
     assert phase.viscosity >= 0.0 && std.f32.is_finite(phase.viscosity)
+    for component in phase.color { assert std.f32.is_finite(component) }
     assert s.phases.len() < 255
     let id = s.phases.len().to_u8()
     s.phases.push(phase)
+    if id == 0 { ensure_phase_arrays(mut s) }
     id
 }
 
-/// Returns true when multi-phase physics or per-particle colors are active.
+/// Returns true when the variable-density pressure projection is active.
 pub fn Solver.is_multiphase(s: Solver) -> bool {
     s.phases.len() > 1 && !s.particle_phase.is_empty()
 }
@@ -34,7 +36,10 @@ pub fn Solver.is_multiphase(s: Solver) -> bool {
 /// Ensure phase/color side arrays match `s.particles.len()`, backfilling
 /// earlier untagged particles with phase 0.
 priv fn ensure_phase_arrays(mut s: Solver) {
-    let base_col = if !s.phases.is_empty() { s.phases[0].color } else { [0.22f32, 0.58, 0.86] }
+    let base_col = s.phases[0].color
+    let n = s.particles.len()
+    if s.particle_phase.len() > n { s.particle_phase.truncate(n) }
+    if s.particle_color.len() > n { s.particle_color.truncate(n) }
     while s.particle_phase.len() < s.particles.len() { s.particle_phase.push(0u8) }
     while s.particle_color.len() < s.particles.len() { s.particle_color.push(base_col) }
 }
@@ -42,10 +47,10 @@ priv fn ensure_phase_arrays(mut s: Solver) {
 /// Insert a single marker carrying a specific phase ID.
 pub fn Solver.add_phased(mut s: Solver, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, phase_id: u8) {
     assert phase_id.to_u64() < s.phases.len()
-    ensure_phase_arrays(mut s)
+    let i = s.particles.len()
     s.add(x, y, z, vx, vy, vz)
-    s.particle_phase.push(phase_id)
-    s.particle_color.push(s.phases[phase_id.to_u64()].color)
+    s.particle_phase[i] = phase_id
+    s.particle_color[i] = s.phases[phase_id.to_u64()].color
 }
 
 /// Fill a box region with markers tagged with `phase_id`.
@@ -60,9 +65,9 @@ pub fn Solver.seed_phase(mut s: Solver, phase_id: u8, sample: (f32, f32, f32) ->
     let before = s.particles.len()
     s.seed(sample)
     let col = s.phases[phase_id.to_u64()].color
-    for _ in before..s.particles.len() {
-        s.particle_phase.push(phase_id)
-        s.particle_color.push(col)
+    for i in before..s.particles.len() {
+        s.particle_phase[i] = phase_id
+        s.particle_color[i] = col
     }
 }
 
@@ -73,10 +78,11 @@ priv fn deposit_phase_fields(mut s: Solver) {
     let n = s.grid.size
     if s.cell_density.len() != n { s.cell_density = Vec.filled<f32>(n, 1.0) }
     if s.cell_viscosity.len() != n { s.cell_viscosity = Vec.filled<f32>(n, s.config.viscosity) }
-    let wsum = Vec.filled<f32>(n, 0.0)
-    let rsum = Vec.filled<f32>(n, 0.0)
-    let vsum = Vec.filled<f32>(n, 0.0)
-    let ref_rho = std.num.max(1.0e-3f32, s.phases[0].density)
+    if s.phase_volume.len() != n { s.phase_volume = Vec.filled<f32>(n, 0.0) }
+    std.slice.fill(mut s.phase_volume, 0.0)
+    std.slice.fill(mut s.cell_density, 0.0)
+    std.slice.fill(mut s.cell_viscosity, 0.0)
+    let ref_rho = s.phases[0].density
     let g = s.grid
     let inv = 1.0 / g.h
     let half = g.nx.to_f32() * 0.5
@@ -92,14 +98,15 @@ priv fn deposit_phase_fields(mut s: Solver) {
         let ph = if pid < s.phases.len() { s.phases[pid] } else { s.phases[0] }
         let rel_rho = cap(ph.density / ref_rho, 0.05, 20.0)
         let nu = if ph.viscosity > 0.0 { ph.viscosity } else { s.config.viscosity }
-        wsum[cell] += 1.0
-        rsum[cell] += rel_rho
-        vsum[cell] += nu
+        let vol = s.particle_weight(i)
+        s.phase_volume[cell] += vol
+        s.cell_density[cell] += vol*rel_rho
+        s.cell_viscosity[cell] += vol*nu
     }
     for i in 0..n {
-        if wsum[i] > 0.0 {
-            s.cell_density[i] = rsum[i] / wsum[i]
-            s.cell_viscosity[i] = vsum[i] / wsum[i]
+        if s.phase_volume[i] > 0.0 {
+            s.cell_density[i] = cap(s.cell_density[i] / s.phase_volume[i], 0.05, 20.0)
+            s.cell_viscosity[i] /= s.phase_volume[i]
         } else {
             s.cell_density[i] = 1.0
             s.cell_viscosity[i] = s.config.viscosity
@@ -109,7 +116,7 @@ priv fn deposit_phase_fields(mut s: Solver) {
 
 /// Returns true if any registered phase specifies a viscosity different from `Options.viscosity`.
 priv fn has_phase_viscosity(s: Solver) -> bool {
-    if !s.is_multiphase() { return false }
+    if s.particle_phase.is_empty() { return false }
     for ph in s.phases {
         if ph.viscosity > 0.0 { return true }
     }
@@ -197,111 +204,6 @@ priv fn project_multiphase(mut g: [f32], pressure: [f32], rho: [f32], cells: [u3
     }
 }
 
-/// Variable-density Jacobi-preconditioned CG for multi-phase pressure solves.
-/// Preserves exact symmetry `A_ij = -2 / (rho_i + rho_j)` and handles sealed
-/// regions with mean-RHS gauge fixing.
-@overflow(wrap)
-priv fn solve_pressure_multiphase(mut x: [f32], stencil: [f32], active: [u32], rho: [f32], nx: u64, slab: u64, passes: u64, rel: f32, abs: f32) -> Residual {
-    let n = active.len()
-    if n == 0 { return Residual {} }
-    let map = Vec.filled<u32>(x.len(), 0u32)
-    for j in 0..n { map[active[j].to_u64()] = (j + 1).to_u32() }
-    let xm = Vec.filled<u32>(n + 1, 0u32)
-    let xp = Vec.filled<u32>(n + 1, 0u32)
-    let ym = Vec.filled<u32>(n + 1, 0u32)
-    let yp = Vec.filled<u32>(n + 1, 0u32)
-    let zm = Vec.filled<u32>(n + 1, 0u32)
-    let zp = Vec.filled<u32>(n + 1, 0u32)
-    let wxm = Vec.filled<f32>(n + 1, 0.0)
-    let wxp = Vec.filled<f32>(n + 1, 0.0)
-    let wym = Vec.filled<f32>(n + 1, 0.0)
-    let wyp = Vec.filled<f32>(n + 1, 0.0)
-    let wzm = Vec.filled<f32>(n + 1, 0.0)
-    let wzp = Vec.filled<f32>(n + 1, 0.0)
-    let diag = Vec.filled<f32>(n + 1, 1.0)
-    let inv_d = Vec.filled<f32>(n + 1, 1.0)
-    let r = Vec.filled<f32>(n + 1, 0.0)
-    let z = Vec.filled<f32>(n + 1, 0.0)
-    let d = Vec.filled<f32>(n + 1, 0.0)
-    let ad = Vec.filled<f32>(n + 1, 0.0)
-    let initial = 0.0f64
-    for j in 0..n {
-        let k = active[j].to_u64()
-        let idx = j + 1
-        let ri = cap(rho[k], 0.05, 20.0)
-        let di = stencil[2 * j + 1]
-        diag[idx] = di
-        inv_d[idx] = if di > 1.0e-8 { 1.0 / di } else { 0.0 }
-        let nb_xm = map[k - 1]
-        let nb_xp = map[k + 1]
-        let nb_ym = map[k - nx]
-        let nb_yp = map[k + nx]
-        let nb_zm = map[k - slab]
-        let nb_zp = map[k + slab]
-        xm[idx] = nb_xm; xp[idx] = nb_xp
-        ym[idx] = nb_ym; yp[idx] = nb_yp
-        zm[idx] = nb_zm; zp[idx] = nb_zp
-        let sum = 0.0f32
-        if nb_xm != 0 { let w = 2.0 / (ri + cap(rho[k - 1], 0.05, 20.0)); wxm[idx] = w; sum += w * x[k - 1] }
-        if nb_xp != 0 { let w = 2.0 / (ri + cap(rho[k + 1], 0.05, 20.0)); wxp[idx] = w; sum += w * x[k + 1] }
-        if nb_ym != 0 { let w = 2.0 / (ri + cap(rho[k - nx], 0.05, 20.0)); wym[idx] = w; sum += w * x[k - nx] }
-        if nb_yp != 0 { let w = 2.0 / (ri + cap(rho[k + nx], 0.05, 20.0)); wyp[idx] = w; sum += w * x[k + nx] }
-        if nb_zm != 0 { let w = 2.0 / (ri + cap(rho[k - slab], 0.05, 20.0)); wzm[idx] = w; sum += w * x[k - slab] }
-        if nb_zp != 0 { let w = 2.0 / (ri + cap(rho[k + slab], 0.05, 20.0)); wzp[idx] = w; sum += w * x[k + slab] }
-        let res = stencil[2 * j] + (sum - di * x[k])
-        r[idx] = res
-        initial += (res * res).to_f64()
-    }
-    let rr = initial
-    let target = std.num.max(initial * (rel * rel).to_f64(), n.to_f64() * (abs * abs).to_f64())
-    let iterations = 0u64
-    if rr > target {
-        let rho_cg = 0.0f64
-        for i in 1..=n {
-            z[i] = r[i] * inv_d[i]
-            d[i] = z[i]
-            rho_cg += (r[i] * z[i]).to_f64()
-        }
-        for step in 0..passes {
-            let dot = 0.0f64
-            for i in 1..=n {
-                let off = wxm[i] * d[xm[i].to_u64()] + wxp[i] * d[xp[i].to_u64()] +
-                          wym[i] * d[ym[i].to_u64()] + wyp[i] * d[yp[i].to_u64()] +
-                          wzm[i] * d[zm[i].to_u64()] + wzp[i] * d[zp[i].to_u64()]
-                let v = diag[i] * d[i] - off
-                ad[i] = v
-                dot += (d[i] * v).to_f64()
-            }
-            if dot <= 0.0 || rho_cg <= 0.0 { break }
-            let alpha = (rho_cg / dot).to_f32()
-            rr = 0.0
-            let next = 0.0f64
-            for j in 0..n {
-                let i = j + 1
-                x[active[j].to_u64()] += alpha * d[i]
-                let rv = r[i] - alpha * ad[i]
-                r[i] = rv
-                rr += (rv * rv).to_f64()
-                let zv = rv * inv_d[i]
-                z[i] = zv
-                next += (rv * zv).to_f64()
-            }
-            iterations = step + 1
-            if rr <= target || next <= 0.0 { break }
-            let beta = (next / rho_cg).to_f32()
-            for i in 1..=n { d[i] = z[i] + beta * d[i] }
-            rho_cg = next
-        }
-    }
-    let peak = simd_max_abs_1(r, n)
-    Residual {
-        iterations,
-        initial: std.f32.sqrt((initial / n.to_f64()).to_f32()),
-        final_rms: std.f32.sqrt((rr / n.to_f64()).to_f32()),
-        maximum: peak,
-    }
-}
-
 /// Diffuse linear RGB pigment across miscible markers sharing cells or
 /// adjacent cells. Immiscible phases (`miscible: false`) keep crisp boundaries.
 @overflow(wrap)
@@ -325,12 +227,15 @@ pub fn Solver.diffuse_color(mut s: Solver, rate: f32, dt: f32) {
         let cell = (pv.x[i] * inv + half).to_u64() + g.nx * (pv.y[i] * inv + 2.0).to_u64() + g.slab * (pv.z[i] * inv + 2.0).to_u64()
         if cell >= n { continue }
         let c = s.particle_color[i]
-        sum_r[cell] += c[0]
-        sum_g[cell] += c[1]
-        sum_b[cell] += c[2]
-        cnt[cell] += 1.0
+        let volume = s.particle_weight(i)
+        sum_r[cell] += volume*c[0]
+        sum_g[cell] += volume*c[1]
+        sum_b[cell] += volume*c[2]
+        cnt[cell] += volume
     }
-    // One grid-level 6-neighbour smoothing step on miscible cell averages.
+    // Symmetric pair exchange. The amount moved between two cells is
+    // proportional to min(Vi,Vj), so the reverse edge moves exactly the
+    // opposite amount. At most six neighbours can each take one sixth.
     let avg_r = Vec.filled<f32>(n, 0.0)
     let avg_g = Vec.filled<f32>(n, 0.0)
     let avg_b = Vec.filled<f32>(n, 0.0)
@@ -339,19 +244,18 @@ pub fn Solver.diffuse_color(mut s: Solver, rate: f32, dt: f32) {
         let sr = sum_r[i] / cnt[i]
         let sg = sum_g[i] / cnt[i]
         let sb = sum_b[i] / cnt[i]
-        let nr = sr; let ng = sg; let nb = sb; let nw = 1.0f32
+        let nr = sr; let ng = sg; let nb = sb
         for j in [i - 1, i + 1, i - g.nx, i + g.nx, i - g.slab, i + g.slab] {
-            if cnt[j] > 0.0 && s.solid[j] == 0 {
-                let w = 0.25f32
-                nr += w * (sum_r[j] / cnt[j])
-                ng += w * (sum_g[j] / cnt[j])
-                nb += w * (sum_b[j] / cnt[j])
-                nw += w
+            if cnt[j] > 0.0 && s.solid[j] == 0 && s.solid[i] == 0 {
+                let w = std.num.min(cnt[i],cnt[j]) / (6.0*cnt[i])
+                nr += w * (sum_r[j] / cnt[j] - sr)
+                ng += w * (sum_g[j] / cnt[j] - sg)
+                nb += w * (sum_b[j] / cnt[j] - sb)
             }
         }
-        avg_r[i] = nr / nw
-        avg_g[i] = ng / nw
-        avg_b[i] = nb / nw
+        avg_r[i] = nr
+        avg_g[i] = ng
+        avg_b[i] = nb
     }
     let blend = cap(1.0 - std.f32.exp(-rate * dt), 0.0, 1.0)
     for i in 0..np {

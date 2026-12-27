@@ -1,5 +1,91 @@
 namespace deluge
 
+priv fn mac_divergence(s: Solver, i: u64) -> f32 {
+    let f = 3 * i
+    let v = s.velocity.view_of()
+    v[f + 3] - v[f] + v[f + 3 * s.grid.nx + 1] - v[f + 1] + v[f + 3 * s.grid.slab + 2] - v[f + 2]
+}
+
+test "variable-density projection handles two sealed regions and an open pool independently" {
+    let g = Grid.new(1.5, 1.0, 1.0, 0.125)
+    let s = Solver.new(g, 0, Options { transfer: .Pic, relative_tolerance: 1.0e-6, absolute_tolerance: 1.0e-8, max_iterations: 220 })
+    g.obstacle(mut s.solid, bounds(-0.25, 0.5, 0.5, 0.25, 1.0, 1.0))
+    g.obstacle(mut s.solid, bounds(0.25, 0.5, 0.5, 0.25, 1.0, 1.0))
+    let heavy = s.add_phase(Phase { density: 1200.0 })
+    let light = s.add_phase(Phase { density: 600.0 })
+    s.seed_phase(heavy) { _,_,z => if z < 0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    s.seed_phase(light) { x,_,z => if x < 0.25 && z >= 0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    s.prescribe(.MinX, 1, 1, 0.25)
+    let mismatch = 0.25f32 / (3.0 * 8.0 * 8.0)
+    for _ in 0..2u64 {
+        s.step(0.001)
+        assert s.stats.sealed_regions == 2
+        assert std.f32.abs(s.stats.flux_mismatch - mismatch) < 1.0e-7
+        assert s.stats.final_rms < 1.0e-6
+        for cell in s.active[..s.wet] {
+            let i = cell.to_u64()
+            let (x,_,_) = g.center(i)
+            let expected = if x < -0.375 { -mismatch } else { 0.0f32 }
+            assert std.f32.abs(mac_divergence(s,i) - expected) < 2.0e-6
+        }
+    }
+}
+
+test "free-surface pressure gradients match the solved stencil on every liquid-air face" {
+    for phases in [false, true] {
+        for ghost in [false, true] {
+            for tension in [0.0f32, 0.002] {
+                let g = Grid.new(1.0, 1.0, 1.0, 0.0625)
+                let s = Solver.new(g, 0, Options { ghost_surface: ghost, surface_tension: tension,
+                    transfer: .Pic, relative_tolerance: 1.0e-6, absolute_tolerance: 1.0e-8, max_iterations: 140 })
+                let box = bounds(0.0, 0.5, 0.205, 0.5, 0.75, 0.41)
+                if phases {
+                    let _ = s.add_phase(Phase { density: 1000.0 })
+                    let light = s.add_phase(Phase { density: 350.0 })
+                    s.fill_phase(box, 0.3, 0.0, 0.0, light)
+                } else { s.fill(box, 0.3, 0.0, 0.0) }
+                s.step(0.004)
+                assert s.stats.final_rms < 1.0e-6
+                for cell in s.active[..s.wet] {
+                    assert std.f32.abs(mac_divergence(s, cell.to_u64())) < 2.0e-6
+                }
+            }
+        }
+    }
+}
+
+test "a flat capillary interface at rest has no pressure jump or wall currents" {
+    let g = Grid.new(1.0, 1.0, 1.0, 0.0625)
+    let s = Solver.new(g, 0, Options { gravity: 0.0, ghost_surface: true, surface_tension: 0.002 })
+    s.fill(bounds(0.0, 0.5, 0.25, 1.0, 1.0, 0.5), 0.0, 0.0, 0.0)
+    s.step(0.01)
+    assert s.speed() < 1.0e-7
+    for p in s.pressure { assert std.f32.abs(p) < 1.0e-7 }
+}
+
+test "capillary pressure inside a resolved sphere tracks the Young-Laplace jump" {
+    let radius = 0.25f32
+    let sigma = 0.002f32
+    let dt = 0.005f32
+    for method in [Preconditioner.Mic, Preconditioner.Multigrid] {
+        let g = Grid.new(1.0,1.0,1.0,0.03125)
+        let s = Solver.new(g,0,Options { gravity:0.0, preconditioner:method, ghost_surface:true,
+            surface_tension:sigma, max_iterations:140, absolute_tolerance:1.0e-9, relative_tolerance:1.0e-6 })
+        s.seed { x,y,z =>
+            if x*x+(y-0.5)*(y-0.5)+(z-0.5)*(z-0.5) < radius*radius { .Some([0.0,0.0,0.0]) } else { .None }
+        }
+        s.step(dt)
+        let expected = 2.0 * sigma * dt / (g.h * radius)
+        let observed = s.pressure[g.cell(0.0,0.5,0.5)]
+        assert std.f32.abs(observed / expected - 1.0) < 0.10
+        assert s.stats.final_rms < 1.0e-7
+        for cell in s.active[..s.wet] { assert std.f32.abs(mac_divergence(s,cell.to_u64())) < 1.0e-6 }
+        let stable = s.step_bound(0.0,0.75)
+        s.config.surface_tension *= 4.0
+        assert std.f32.abs(2.0*s.step_bound(0.0,0.75)-stable) < 1.0e-7
+    }
+}
+
 test "sealed compartments retain hydrostatic gradients independently of open liquid" {
     let g = Grid.new(1.5,1.0,1.0,0.125)
     let s = Solver.new(g,0,Options { transfer:.Pic,relative_tolerance:0.000001,absolute_tolerance:0.00000001,max_iterations:160 })

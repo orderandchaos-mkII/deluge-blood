@@ -1,0 +1,64 @@
+namespace deluge
+
+priv fn secondary(x: f32, z: f32, speed: f32) -> WhitewaterParticle {
+    WhitewaterParticle { x,y:0.5,z,vx:speed,vy:0.0,vz:0.0,life:1.0,max_life:1.0,radius:0.004,kind:.Spray }
+}
+
+priv fn water_column(g: Grid) -> Whitewater {
+    let ww = Whitewater.new(g,WhitewaterOptions { emit_rate:0.0 })
+    ww.particles.push(secondary(0.0,0.21875,1.0))
+    ww.particles.push(secondary(0.0,0.46875,1.0))
+    ww.particles.push(secondary(0.0,0.84375,1.0))
+    ww
+}
+
+test "submerged bubbles rise, surface foam follows the liquid and spray falls independent of substeps" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let sim = Solver.new(g,0,Options {})
+    sim.fill(bounds(0.0,0.5,0.25,1.0,1.0,0.5),0.0,0.0,0.0)
+    // Freeze the carrier at constant velocity to isolate secondary dynamics.
+    sim.wet = 1
+    for i in 0..g.size { sim.velocity[3*i] = 0.25 }
+    let a = water_column(g)
+    let b = water_column(g)
+    a.step(sim,0.04)
+    for _ in 0..8u64 { b.step(sim,0.005) }
+    let (spray,foam,bubble) = a.counts()
+    assert spray == 1 && foam == 1 && bubble == 1
+    let p = a.particles[0]
+    assert p.kind is .Bubble && p.z > 0.21875 && p.vz > 0.0
+    let f = a.particles[1]
+    assert f.kind is .Foam && f.z == 0.46875 && f.vz == 0.0 && f.vx > 0.25 && f.vx < 0.26
+    let s = a.particles[2]
+    assert s.kind is .Spray && s.z < 0.84375 && s.vz < -0.39
+    for i in 0..3u64 {
+        let u = a.particles[i]; let v = b.particles[i]
+        assert u.kind == v.kind
+        assert std.f32.abs(u.vx-v.vx)+std.f32.abs(u.vz-v.vz) < 0.000002
+        assert std.f32.abs(u.x-v.x)+std.f32.abs(u.z-v.z) < 0.000002
+    }
+}
+
+test "transverse shear can entrain whitewater while rigid translation cannot" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let sim = Solver.new(g,0,Options {})
+    sim.fill(bounds(0.0,0.5,0.5,1.0,1.0,1.0),0.0,0.0,0.0)
+    sim.wet = 1
+    let ww = Whitewater.new(g,WhitewaterOptions { max_particles:32,min_speed:0.2,emit_rate:10.0 })
+    for i in 0..g.size { sim.velocity[3*i] = 2.0 }
+    ww.step(sim,0.01)
+    assert ww.particles.is_empty()
+    for i in 0..g.size {
+        let (_,y,_) = g.center(i)
+        if y > 0.5 { sim.velocity[3*i] = -2.0 }
+    }
+    ww.step(sim,0.01)
+    let (_,_,bubbles) = ww.counts()
+    assert bubbles == 32
+    sim.add_outflow(.MaxX)
+    ww.options.emit_rate = 0.0
+    ww.particles.clear()
+    ww.particles.push(secondary(0.499,0.25,3.0))
+    ww.step(sim,0.001)
+    assert ww.particles.is_empty()
+}

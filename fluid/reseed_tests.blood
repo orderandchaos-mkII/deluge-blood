@@ -1,0 +1,104 @@
+namespace deluge
+
+priv fn make_mixed_cloud() -> Solver {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { transfer:.Apic, gravity:0.0 })
+    let red = s.add_phase(Phase { density:1000.0, color:[1.0,0.0,0.0] })
+    let blue = s.add_phase(Phase { density:500.0, color:[0.0,0.0,1.0] })
+    // Merges at the front of the array invalidate pre-compaction bucket indices.
+    for i in 0..15u64 {
+        let u = i.to_f32()*0.002
+        s.add_phased(-0.34+u,0.18,0.18,u*4.0,u,1.0-u,red)
+        s.particle_color[i][1] = u*8.0
+    }
+    s.add_phased(0.1875,0.1875,0.1875,-2.0,0.5,0.3,blue)
+    s.add_phased(0.3125,0.3125,0.3125,1.0,0.0,0.0,red)
+    s
+}
+
+test "reseeding keeps sparse parents attached to their own cell after earlier merges" {
+    let s = make_mixed_cloud()
+    let initial = s.volume()
+    let stats = s.reseed(ReseedOptions { target_per_cell:6, max_per_cell:8 })
+    assert stats.merged == 9 && stats.spawned == 10
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        let blue = p.x > 0.125 && p.x < 0.25
+        assert s.particle_phase[i] == (if blue { 1u8 } else { 0u8 })
+        if blue { assert s.particle_color[i][2] == 1.0 && p.vx == -2.0 }
+    }
+    assert s.volume() == initial
+}
+
+test "ordinary insertion in a phased tank consistently uses phase zero" {
+    let s = make_mixed_cloud()
+    s.add(0.0,0.75,0.25,0.0,0.0,0.0)
+    assert s.try_add(-0.125,0.75,0.25,0.0,0.0,0.0)
+    let n = s.particles.len()
+    assert s.particle_phase.len() == n && s.particle_color.len() == n
+    for i in n-2..n { assert s.particle_phase[i] == 0 && s.particle_color[i][0] == 1.0 }
+}
+
+test "variable-density scatter conserves mass-weighted momentum at coincident markers" {
+    for transfer in [Transfer.Pic,Transfer.Apic,Transfer.Flip { fraction:0.5 }] {
+        let g = Grid.new(1.0,1.0,1.0,0.125)
+        let s = Solver.new(g,2,Options { transfer, gravity:0.0 })
+        let a = s.add_phase(Phase { density:1000.0 })
+        let b = s.add_phase(Phase { density:500.0 })
+        s.add_phased(0.0625,0.5625,0.5625,1.0,0.0,0.0,a)
+        s.add_phased(0.0625,0.5625,0.5625,-2.0,0.0,0.0,b)
+        s.step(0.01)
+        assert std.f32.abs(2.0*s.particles.at(0).vx+s.particles.at(1).vx) < 1.0e-6
+    }
+}
+
+// Fluid density is constant within each phase. These ten integrals therefore
+// check its mass, centre of mass, vector momentum and RGB pigment content.
+priv fn phase_moments(s: Solver, tag: u8) -> [f64; 10] {
+    let moments = [0.0f64; 10]
+    for i in 0..s.particles.len() {
+        if s.particle_phase[i] != tag { continue }
+        let p = s.particles.at(i)
+        let c = s.particle_color[i]
+        let row = [1.0f32,p.x,p.y,p.z,p.vx,p.vy,p.vz,c[0],c[1],c[2]]
+        for j in 0..10u64 { moments[j] += row[j].to_f64()*s.particle_weight(i).to_f64() }
+    }
+    moments
+}
+
+test "repeated split and merge conserve per-phase moments and survive a checkpoint restart" {
+    let s = make_mixed_cloud()
+    let before = [phase_moments(s,0u8),phase_moments(s,1u8)]
+    for _ in 0..3u64 {
+        let _ = s.reseed(ReseedOptions { min_per_cell:4, target_per_cell:10, max_per_cell:12 })
+        let _ = s.reseed(ReseedOptions { min_per_cell:1, target_per_cell:3, max_per_cell:5 })
+        for tag in 0..2u64 {
+            let after = phase_moments(s,tag.to_u8())
+            for k in 0..10u64 { assert std.f64.abs(after[k]-before[tag][k]) < 3.0e-6 }
+        }
+    }
+    s.step(0.002)
+    let checkpoint = s.save_checkpoint()
+    let other = Solver.new(s.grid,0,s.config.clone())
+    other.load_checkpoint(checkpoint)?
+    assert s.volume() == other.volume() && s.particle_weights == other.particle_weights
+    s.step(0.001)
+    other.step(0.001)
+    assert s.save_checkpoint() == other.save_checkpoint()
+}
+
+test "miscible pigment diffusion conserves integrated colour with unequal marker volumes" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options {})
+    let red = s.add_phase(Phase { color:[1.0,0.0,0.0] })
+    let blue = s.add_phase(Phase { color:[0.0,0.0,1.0] })
+    s.add_phased(-0.0625,0.5,0.5,0.0,0.0,0.0,red)
+    for i in 0..9u64 { s.add_phased(0.0625,0.51+0.001*i.to_f32(),0.5,0.0,0.0,0.0,blue) }
+    let _ = s.reseed(ReseedOptions { max_per_cell:8,target_per_cell:4 })
+    for _ in 0..5u64 { s.diffuse_color(10.0,0.1) }
+    let a = phase_moments(s,red)
+    let b = phase_moments(s,blue)
+    assert a[9] > 0.01 && b[7] > 0.01
+    assert std.f64.abs(a[7]+b[7]-1.0) < 1.0e-6
+    assert std.f64.abs(a[9]+b[9]-9.0) < 1.0e-6
+}

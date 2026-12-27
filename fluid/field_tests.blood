@@ -68,12 +68,14 @@ test "SIMD splat matches scalar accumulation across arbitrary bounds" {
         xyz[i] = 0.41*uniform(state)-0.19
     }
     let options = SurfaceOptions { samples_per_cell:2.1, radius:1.15 }
-    let (f_simd,cloud) = prepare_cloud(xyz,0.04,options)?
+    let f_simd = Field.empty()
+    let cloud = SurfaceWorkspace.new()
+    let search = prepare_surface(mut cloud,xyz,[],0.04,options,mut f_simd)?
     let f_ref = Vec.filled<f32>(f_simd.density.len(),0.0)
     let shapes = Vec.filled<Kernel>(cloud.ids.len(),Kernel {})
-    fit(cloud.ordered,cloud.offsets,cloud.search,0,mut shapes)
-    splat_simd(shapes,cloud.search,0,mut f_simd.density)
-    splat_scalar(shapes,cloud.search,0,mut f_ref)
+    fit(cloud.ordered,cloud.offsets,[],search,0,mut shapes)
+    splat_simd(shapes,search,0,mut f_simd.density)
+    splat_scalar(shapes,search,0,mut f_ref)
     for i in 0..f_ref.len() {
         assert std.f32.to_bits(f_simd.density[i]) == std.f32.to_bits(f_ref[i])
     }
@@ -114,4 +116,30 @@ test "SIMD vector helpers match scalar arithmetic across unaligned lengths" {
         simd_lerp_slice(a,b,0.25,mut l_simd,n+1)
         for i in 0..=n { assert std.f32.abs(l_simd[i]-std.f32.lerp(a[i],b[i],0.25)) < 0.000001 }
     }
+}
+
+test "weighted kernels preserve density when each source becomes two coincident half markers" {
+    let grid = Grid.new(1.0,1.0,1.0,0.0625)
+    let s = Solver.new(grid,0,Options {})
+    s.fill(bounds(0.0,0.5,0.5,0.5,0.5,0.5),0.0,0.0,0.0)
+    let frame = s.snapshot()
+    let split = Vec.with_capacity<f32>(frame.xyz.len()*2)
+    for i in 0..s.particles.len() {
+        for _ in 0..2u64 { for j in 0..3u64 { split.push(frame.xyz[3*i+j]) } }
+    }
+    let weights = Vec.filled<f32>(split.len()/3,0.5)
+    let opt = SurfaceOptions {}
+    let original = reconstruct(frame.xyz,grid.h,opt)?
+    let field = reconstruct_weighted(split,weights,grid.h,opt)?
+    assert field.density.len() == original.density.len()
+    for i in 0..field.density.len() {
+        assert std.f32.abs(field.density[i]-original.density[i]) < 0.00003
+    }
+    provide { std.tasks.PoolTasks } {
+        let other = reconstruct_weighted_parallel(split,weights,grid.h,opt)?
+        assert other.support == field.support && other.density == field.density
+    }
+    assert (try reconstruct_weighted(split,weights[..1],grid.h,opt)) is .Err(.InvalidInput)
+    weights[0] = 0.0
+    assert (try reconstruct_weighted(split,weights,grid.h,opt)) is .Err(.InvalidInput)
 }

@@ -1,12 +1,12 @@
 // Affine particle-to-grid and grid-to-particle transfer, following Jiang
 // et al. (2015), using the trilinear basis of each of the three MAC lattices.
-// Optional support-adaptive APIC/PIC soft-switch (Yao & Zhao, 2026) attenuates
+// A support-adaptive APIC/PIC blend inspired by Yao & Zhao (2026) attenuates
 // affine gradients in depleted cells to prevent thin-sheet/droplet noise.
 namespace deluge
 
 @inline(always)
 @overflow(wrap)
-priv fn affine_scatter(mut g: [f32], mut m: [f32], c: [f32], r: u64, axis: u64, row: u64, slab: u64, value: f32, scale: f32, x: f32, y: f32, z: f32) {
+priv fn affine_scatter(mut g: [f32], mut m: [f32], mut inertia: [f32], volume: f32, rho: f32, c: [f32], r: u64, axis: u64, row: u64, slab: u64, z0: u64, z1: u64, value: f32, scale: f32, x: f32, y: f32, z: f32) {
     let i = x.to_u64()
     let j = y.to_u64()
     let k = z.to_u64()
@@ -14,21 +14,30 @@ priv fn affine_scatter(mut g: [f32], mut m: [f32], c: [f32], r: u64, axis: u64, 
     let dy = y - j.to_f32()
     let dz = z - k.to_f32()
     let start = 3 * i + row * j + slab * k + axis
-    let cx = c[r] * scale
-    let cy = c[r + 1] * scale
-    let cz = c[r + 2] * scale
+    let cx = if c.is_empty() { 0.0f32 } else { c[r] * scale }
+    let cy = if c.is_empty() { 0.0f32 } else { c[r + 1] * scale }
+    let cz = if c.is_empty() { 0.0f32 } else { c[r + 2] * scale }
     let u = value - dx * cx - dy * cy - dz * cz
     let wz = 1.0 - dz
     for a in 0..2u64 {
+        if z1 != 0 && (k+a < z0 || k+a >= z1) { wz = dz; continue }
         let wy = 1.0 - dy
         for b in 0..2u64 {
-            let q = start + a * slab + b * row
+            let q = start + a * slab + b * row - z0*slab
             let v = u + a.to_f32() * cz + b.to_f32() * cy
-            let weight = wz * wy
+            let weight = wz * wy * volume
             let right = weight * dx
             let left = weight - right
             m[q] += left
             m[q + 3] += right
+            // Keep the volume quadrature separate from the mass used
+            // to normalize momentum when the phases have unequal density.
+            if !inertia.is_empty() {
+                left *= rho
+                right *= rho
+                inertia[q] += left
+                inertia[q+3] += right
+            }
             g[q] += left * v
             g[q + 3] += right * (v + cx)
             wy = dy
@@ -37,44 +46,63 @@ priv fn affine_scatter(mut g: [f32], mut m: [f32], c: [f32], r: u64, axis: u64, 
     }
 }
 
+// APIC and variable-volume or multi-phase PIC/FLIP share this scatter.
+// Empty gradients reduce it to ordinary trilinear transfer.
 @overflow(wrap)
-priv fn deposit_affine(pts: Particle.SoA, c: [f32], mut velocity: [f32], mut mass: [f32], mut occ: [u8], grid: Grid, adaptive: bool) {
+priv fn prepare_scatter(mut s: Solver) {
+    let grid = s.grid
+    let affine = s.config.transfer.is_affine()
+    let adaptive = affine && s.config.adaptive_apic
+    let phases = s.is_multiphase()
+    let n = s.particles.len()
+    if affine {
+        if s.gradients.len() > 9*n { s.gradients.truncate(9*n) }
+        if s.gradients.len() < 9*n {
+            s.gradients.reserve(9*n - s.gradients.len())
+            for _ in s.gradients.len()..9*n { s.gradients.push(0.0) }
+        }
+    }
+    if phases {
+        if s.face_inertia.len() != 3*grid.size { s.face_inertia = Vec.filled<f32>(3*grid.size,0.0) }
+        else { std.slice.fill(mut s.face_inertia,0.0) }
+    } else { s.face_inertia.clear() }
+    let v = s.particles.view_of()
+    if adaptive {
+        if s.apic_support.len() != grid.size { s.apic_support = Vec.filled<u8>(grid.size,0u8) }
+        else { std.slice.fill(mut s.apic_support,0u8) }
+        for i in 0..n {
+            let cell = grid.cell(v.x[i],v.y[i],v.z[i])
+            if s.apic_support[cell] < 4u8 { s.apic_support[cell] += 1u8 }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn deposit_weighted(mut s: Solver) {
+    prepare_scatter(mut s)
+    let grid = s.grid
     let row = grid.nx * 3
     let slab = grid.slab * 3
     let inv = 1.0 / grid.h
     let half = grid.nx.to_f32() * 0.5
-    let v = pts.view_of()
-    let n = v.x.len()
-    if adaptive {
-        // Yao & Zhao (2026): soft-switch APIC -> PIC in depleted cells (< 4 markers).
-        let counts = Vec.filled<u8>(grid.size, 0u8)
-        for i in 0..n {
-            let cell = (v.x[i] * inv + half).to_u64() + (v.y[i] * inv + 2.0).to_u64() * grid.nx + (v.z[i] * inv + 2.0).to_u64() * grid.slab
-            if counts[cell] < 8u8 { counts[cell] += 1u8 }
-        }
-        for i in 0..n {
-            let r = i * 9
-            let x = v.x[i] * inv + half
-            let y = v.y[i] * inv + 2.0
-            let z = v.z[i] * inv + 2.0
-            let cell = x.to_u64() + y.to_u64() * grid.nx + z.to_u64() * grid.slab
-            occ[cell] = 1
-            let alpha = cap(counts[cell].to_f32() * 0.25, 0.0, 1.0)
-            affine_scatter(mut velocity, mut mass, c, r, 0, row, slab, v.vx[i], alpha, x, y - 0.5, z - 0.5)
-            affine_scatter(mut velocity, mut mass, c, r + 3, 1, row, slab, v.vy[i], alpha, x - 0.5, y, z - 0.5)
-            affine_scatter(mut velocity, mut mass, c, r + 6, 2, row, slab, v.vz[i], alpha, x - 0.5, y - 0.5, z)
-        }
-        return
-    }
-    for i in 0..n {
+    let adaptive = s.config.transfer.is_affine() && s.config.adaptive_apic
+    let phases = s.is_multiphase()
+    let v = s.particles.view_of()
+    for i in 0..v.x.len() {
         let r = i * 9
         let x = v.x[i] * inv + half
         let y = v.y[i] * inv + 2.0
         let z = v.z[i] * inv + 2.0
-        occ[x.to_u64() + y.to_u64() * grid.nx + z.to_u64() * grid.slab] = 1
-        affine_scatter(mut velocity, mut mass, c, r, 0, row, slab, v.vx[i], 1.0, x, y - 0.5, z - 0.5)
-        affine_scatter(mut velocity, mut mass, c, r + 3, 1, row, slab, v.vy[i], 1.0, x - 0.5, y, z - 0.5)
-        affine_scatter(mut velocity, mut mass, c, r + 6, 2, row, slab, v.vz[i], 1.0, x - 0.5, y - 0.5, z)
+        let cell = x.to_u64() + y.to_u64() * grid.nx + z.to_u64() * grid.slab
+        s.occupied[cell] = 1
+        let alpha = if adaptive { s.apic_support[cell].to_f32()*0.25 } else { 1.0f32 }
+        let volume = s.particle_weight(i)
+        let rho = if phases {
+            cap(s.phases[s.particle_phase[i].to_u64()].density / s.phases[0].density, 0.05, 20.0)
+        } else { 1.0f32 }
+        affine_scatter(mut s.velocity,mut s.mass,mut s.face_inertia,volume,rho,s.gradients,r,0,row,slab,0,0,v.vx[i],alpha,x,y-0.5,z-0.5)
+        affine_scatter(mut s.velocity,mut s.mass,mut s.face_inertia,volume,rho,s.gradients,r+3,1,row,slab,0,0,v.vy[i],alpha,x-0.5,y,z-0.5)
+        affine_scatter(mut s.velocity,mut s.mass,mut s.face_inertia,volume,rho,s.gradients,r+6,2,row,slab,0,0,v.vz[i],alpha,x-0.5,y-0.5,z)
     }
 }
 

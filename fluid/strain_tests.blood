@@ -75,3 +75,19 @@ test "strain solve uses a prescribed boundary and keeps it fixed" {
     assert sim.velocity[3*i+2] == 1.0
     assert std.f32.abs(sim.velocity[3*(i+g.slab)+2]-0.75) < 0.000001
 }
+
+test "shear rate is objective and single registered phase viscosity drives strain" {
+    for sign in [-1.0f32,1.0] {
+        let s = spin_field(sign)
+        begin_strain(mut s.strain,s.mass,[],s.solid,s.occupied,s.grid)
+        let i = s.grid.cell(0.0,0.5,0.5)
+        assert shear_rate(s.strain,s.velocity,i,s.grid) == 1.0+sign
+    }
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { gravity:0.0 })
+    let p = s.add_phase(Phase { density:750.0,viscosity:0.1 })
+    s.seed_phase(p) { x,y,z => if z < 0.75 { .Some([y-0.5,x,0.0]) } else { .None } }
+    s.step(0.01)
+    assert !s.is_multiphase() && s.viscous_stats.iterations > 0
+    assert s.viscous_stats.final_rms < s.viscous_stats.initial*0.002
+}

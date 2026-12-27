@@ -98,9 +98,7 @@ priv fn coarsen_kind(fine: MgLevel, mut coarse: MgLevel) {
                     }
                 }
                 let cidx = ci + cj * cnx + ck * cslab
-                // Air dominates on coarsening (Dirichlet boundary preservation)
-                // unless strictly interior fluid; keep at least fluid where present
-                // when no air boundary touches it, or mark fluid if majority/any.
+                // Keep every aggregate containing liquid active.
                 if has_fluid { coarse.kind[cidx] = 2u8 }
                 else if has_air { coarse.kind[cidx] = 1u8 }
                 else { coarse.kind[cidx] = 0u8 }
@@ -232,7 +230,7 @@ priv fn empty_level() -> MgLevel {
 }
 
 @overflow(wrap)
-priv fn mg_setup(mut mg: Multigrid, g: Grid, solid: [u8], occupied: [u8]) {
+priv fn mg_setup(mut mg: Multigrid, g: Grid, solid: [u8], occupied: [u8], active: [u32], diag: [f32]) {
     let inx = g.nx - 4
     let iny = g.ny - 4
     let inz = g.nz - 4
@@ -264,7 +262,14 @@ priv fn mg_setup(mut mg: Multigrid, g: Grid, solid: [u8], occupied: [u8]) {
             }
         }
     }
-    compute_diag(mut mg.levels[0])
+    // The finest smoother must see the exact pressure boundary terms,
+    // including ghost fractions, open outlets and sealed-region gauges.
+    std.slice.fill(mut mg.levels[0].diag,0.0)
+    for j in 0..active.len() {
+        let k = active[j].to_u64()
+        let idx = k%g.nx-1 + ((k/g.nx)%g.ny-1)*fnx + (k/g.slab-1)*fslab
+        mg.levels[0].diag[idx] = diag[j+1]
+    }
     for l in 1..mg.levels.len() {
         let fine = std.Vec.replace(mut mg.levels, l - 1, empty_level()) ?? empty_level()
         coarsen_kind(fine, mut mg.levels[l])

@@ -112,7 +112,7 @@ priv struct Search {
 }
 
 @overflow(wrap)
-priv fn fit(ordered: [f32], start: [u32], cfg: Search, first: u64, mut result: [Kernel]) {
+priv fn fit(ordered: [f32], start: [u32], volumes: [f32], cfg: Search, first: u64, mut result: [Kernel]) {
     let inv = cfg.inv
     let row = cfg.row
     let slab = cfg.slab
@@ -156,6 +156,7 @@ priv fn fit(ordered: [f32], start: [u32], cfg: Search, first: u64, mut result: [
                         continue
                     }
                     let t = q * q
+                    if !volumes.is_empty() { t *= volumes[other] }
                     let tx = t * dx
                     let ty = t * dy
                     let tz = t * dz
@@ -225,6 +226,7 @@ priv fn fit(ordered: [f32], start: [u32], cfg: Search, first: u64, mut result: [
         if z - floor_z < 0.48 {
             gain *= 1.25
         }
+        if !volumes.is_empty() { gain *= volumes[a] }
         result[index] = Kernel { cx,cy,cz,rx,ry,rz,ax,ay,az,axy,axz,ayz,gain,weight:w }
     }
 }
@@ -275,41 +277,9 @@ priv fn splat_scalar(kernels: [Kernel], cfg: Search, first: u64, mut field: [f32
 
 priv fn density(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], cfg: Search) {
     let shapes = Vec.filled<Kernel>(ids.len(),Kernel {})
-    fit(ordered,start,cfg,0,mut shapes)
+    fit(ordered,start,[],cfg,0,mut shapes)
     for i in 0..ids.len() { weight[ids[i].to_u64()] = shapes[i].weight }
     splat_simd(shapes,cfg,0,mut field)
-}
-
-priv fn density_parallel(ordered: [f32], start: [u32], ids: [u32], mut weight: [f32], mut field: [f32], cfg: Search) needs { std.tasks.Tasks } {
-    let n = ids.len()
-    if n < 4096 || std.tasks.Tasks.width() < 2 {
-        density(ordered,start,ids,mut weight,mut field,cfg)
-        return
-    }
-    let shapes = Vec.filled<Kernel>(n,Kernel {})
-    std.tasks.par_for_chunks_mut(mut shapes,1024) { i,mut owned =>
-        fit(ordered,start,cfg,i*1024,mut owned)
-    }
-    for i in 0..n { weight[ids[i].to_u64()] = shapes[i].weight }
-    // Compute the tightest contiguous kernel ranges for the destination
-    // slabs. A kernel that straddles two slabs is clipped by both owners.
-    let depth = 4u64
-    let tiles = 1 + (field.len()/cfg.plane-1)/depth
-    let low = Vec.filled<u64>(tiles,n)
-    let high = Vec.filled<u64>(tiles,0)
-    for i in 0..n {
-        let shape = shapes[i]
-        if shape.gain == 0.0 { continue }
-        let lo = ((shape.cz-shape.rz).to_u64()+1)/depth
-        let hi = (shape.cz+shape.rz).to_u64()/depth
-        for j in lo..=hi {
-            if low[j] == n { low[j] = i }
-            high[j] = i+1
-        }
-    }
-    std.tasks.par_for_chunks_mut(mut field,depth*cfg.plane) { i,mut owned =>
-        if low[i] < high[i] { splat_simd(shapes[low[i]..high[i]],cfg,i*depth,mut owned) }
-    }
 }
 
 // A sliding box sum with zero padding. Three passes approximate a Gaussian.

@@ -141,3 +141,28 @@ test "stratified markers stay in their octants and reproduce the seed and volume
         assert std.f32.abs(q.z-p.z) < 0.25*a.grid.h
     }
 }
+
+test "checked solver APIs reject nonfinite and unrepresentable options without mutating state" {
+    let inf = std.f32.from_bits(0x7f800000)
+    let nan = std.f32.from_bits(0x7fc00000)
+    assert (try Grid.from_dimensions(1.0e30,1.0,1.0,0.01)).is_err()
+    assert (try Grid.from_dimensions(1.0,1.0,1.0,1.0e-7)).is_err()
+    let g = Grid.from_dimensions(1.0,1.0,1.0,0.125)?
+    for opt in [
+        Options { acceleration:[0.0,nan,0.0] }, Options { relative_tolerance:inf },
+        Options { floor_drag:-0.1 }, Options { residual_advection:1.1 },
+        Options { rheology:.PowerLaw { consistency:1.0,index:0.6,min_nu:1.0,max_nu:0.1 } },
+        Options { rheology:.Carreau { zero_nu:1.0,inf_nu:0.0,lambda:-1.0,index:0.4 } },
+        Options { rheology:.Bingham { plastic_nu:0.2,yield_stress:nan,max_nu:1.0 } }
+    ] { assert (try opt.validate()).is_err() }
+    let cfg = Options.gel_carreau().with_viscosity(.Inviscid)
+    assert cfg.rheology is .Newtonian
+    let s = Solver.from_options(g,0,cfg)?
+    assert (try s.advance(0.01,nan)).is_err() && s.tick == 0
+    let steps = s.advance(1.0e-8,0.75)?
+    assert steps == 1 && s.time == 1.0e-8
+    provide { std.tasks.PoolTasks } {
+        let more = s.advance_parallel(1.0e-8,0.75)?
+        assert more == 1 && s.time == 2.0e-8
+    }
+}

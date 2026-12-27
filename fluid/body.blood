@@ -90,41 +90,75 @@ priv fn emit_face(mut out: Vec<MovingFace>,solid: [u8],cell: u64,axis: u64,strid
     }
 }
 
-/// Move a marker swept by a voxel transition to the nearest open face.
-/// The solid moves by much less than one cell between calls.
-priv fn evacuate(mut p: Particle,grid: Grid,solid: [u8],q: u64,px: f32,py: f32,omega: f32) {
-    let (x,y,z) = grid.center(q)
-    let sx = if p.x < x { -1.0f32 } else { 1.0f32 }
-    let sy = if p.y < y { -1.0f32 } else { 1.0f32 }
-    let sz = if p.z < z { -1.0f32 } else { 1.0f32 }
-    let h = grid.h
-    for range in 1..5u64 {
-        let r = (range.to_f32()-0.475)*h
-        for sign in [1.0f32,-1.0] {
-            let a = sx*sign
-            let b = sy*sign
-            let d = sz*sign
-            let ix = x+r*a
-            let iy = y+r*b
-            let iz = z+r*d
-            if std.f32.abs(ix) < 0.5*h*(grid.nx-4).to_f32() && solid[grid.cell(ix,y,z)] == 0 {
-                p.x = ix
-                let v = -omega*(p.y-py)
-                if a*(p.vx-v) < 0.0 { p.vx = v }
-                return
-            }
-            if iy > 0.0 && iy < h*(grid.ny-4).to_f32() && solid[grid.cell(x,iy,z)] == 0 {
-                p.y = iy
-                let v = omega*(p.x-px)
-                if b*(p.vy-v) < 0.0 { p.vy = v }
-                return
-            }
-            if iz > 0.0 && iz < h*(grid.nz-4).to_f32() && solid[grid.cell(x,y,iz)] == 0 {
-                p.z = iz
-                if d*p.vz < 0.0 { p.vz = 0.0 }
-                return
+// Cell-centred pressure is half a cell away from the contact face.
+// Extrapolate a one-sided gradient through liquid of the same density.
+// This integrates a linear hydrostatic field exactly, even on coarse voxels.
+priv fn wall_pressure(s: Solver, face: MovingFace) -> f32 {
+    let i = face.fluid
+    let p = s.pressure[i]
+    if s.occupied[i] == 0 { return p }
+    let stride = [1u64,s.grid.nx,s.grid.slab][face.dof%3]
+    let j = if face.dof/3 == i { i+stride } else { i-stride }
+    if s.solid[j] != 0 || s.occupied[j] == 0 { return p }
+    if s.is_multiphase() && s.cell_density[i] != s.cell_density[j] { return p }
+    p+0.5*(p-s.pressure[j])
+}
+
+priv fn reference_density(s: Solver, fallback: f32) -> f32 {
+    if s.phases.is_empty() { fallback } else { s.phases[0].density }
+}
+
+// Prefer the closest open axial cell and preserve tangential motion. On
+// initial placement an entire row may be blocked by a complex solid. Only
+// then scan its exposed neighbours to find the closest available cell.
+priv fn evacuate_voxel(mut p: Particle,g: Grid,solid: [u8],q: u64,wall: [f32;3],marked: [u32]) {
+    let (x,y,z) = g.center(q)
+    let pos = [p.x,p.y,p.z]
+    let centre = [x,y,z]
+    let stride = [1u64,g.nx,g.slab]
+    let coord = [q%g.nx,(q/g.nx)%g.ny,q/g.slab]
+    let dim = [g.nx,g.ny,g.nz]
+    for r in 1..std.num.max(g.nx,std.num.max(g.ny,g.nz)) {
+        let best = g.h*2.0
+        let axis = 3u64
+        let sign = 0.0f32
+        for a in 0..3u64 {
+            for positive in [false,true] {
+                if positive && coord[a]+r >= dim[a]-2 { continue }
+                if !positive && coord[a] < r+2 { continue }
+                let idx = if positive { q+r*stride[a] } else { q-r*stride[a] }
+                if solid[idx] != 0 { continue }
+                let d = if positive { 1.0f32 } else { -1.0f32 }
+                let dist = d*(centre[a]-pos[a])
+                if dist < best { best = dist; axis = a; sign = d }
             }
         }
+        if axis < 3 {
+            let v = [p.vx,p.vy,p.vz]
+            pos[axis] = centre[axis]+sign*(r.to_f32()-0.45)*g.h
+            if sign*(v[axis]-wall[axis]) < 0.0 { v[axis] = wall[axis] }
+            p.x = pos[0]; p.y = pos[1]; p.z = pos[2]
+            p.vx = v[0]; p.vy = v[1]; p.vz = v[2]
+            return
+        }
+    }
+    let best_d2 = 1.0e30f32
+    let target = q
+    for m in marked {
+        let i = m.to_u64()
+        for a in stride {
+            for j in [i-a,i+a] {
+                if solid[j] != 0 { continue }
+                let (cx,cy,cz) = g.center(j)
+                let d2 = (cx-p.x)*(cx-p.x)+(cy-p.y)*(cy-p.y)+(cz-p.z)*(cz-p.z)
+                if d2 < best_d2 { target = j; best_d2 = d2 }
+            }
+        }
+    }
+    if target != q {
+        let (tx,ty,tz) = g.center(target)
+        p.x = tx; p.y = ty; p.z = tz
+        p.vx = wall[0]; p.vy = wall[1]; p.vz = wall[2]
     }
 }
 
@@ -155,6 +189,7 @@ priv fn append_faces(mut body: Pivot,mut sim: Solver) {
     let far_y = -1.0e7f32
     for m in body.marked {
         let q = m.to_u64()
+        sim.solid[q] = 2 // distinguish this footprint during marker evacuation
         let (x,y,_) = g.center(q)
         near_x = std.num.min(near_x,x-g.h)
         far_x = std.num.max(far_x,x+g.h)
@@ -164,16 +199,18 @@ priv fn append_faces(mut body: Pivot,mut sim: Solver) {
         emit_face(mut sim.moving,sim.solid,q,1,g.nx,body.omega,x-body.x)
     }
     body.end_face = sim.moving.len()
-    if body.angle == 0.0 && body.omega == 0.0 { return }
+    if body.marked.is_empty() { return }
     for i in 0..sim.particles.len() {
         let p = sim.particles.at(i)
         if p.x < near_x || p.x > far_x || p.y < near_y || p.y > far_y { continue }
         let q = g.cell(p.x,p.y,p.z)
-        if sim.solid[q] != 0 {
-            evacuate(mut p,g,sim.solid,q,body.x,body.y,body.omega)
+        if sim.solid[q] == 2 {
+            let wall = [body.omega*(body.y-p.y),body.omega*(p.x-body.x),0.0f32]
+            evacuate_voxel(mut p,g,sim.solid,q,wall,body.marked)
             sim.particles.put(i, p)
         }
     }
+    for m in body.marked { sim.solid[m.to_u64()] = 1 }
 }
 
 /// q = dt p / (rho h). Integrating pressure on one square grid face
@@ -185,14 +222,14 @@ pub fn Pivot.advance(mut body: Pivot,sim: Solver,dt: f32) {
     let added_inertia: f64 = 0.0
     if sim.wet > 0 {
         for face in sim.moving[body.first_face..body.end_face] {
-            impulse += (sim.pressure[face.fluid]*face.arm).to_f64()
+            impulse += (wall_pressure(sim,face)*face.arm).to_f64()
             if body.added_mass_factor > 0.0 && sim.occupied[face.fluid] != 0 {
                 added_inertia += (face.arm*face.arm).to_f64()
             }
         }
     }
     let h = sim.grid.h
-    let vol = body.density*h*h*h
+    let vol = reference_density(sim,body.density)*h*h*h
     body.last_impulse = impulse.to_f32()*vol
     let eff_inertia = body.inertia + body.added_mass_factor*vol*added_inertia.to_f32()
     let v = body.omega*eff_inertia+body.last_impulse

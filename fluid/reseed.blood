@@ -26,6 +26,58 @@ pub struct ReseedStats {
     pub total: u64 = 0
 }
 
+priv fn ensure_weights(mut s: Solver) {
+    if s.particle_weights.is_empty() { s.particle_weights = Vec.filled<f32>(s.particles.len(),1.0) }
+}
+
+// Pairs have identical material density. Volume weighting therefore also
+// preserves mass, first moment, linear momentum and transported pigment.
+priv fn merge_markers(mut s: Solver, a: u64, b: u64) {
+    ensure_weights(mut s)
+    let wa = s.particle_weights[a]
+    let wb = s.particle_weights[b]
+    let t = wb / (wa+wb)
+    let p = s.particles.at(a)
+    let q = s.particles.at(b)
+    s.particles.put(a,Particle {
+        x:p.x+t*(q.x-p.x), y:p.y+t*(q.y-p.y), z:p.z+t*(q.z-p.z),
+        vx:p.vx+t*(q.vx-p.vx), vy:p.vy+t*(q.vy-p.vy), vz:p.vz+t*(q.vz-p.vz)
+    })
+    if !s.particle_color.is_empty() {
+        for k in 0..3u64 {
+            let c = s.particle_color[a][k]
+            s.particle_color[a][k] = c+t*(s.particle_color[b][k]-c)
+        }
+    }
+    s.particle_weights[a] = wa+wb
+}
+
+priv fn split_offset(x: f32, center: f32, h: f32, random: f32) -> f32 {
+    let margin = std.num.max(0.0f32, 0.49*h-std.f32.abs(x-center))
+    (2.0*random-1.0)*0.65*margin
+}
+
+// Symmetric jitter keeps the centre of mass fixed. The two children carry
+// the parent's velocity and concentration, each with half its volume.
+priv fn split_marker(mut s: Solver, i: u64, cell: u64, mut stream: u64) {
+    ensure_weights(mut s)
+    let g = s.grid
+    let (cx,cy,cz) = g.center(cell)
+    let p = s.particles.at(i)
+    stream = advance(stream)
+    let dx = split_offset(p.x,cx,g.h,uniform(stream))
+    stream = advance(stream)
+    let dy = split_offset(p.y,cy,g.h,uniform(stream))
+    stream = advance(stream)
+    let dz = split_offset(p.z,cz,g.h,uniform(stream))
+    s.particles.put(i,Particle { x:p.x-dx,y:p.y-dy,z:p.z-dz,..p })
+    s.particles.push(Particle { x:p.x+dx,y:p.y+dy,z:p.z+dz,..p })
+    s.particle_weights[i] *= 0.5
+    s.particle_weights.push(s.particle_weights[i])
+    if !s.particle_phase.is_empty() { s.particle_phase.push(s.particle_phase[i]) }
+    if !s.particle_color.is_empty() { s.particle_color.push(s.particle_color[i]) }
+}
+
 /// Adaptively split under-populated narrow-band cells and merge over-dense
 /// pockets. Synchronizes phase/color arrays and resets APIC gradients on change.
 @overflow(wrap)
@@ -33,11 +85,8 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
     if s.particles.is_empty() { return ReseedStats {} }
     let g = s.grid
     let n = g.size
-    let h = g.h
-    let inv = 1.0 / h
-    let half = g.nx.to_f32() * 0.5
+    sync_metadata(mut s)
     let has_phase = !s.particle_phase.is_empty()
-    let has_color = !s.particle_color.is_empty()
 
     // 1. Build per-cell particle CSR buckets and surface BFS distance.
     let counts = Vec.filled<u32>(n, 0u32)
@@ -96,7 +145,7 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
     let dead = Vec.filled<u8>(np, 0u8)
     let merged = 0u64
     let target = std.num.max(1u32, std.num.min(opt.target_per_cell, opt.max_per_cell))
-    if opt.max_per_cell > 1 {
+    if opt.max_per_cell > 0 {
         for cell in g.slab..n - g.slab {
             if counts[cell] <= opt.max_per_cell { continue }
             let lo = offsets[cell].to_u64()
@@ -110,13 +159,13 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
                     if dead[ia] != 0u8 { a += 1; continue }
                     // Find closest live partner with matching phase.
                     let pa = s.particles.at(ia)
-                    let ph_a = if has_phase && ia < s.particle_phase.len() { s.particle_phase[ia] } else { 0u8 }
+                    let ph_a = if has_phase { s.particle_phase[ia] } else { 0u8 }
                     let best_j = hi
                     let best_d2 = 1.0e30f32
                     for b in a + 1..hi {
                         let ib = bucket[b].to_u64()
                         if dead[ib] != 0u8 { continue }
-                        let ph_b = if has_phase && ib < s.particle_phase.len() { s.particle_phase[ib] } else { 0u8 }
+                        let ph_b = if has_phase { s.particle_phase[ib] } else { 0u8 }
                         if ph_b != ph_a { continue }
                         let pb = s.particles.at(ib)
                         let dx = pa.x - pb.x; let dy = pa.y - pb.y; let dz = pa.z - pb.z
@@ -125,16 +174,7 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
                     }
                     if best_j < hi {
                         let ib = bucket[best_j].to_u64()
-                        let pb = s.particles.at(ib)
-                        s.particles.put(ia, Particle {
-                            x: 0.5 * (pa.x + pb.x), y: 0.5 * (pa.y + pb.y), z: 0.5 * (pa.z + pb.z),
-                            vx: 0.5 * (pa.vx + pb.vx), vy: 0.5 * (pa.vy + pb.vy), vz: 0.5 * (pa.vz + pb.vz),
-                        })
-                        if has_color && ia < s.particle_color.len() && ib < s.particle_color.len() {
-                            let ca = s.particle_color[ia]
-                            let cb = s.particle_color[ib]
-                            s.particle_color[ia] = [0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1]), 0.5 * (ca[2] + cb[2])]
-                        }
+                        merge_markers(mut s,ia,ib)
                         dead[ib] = 1u8
                         merged += 1
                         cur -= 1
@@ -147,90 +187,43 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
         }
     }
 
-    // Compact merged particles before spawning new ones.
-    if merged > 0 {
-        let write = 0u64
-        for i in 0..np {
-            if dead[i] != 0u8 { continue }
-            s.particles.put(write, s.particles.at(i))
-            if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
-            if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
-            write += 1
-        }
-        s.particles.truncate(write)
-        if has_phase { s.particle_phase.truncate(write) }
-        if has_color { s.particle_color.truncate(write) }
-    }
-
-    // 3. Split / replenish sparse cells inside the narrow band near the free surface.
+    // Keep original bucket indices valid until all cells have been
+    // processed. New markers append after np and never displace a parent.
     let spawned = 0u64
     let stream = advance(1 + (opt.seed + s.tick * 4099) % 2147483646)
-    let side_x = (g.nx - 4).to_f32() * h * 0.5 - 0.01 * h
-    let max_y = (g.ny - 4).to_f32() * h - 0.01 * h
-    let max_z = (g.nz - 4).to_f32() * h - 0.01 * h
-    let row3 = g.nx * 3
-    let slab3 = g.slab * 3
-    let has_vel = s.wet > 0 && s.velocity.len() == 3 * n
     if opt.min_per_cell > 0 {
         for cell in g.slab..n - g.slab {
-            if s.solid[cell] != 0u8 || counts[cell] == 0u32 || counts[cell] >= opt.min_per_cell { continue }
-            if dist[cell].to_u64() > opt.band_cells { continue }
-            if opt.max_particles > 0 && s.particles.len() >= opt.max_particles { break }
+            if s.solid[cell] != 0 || counts[cell] == 0 || counts[cell] >= opt.min_per_cell { continue }
+            if dist[cell].to_u64() > opt.band_cells || counts[cell] >= target { continue }
             let lo = offsets[cell].to_u64()
-            let hi = offsets[cell + 1].to_u64()
-            let (cx, cy, cz) = g.center(cell)
-            // Find occupied sub-octants in this cell.
-            let oct_mask = 0u8
-            let parent_idx = bucket[lo].to_u64()
-            if parent_idx >= s.particles.len() { parent_idx = s.particles.len() - 1 }
-            let parent_p = s.particles.at(parent_idx)
-            let parent_ph = if has_phase && parent_idx < s.particle_phase.len() { s.particle_phase[parent_idx] } else { 0u8 }
-            let parent_col = if has_color && parent_idx < s.particle_color.len() { s.particle_color[parent_idx] } else { [0.22f32, 0.58, 0.86] }
-            for b in lo..hi {
-                let idx = bucket[b].to_u64()
-                if idx >= s.particles.len() { continue }
-                let pp = s.particles.at(idx)
-                let ob = (if pp.x >= cx { 1u8 } else { 0u8 }) |
-                         (if pp.y >= cy { 2u8 } else { 0u8 }) |
-                         (if pp.z >= cz { 4u8 } else { 0u8 })
-                oct_mask |= (1u8 << ob)
-            }
-            let need = if target > counts[cell] { (target - counts[cell]).to_u64() } else { 0u64 }
-            let added = 0u64
-            for k in 0..8u64 {
-                if added >= need { break }
-                if opt.max_particles > 0 && s.particles.len() >= opt.max_particles { break }
-                if (oct_mask & (1u8 << k.to_u8())) != 0u8 { continue }
-                stream = advance(stream)
-                let jx = (uniform(stream) - 0.5) * 0.35 * h
-                stream = advance(stream)
-                let jy = (uniform(stream) - 0.5) * 0.35 * h
-                stream = advance(stream)
-                let jz = (uniform(stream) - 0.5) * 0.35 * h
-                let px = cap(cx + ((k % 2).to_f32() - 0.5) * 0.5 * h + jx, -side_x, side_x)
-                let py = cap(cy + (((k / 2) % 2).to_f32() - 0.5) * 0.5 * h + jy, 0.01 * h, max_y)
-                let pz = cap(cz + ((k / 4).to_f32() - 0.5) * 0.5 * h + jz, 0.01 * h, max_z)
-                if s.solid[g.cell(px, py, pz)] != 0u8 { continue }
-                let vx = parent_p.vx
-                let vy = parent_p.vy
-                let vz = parent_p.vz
-                if has_vel {
-                    let gx = px * inv + half
-                    let gy = py * inv + 2.0
-                    let gz = pz * inv + 2.0
-                    vx = sample_field(s.velocity, 0, row3, slab3, gx, gy - 0.5, gz - 0.5)
-                    vy = sample_field(s.velocity, 1, row3, slab3, gx - 0.5, gy, gz - 0.5)
-                    vz = sample_field(s.velocity, 2, row3, slab3, gx - 0.5, gy - 0.5, gz)
+            let hi = offsets[cell+1].to_u64()
+            let children = s.particles.len()
+            for _ in counts[cell]..target {
+                if opt.max_particles > 0 && s.particles.len()-merged >= opt.max_particles { break }
+                // Split the largest remaining quadrature weight, including
+                // earlier children. This avoids repeatedly halving one parent.
+                let parent = bucket[lo].to_u64()
+                for b in lo+1..hi {
+                    let i = bucket[b].to_u64()
+                    if s.particle_weight(i) > s.particle_weight(parent) { parent = i }
                 }
-                s.particles.push(Particle { x: px, y: py, z: pz, vx, vy, vz })
-                if has_phase { s.particle_phase.push(parent_ph) }
-                if has_color { s.particle_color.push(parent_col) }
-                added += 1
+                for i in children..s.particles.len() {
+                    if s.particle_weight(i) > s.particle_weight(parent) { parent = i }
+                }
+                split_marker(mut s,parent,cell,mut stream)
                 spawned += 1
             }
         }
     }
-
-    if spawned > 0 || merged > 0 { s.reset_affine() }
+    if merged > 0 || spawned > 0 { s.reset_affine() }
+    if merged > 0 {
+        let write = 0u64
+        for i in 0..s.particles.len() {
+            if i < np && dead[i] != 0 { continue }
+            copy_marker(mut s,write,i)
+            write += 1
+        }
+        truncate_markers(mut s,write)
+    }
     ReseedStats { spawned, merged, total: s.particles.len() }
 }

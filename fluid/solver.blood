@@ -72,8 +72,15 @@ pub struct Solver {
     pub wet: u64 = 0
     pub particles: Particle.SoA
     pub phases: Vec<Phase> = []
+    /// Relative marker volumes after reseeding. Empty means one unit per
+    /// marker, with one unit equal to h³/8. Keep aligned on external edits.
+    pub particle_weights: Vec<f32> = []
     pub particle_phase: Vec<u8> = []
     pub particle_color: Vec<[f32; 3]> = []
+    priv deposit: DepositWorkspace = DepositWorkspace {}
+    priv face_inertia: Vec<f32> = []
+    priv phase_volume: Vec<f32> = []
+    priv apic_support: Vec<u8> = []
     priv cell_density: Vec<f32> = []
     priv cell_viscosity: Vec<f32> = []
     priv imposed: Vec<Flux> = []
@@ -85,6 +92,8 @@ pub struct Solver {
     pub velocity: Vec<f32>
     priv gradients: Vec<f32>
     priv diffusion: Vec<f32>
+    priv curl: Vec<[f32;4]> = []
+    priv surface_pressure: SurfacePressure = SurfacePressure {}
     priv strain: StrainSystem = StrainSystem {}
 
     pub stats: Residual = Residual {}
@@ -122,12 +131,59 @@ pub fn Solver.new(grid: Grid, capacity: u64, move config: Options) -> Solver {
 /// Metres cubed. Eight equal-volume markers in each initially full cell.
 pub fn Solver.volume(s: Solver) -> f32 {
     let r = s.grid.h * 0.5
-    s.particles.len().to_f32() * r*r*r
+    if s.particle_weights.is_empty() { return s.particles.len().to_f32() * r*r*r }
+    let units = 0.0f64
+    for i in 0..s.particles.len() { units += s.particle_weight(i).to_f64() }
+    units.to_f32() * r*r*r
+}
+
+/// Volume in units of one original marker. Plain appends start at one.
+@inline(always)
+pub fn Solver.particle_weight(s: Solver, i: u64) -> f32 {
+    if i < s.particle_weights.len() { s.particle_weights[i] } else { 1.0f32 }
+}
+
+priv fn sync_metadata(mut s: Solver) {
+    if !s.phases.is_empty() { ensure_phase_arrays(mut s) }
+    else if !s.particle_color.is_empty() {
+        let n = s.particles.len()
+        if s.particle_color.len() > n { s.particle_color.truncate(n) }
+        while s.particle_color.len() < n { s.particle_color.push([0.22,0.58,0.86]) }
+    }
+    if !s.particle_weights.is_empty() {
+        let n = s.particles.len()
+        if s.particle_weights.len() > n { s.particle_weights.truncate(n) }
+        if s.particle_weights.len() < n { s.particle_weights.reserve(n-s.particle_weights.len()) }
+        for _ in s.particle_weights.len()..n { s.particle_weights.push(1.0) }
+    }
+}
+
+// Move all marker attributes as a unit during stable compaction.
+priv fn copy_marker(mut s: Solver, dst: u64, src: u64) {
+    if dst == src { return }
+    s.particles.put(dst,s.particles.at(src))
+    if !s.particle_phase.is_empty() { s.particle_phase[dst] = s.particle_phase[src] }
+    if !s.particle_color.is_empty() { s.particle_color[dst] = s.particle_color[src] }
+    if !s.particle_weights.is_empty() { s.particle_weights[dst] = s.particle_weights[src] }
+    if 9*(src+1) <= s.gradients.len() {
+        for a in 0..9u64 { s.gradients[9*dst+a] = s.gradients[9*src+a] }
+    } else if 9*(dst+1) <= s.gradients.len() {
+        for a in 0..9u64 { s.gradients[9*dst+a] = 0.0 }
+    }
+}
+
+priv fn truncate_markers(mut s: Solver, n: u64) {
+    s.particles.truncate(n)
+    if s.particle_phase.len() > n { s.particle_phase.truncate(n) }
+    if s.particle_color.len() > n { s.particle_color.truncate(n) }
+    if s.particle_weights.len() > n { s.particle_weights.truncate(n) }
+    if s.gradients.len() > 9*n { s.gradients.truncate(9*n) }
 }
 
 pub fn Solver.add(mut s: Solver,x: f32,y: f32,z: f32,vx: f32,vy: f32,vz: f32) {
     assert s.solid[s.grid.cell(x,y,z)] == 0
     s.particles.push(Particle { x,y,z,vx,vy,vz })
+    if !s.phases.is_empty() || !s.particle_weights.is_empty() || !s.particle_color.is_empty() { sync_metadata(mut s) }
 }
 
 pub fn Solver.fill(mut s: Solver, b: Box3, vx: f32,vy: f32,vz: f32) {
@@ -181,8 +237,14 @@ pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
     let z = a[2]-s.config.gravity
     let acceleration = std.f32.sqrt(a[0]*a[0]+a[1]*a[1]+z*z)
     let del = cap(cfl,0.01,0.93) * h
-    // Stiff diffusion switches to backward Euler. Only advection limits dt.
-    2.0*del / std.num.max(0.00001f32,speed + std.f32.sqrt(speed*speed+4.0*del*acceleration))
+    let bound = 2.0*del / std.num.max(0.00001f32,speed + std.f32.sqrt(speed*speed+4.0*del*acceleration))
+    // Explicit capillary waves can limit a step even at zero initial speed.
+    if s.config.surface_tension <= 0.0 { return bound }
+    let ratio = 1.0f32
+    if s.is_multiphase() {
+        for ph in s.phases { ratio = std.num.min(ratio, cap(ph.density / s.phases[0].density, 0.05, 20.0)) }
+    }
+    std.num.min(bound, std.f32.sqrt(ratio*h*h*h / (6.2831853*s.config.surface_tension)))
 }
 
 /// Register an open drain face: particles reaching this exterior face despawn cleanly.
@@ -196,64 +258,61 @@ pub fn Solver.clear_outflows(mut s: Solver) {
     s.outflows.clear()
 }
 
-/// Despawn markers within `0.4 * h` of any open outflow boundary face.
-priv fn drain_outflows(mut s: Solver) {
-    if s.outflows.is_empty() || s.particles.is_empty() { return }
+// During a step the first guard layer on an open face is Dirichlet air.
+// The outer guard stays solid. A prescribed flux takes precedence over an
+// outlet registered on the same boundary cell.
+priv fn set_outflow_guards(mut s: Solver, opening: bool) {
     let g = s.grid
-    let h = g.h
-    let half_x = (g.nx - 4).to_f32() * h * 0.5
-    let max_y = (g.ny - 4).to_f32() * h
-    let max_z = (g.nz - 4).to_f32() * h
-    let eps = 1.05 * h
-    let has_phase = !s.particle_phase.is_empty()
-    let has_color = !s.particle_color.is_empty()
+    let strides = [1u64,g.nx,g.slab]
+    for face in s.outflows {
+        let (width,height) = g.face_size(face)
+        for v in 0..height {
+            for u in 0..width {
+                let (dof,_,sign) = boundary_face(g,face,u,v)
+                let guard = if sign > 0.0 { dof/3-strides[dof%3] } else { dof/3 }
+                s.solid[guard] = if opening { 0u8 } else { 1u8 }
+            }
+        }
+    }
+    if !opening { return }
+    for flux in s.imposed {
+        let i = flux.dof/3
+        let axis = flux.dof%3
+        let idx = (i/strides[axis]) % [g.nx,g.ny,g.nz][axis]
+        let guard = if idx == 2 { i-strides[axis] } else { i }
+        s.solid[guard] = 1u8
+    }
+}
+
+// The advection routine preserves the unclamped trial position on exit.
+priv fn drain_outflows(mut s: Solver) {
+    if s.outflows.is_empty() { return }
+    set_outflow_guards(mut s,false)
     let write = 0u64
     for i in 0..s.particles.len() {
         let p = s.particles.at(i)
-        let drop = for f in s.outflows {
-            let hit = match f {
-                .MinX => p.x <= -half_x + eps,
-                .MaxX => p.x >= half_x - eps,
-                .MinY => p.y <= eps,
-                .MaxY => p.y >= max_y - eps,
-                .MinZ => p.z <= eps,
-                .MaxZ => p.z >= max_z - eps,
-            }
-            if hit { break true }
-        } else { false }
-        if !drop {
-            s.particles.put(write, p)
-            if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
-            if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
-            write += 1
-        }
+        if !interior_point(s.grid,p.x,p.y,p.z) { continue }
+        copy_marker(mut s,write,i)
+        write += 1
     }
-    if write < s.particles.len() {
-        s.particles.truncate(write)
-        if has_phase { s.particle_phase.truncate(write) }
-        if has_color { s.particle_color.truncate(write) }
-        s.reset_affine()
-    }
+    if write < s.particles.len() { truncate_markers(mut s,write) }
 }
 
 /// Apply Fedkiw-Stam-Jensen vorticity confinement on occupied interior cells.
 @overflow(wrap)
-priv fn apply_vorticity(mut v: [f32], occupied: [u8], solid: [u8], g: Grid, eps: f32, dt: f32) {
+priv fn apply_vorticity(mut v: [f32], mut curl: Vec<[f32;4]>, occupied: [u8], solid: [u8], g: Grid, eps: f32, dt: f32) {
     let nx = g.nx
     let ny = g.ny
     let nz = g.nz
     let slab = g.slab
     let inv2h = 0.5 / g.h
-    let wx = Vec.filled<f32>(g.size, 0.0)
-    let wy = Vec.filled<f32>(g.size, 0.0)
-    let wz = Vec.filled<f32>(g.size, 0.0)
-    let mag = Vec.filled<f32>(g.size, 0.0)
+    if curl.len() != g.size { curl = Vec.filled<[f32;4]>(g.size,[0.0,0.0,0.0,0.0]) }
     for k in 2..nz - 2 {
         for j in 2..ny - 2 {
             let row = k * slab + j * nx
             for i in 2..nx - 2 {
                 let q = row + i
-                if occupied[q] == 0 || solid[q] != 0 { continue }
+                if occupied[q] == 0 || solid[q] != 0 { curl[q][3] = 0.0; continue }
                 let u_py = 0.5 * (v[3 * (q + nx)] + v[3 * (q + nx + 1)])
                 let u_my = 0.5 * (v[3 * (q - nx)] + v[3 * (q - nx + 1)])
                 let u_pz = 0.5 * (v[3 * (q + slab)] + v[3 * (q + slab + 1)])
@@ -269,10 +328,7 @@ priv fn apply_vorticity(mut v: [f32], occupied: [u8], solid: [u8], g: Grid, eps:
                 let cx = ((w_py - w_my) - (v_pz - v_mz)) * inv2h
                 let cy = ((u_pz - u_mz) - (w_px - w_mx)) * inv2h
                 let cz = ((v_px - v_mx) - (u_py - u_my)) * inv2h
-                wx[q] = cx
-                wy[q] = cy
-                wz[q] = cz
-                mag[q] = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+                curl[q] = [cx,cy,cz,std.f32.sqrt(cx*cx+cy*cy+cz*cz)]
             }
         }
     }
@@ -283,18 +339,18 @@ priv fn apply_vorticity(mut v: [f32], occupied: [u8], solid: [u8], g: Grid, eps:
             for i in 3..nx - 3 {
                 let q = row + i
                 if occupied[q] == 0 || solid[q] != 0 { continue }
-                let gx = (mag[q + 1] - mag[q - 1]) * inv2h
-                let gy = (mag[q + nx] - mag[q - nx]) * inv2h
-                let gz = (mag[q + slab] - mag[q - slab]) * inv2h
+                let gx = (curl[q + 1][3] - curl[q - 1][3]) * inv2h
+                let gy = (curl[q + nx][3] - curl[q - nx][3]) * inv2h
+                let gz = (curl[q + slab][3] - curl[q - slab][3]) * inv2h
                 let glen = std.f32.sqrt(gx * gx + gy * gy + gz * gz)
                 if glen < 1.0e-6 { continue }
                 let invg = gain / glen
                 let nx_ = gx * invg
                 let ny_ = gy * invg
                 let nz_ = gz * invg
-                let fx = ny_ * wz[q] - nz_ * wy[q]
-                let fy = nz_ * wx[q] - nx_ * wz[q]
-                let fz = nx_ * wy[q] - ny_ * wx[q]
+                let fx = ny_ * curl[q][2] - nz_ * curl[q][1]
+                let fy = nz_ * curl[q][0] - nx_ * curl[q][2]
+                let fz = nx_ * curl[q][1] - ny_ * curl[q][0]
                 if solid[q - 1] == 0 { v[3 * q] += 0.5 * fx }
                 if solid[q + 1] == 0 { v[3 * (q + 1)] += 0.5 * fx }
                 if solid[q - nx] == 0 { v[3 * q + 1] += 0.5 * fy }
@@ -306,11 +362,11 @@ priv fn apply_vorticity(mut v: [f32], occupied: [u8], solid: [u8], g: Grid, eps:
     }
 }
 
-priv fn solve_grid(mut s: Solver, dt: f32) {
-    let g = s.grid
+priv fn begin_grid(mut s: Solver, dt: f32) -> bool {
     assert dt > 0.0 && std.f32.is_finite(dt)
     assert s.config.viscosity >= 0.0 && std.f32.is_finite(s.config.viscosity)
     assert s.config.wall_friction >= 0.0 && s.config.wall_friction <= 1.0
+    sync_metadata(mut s)
     s.viscous_stats = Residual {}
     s.time += dt.to_f64()
     s.tick += 1
@@ -322,8 +378,9 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
         }
         s.wet = 0
         s.stats = Residual {}
-        return
+        return false
     }
+    if !s.outflows.is_empty() { set_outflow_guards(mut s,true) }
     let use_flip = s.config.transfer.blend() > 0.0
     std.slice.fill(mut s.velocity,0.0)
     if use_flip {
@@ -334,42 +391,61 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
     }
     std.slice.fill(mut s.mass,0.0)
     std.slice.fill(mut s.occupied,0u8)
-    if s.config.transfer.is_affine() {
-        if s.gradients.len() > 9*s.particles.len() { s.gradients.truncate(9*s.particles.len()) }
-        while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
-        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g,s.config.adaptive_apic)
-    } else {
-        deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
-    }
+    true
+}
 
-    faces(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,dt,s.config)
+// Share boundary, force and pressure assembly between serial and pooled steps.
+priv fn assemble_pressure(mut s: Solver, dt: f32) {
+    let g = s.grid
     for flux in s.imposed { s.velocity[flux.dof] = flux.speed }
     // The pressure stencil sees the current boundary flux in exactly
     // the same units as the velocities deposited by the markers.
     for face in s.moving { s.velocity[face.dof] = face.speed }
     complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
     let multiphase = s.is_multiphase()
-    if multiphase { deposit_phase_fields(mut s) }
-    if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,s.occupied,s.solid,g,s.config.vorticity,dt) }
+    if multiphase || has_phase_viscosity(s) { deposit_phase_fields(mut s) }
+    if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,mut s.curl,s.occupied,s.solid,g,s.config.vorticity,dt) }
     if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) || has_phase_viscosity(s) {
         apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt)
     }
-    if multiphase {
-        s.wet = rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,mut s.active,
-                               g.nx,g.slab,s.config.compression*g.h/dt)
-        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
-            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
-        }
-        let cells = s.active[..s.wet]
-        s.stats = solve_pressure_multiphase(mut s.pressure,s.stencil,cells,s.cell_density,g.nx,g.slab,s.config.max_iterations,
-                                            s.config.relative_tolerance,s.config.absolute_tolerance)
-        project_multiphase(mut s.velocity,s.pressure,s.cell_density,cells,s.solid,s.occupied,g.nx,g.slab)
+    let drift = s.config.compression * g.h / dt
+    s.wet = if multiphase {
+        rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,
+                       mut s.active,g.nx,g.slab,drift)
     } else {
-        s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
-                    g.nx,g.slab,s.config.compression*g.h/dt)
-        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
-            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
-        }
+        rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,g.nx,g.slab,drift)
+    }
+    if s.config.ghost_surface || s.config.surface_tension > 0.0 { apply_surface_terms(mut s,dt) }
+}
+
+priv fn project_phases(mut s: Solver) {
+    let g = s.grid
+    let cells = s.active[..s.wet]
+    s.stats = solve_system(mut s.pcg,mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
+                           s.config.relative_tolerance,s.config.absolute_tolerance,false,s.cell_density)
+    project_multiphase(mut s.velocity,s.pressure,s.cell_density,cells,s.solid,s.occupied,g.nx,g.slab)
+}
+
+priv fn finish_grid(mut s: Solver) {
+    if s.config.ghost_surface || s.config.surface_tension > 0.0 { project_surface(mut s) }
+    free_slip(mut s.velocity,mut s.original,s.mass,s.solid,s.grid.nx,s.grid.slab)
+}
+
+priv fn solve_grid(mut s: Solver, dt: f32) {
+    if !begin_grid(mut s,dt) { return }
+    let g = s.grid
+    if s.config.transfer.is_affine() || s.is_multiphase() || !s.particle_weights.is_empty() {
+        deposit_weighted(mut s)
+    } else {
+        deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+    }
+
+    let inertia = if s.is_multiphase() { s.face_inertia.view_of() } else { s.mass.view_of() }
+    faces(mut s.velocity,mut s.original,inertia,s.solid,g.nx,g.slab,dt,s.config)
+    assemble_pressure(mut s,dt)
+    if s.is_multiphase() {
+        project_phases(mut s)
+    } else {
         let cells = s.active[..s.wet]
         s.stats = if s.config.preconditioner is .Multigrid {
             s.pcg.solve_mg(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
@@ -380,7 +456,7 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
         }
         project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     }
-    free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
+    finish_grid(mut s)
 }
 
 priv fn gather(mut particles: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
@@ -389,7 +465,7 @@ priv fn gather(mut particles: Particle.SoA, v: [f32], old: [f32], walls: [u8], g
 
 /// Narrow-band helper: prune excess particles deeper than `band_cells` inside
 /// the bulk, keeping at most `keep_per_cell` markers per deep interior cell.
-/// Returns the number of particles removed. Resets APIC gradients if modified.
+/// Returns the number of particles removed. Unlike reseeding, pruning discards volume.
 @overflow(wrap)
 pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) -> u64 {
     if s.particles.is_empty() || band_cells == 0 { return 0 }
@@ -421,8 +497,7 @@ pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) 
             }
         }
     }
-    let has_phase = !s.particle_phase.is_empty()
-    let has_color = !s.particle_color.is_empty()
+    sync_metadata(mut s)
     let counts = Vec.filled<u32>(g.size, 0u32)
     let write = 0u64
     for i in 0..s.particles.len() {
@@ -432,17 +507,12 @@ pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) 
             if counts[cell].to_u64() >= keep_per_cell { continue }
             counts[cell] += 1
         }
-        s.particles.put(write, p)
-        if has_phase && i < s.particle_phase.len() { s.particle_phase[write] = s.particle_phase[i] }
-        if has_color && i < s.particle_color.len() { s.particle_color[write] = s.particle_color[i] }
+        copy_marker(mut s,write,i)
         write += 1
     }
     let removed = s.particles.len() - write
     if removed > 0 {
-        s.particles.truncate(write)
-        if has_phase { s.particle_phase.truncate(write) }
-        if has_color { s.particle_color.truncate(write) }
-        s.reset_affine()
+        truncate_markers(mut s,write)
     }
     removed
 }
@@ -471,71 +541,19 @@ priv fn gradients_parallel(points: Particle.SoA, v: [f32], mut c: [f32], g: Grid
 }
 
 priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
+    if !begin_grid(mut s,dt) { return }
     let g = s.grid
-    assert dt > 0.0 && std.f32.is_finite(dt)
-    assert s.config.viscosity >= 0.0 && std.f32.is_finite(s.config.viscosity)
-    assert s.config.wall_friction >= 0.0 && s.config.wall_friction <= 1.0
-    s.viscous_stats = Residual {}
-    s.time += dt.to_f64()
-    s.tick += 1
-    if !s.config.transfer.is_affine() || s.particles.is_empty() { s.reset_affine() }
-    if s.particles.is_empty() {
-        if s.wet > 0 {
-            std.slice.fill(mut s.velocity,0.0)
-            std.slice.fill(mut s.pressure,0.0)
-        }
-        s.wet = 0
-        s.stats = Residual {}
-        return
-    }
-    let use_flip = s.config.transfer.blend() > 0.0
-    std.slice.fill(mut s.velocity,0.0)
-    if use_flip {
-        if s.original.len() != s.velocity.len() { s.original = Vec.filled<f32>(s.velocity.len(),0.0) }
-        else { std.slice.fill(mut s.original,0.0) }
-    } else if !s.original.is_empty() {
-        s.original.clear()
-    }
-    std.slice.fill(mut s.mass,0.0)
-    std.slice.fill(mut s.occupied,0u8)
-    if s.config.transfer.is_affine() {
-        if s.gradients.len() > 9*s.particles.len() { s.gradients.truncate(9*s.particles.len()) }
-        while s.gradients.len() < 9*s.particles.len() { s.gradients.push(0.0) }
-        deposit_affine(s.particles,s.gradients,mut s.velocity,mut s.mass,mut s.occupied,g,s.config.adaptive_apic)
-    } else {
-        deposit_parallel(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.nz,g.slab,1.0/g.h)
-    }
-
+    deposit_parallel(mut s)
+    let inertia = if s.is_multiphase() { s.face_inertia.view_of() } else { s.mass.view_of() }
     if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
-        faces_parallel(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,dt,s.config)
+        faces_parallel(mut s.velocity,mut s.original,inertia,s.solid,g.nx,g.slab,dt,s.config)
     } else {
-        faces(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,dt,s.config)
+        faces(mut s.velocity,mut s.original,inertia,s.solid,g.nx,g.slab,dt,s.config)
     }
-    for flux in s.imposed { s.velocity[flux.dof] = flux.speed }
-    for face in s.moving { s.velocity[face.dof] = face.speed }
-    complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
-    let multiphase = s.is_multiphase()
-    if multiphase { deposit_phase_fields(mut s) }
-    if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,s.occupied,s.solid,g,s.config.vorticity,dt) }
-    if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) || has_phase_viscosity(s) {
-        apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt)
-    }
-    if multiphase {
-        s.wet = rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,mut s.active,
-                               g.nx,g.slab,s.config.compression*g.h/dt)
-        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
-            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
-        }
-        let cells = s.active[..s.wet]
-        s.stats = solve_pressure_multiphase(mut s.pressure,s.stencil,cells,s.cell_density,g.nx,g.slab,s.config.max_iterations,
-                                            s.config.relative_tolerance,s.config.absolute_tolerance)
-        project_multiphase(mut s.velocity,s.pressure,s.cell_density,cells,s.solid,s.occupied,g.nx,g.slab)
+    assemble_pressure(mut s,dt)
+    if s.is_multiphase() {
+        project_phases(mut s)
     } else {
-        s.wet = rhs(s.velocity,s.mass,s.solid,s.occupied,mut s.pressure,mut s.stencil,mut s.active,
-                    g.nx,g.slab,s.config.compression*g.h/dt)
-        if s.config.ghost_surface || s.config.surface_tension > 0.0 {
-            apply_surface_terms(s.mass,s.solid,s.occupied,mut s.stencil,s.active[..s.wet],g,dt,s.config.ghost_surface,s.config.surface_tension)
-        }
         let cells = s.active[..s.wet]
         s.stats = if s.config.preconditioner is .Multigrid {
             s.pcg.solve_mg_parallel(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,s.config.max_iterations,
@@ -550,7 +568,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
             project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
         }
     }
-    free_slip(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab)
+    finish_grid(mut s)
 }
 
 pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {

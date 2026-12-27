@@ -37,8 +37,10 @@ pub struct RigidBody {
     pub position: [f32; 3] = [0.0, 0.0, 0.0]
     pub orientation: Quat = Quat {}
     pub velocity: [f32; 3] = [0.0, 0.0, 0.0]
+    /// World-space angular velocity in radians per second.
     pub omega: [f32; 3] = [0.0, 0.0, 0.0]
     pub mass: f32 = 1.0
+    /// Principal moments about the body-local axes, in kg m².
     pub inertia: [f32; 3] = [1.0, 1.0, 1.0]
     pub fluid_density: f32 = 1000.0
     pub gravity: f32 = 9.81
@@ -85,6 +87,7 @@ pub fn RigidBody.raster(mut b: RigidBody, g: Grid, mut solid: [u8]) {
     clear_rigid_mask(mut b, mut solid)
     let h = g.h
     let half = g.nx.to_f32() * 0.5
+    b.orientation = b.orientation.normalize()
     let q = b.orientation
     if b.shape is .Some(sdf) {
         let cx = [sdf.bounds_lo[0], sdf.bounds_hi[0]]
@@ -177,10 +180,6 @@ priv fn emit_rigid_face(mut out: Vec<MovingFace>, solid: [u8], cell: u64, axis: 
 
 /// Move a marker swept by a moving 6-DOF rigid body to the nearest open face.
 priv fn evacuate_rigid(mut p: Particle, g: Grid, solid: [u8], q: u64, b: RigidBody) {
-    let (x, y, z) = g.center(q)
-    let sx = if p.x < x { -1.0f32 } else { 1.0f32 }
-    let sy = if p.y < y { -1.0f32 } else { 1.0f32 }
-    let sz = if p.z < z { -1.0f32 } else { 1.0f32 }
     let h = g.h
     let rx = p.x - b.position[0]
     let ry = p.y - b.position[1]
@@ -211,32 +210,7 @@ priv fn evacuate_rigid(mut p: Particle, g: Grid, solid: [u8], q: u64, b: RigidBo
             }
         }
     }
-    for range in 1..6u64 {
-        let r = (range.to_f32() - 0.45) * h
-        for sign in [1.0f32, -1.0] {
-            let a = sx * sign
-            let c = sy * sign
-            let d = sz * sign
-            let ix = x + r * a
-            let iy = y + r * c
-            let iz = z + r * d
-            if iz > 0.0 && iz < h * (g.nz - 4).to_f32() && solid[g.cell(x, y, iz)] == 0 {
-                p.z = iz
-                if d * (p.vz - bvz) < 0.0 { p.vz = bvz }
-                return
-            }
-            if std.f32.abs(ix) < 0.5 * h * (g.nx - 4).to_f32() && solid[g.cell(ix, y, z)] == 0 {
-                p.x = ix
-                if a * (p.vx - bvx) < 0.0 { p.vx = bvx }
-                return
-            }
-            if iy > 0.0 && iy < h * (g.ny - 4).to_f32() && solid[g.cell(x, iy, z)] == 0 {
-                p.y = iy
-                if c * (p.vy - bvy) < 0.0 { p.vy = bvy }
-                return
-            }
-        }
-    }
+    evacuate_voxel(mut p,g,solid,q,[bvx,bvy,bvz],b.marked)
 }
 
 priv fn append_rigid_faces(mut b: RigidBody, mut sim: Solver) {
@@ -252,6 +226,7 @@ priv fn append_rigid_faces(mut b: RigidBody, mut sim: Solver) {
     let hi_z = -1.0e7f32
     for m in b.marked {
         let q = m.to_u64()
+        sim.solid[q] = 2 // distinguish this footprint during marker evacuation
         let (x, y, z) = g.center(q)
         lo_x = std.num.min(lo_x, x - g.h)
         hi_x = std.num.max(hi_x, x + g.h)
@@ -275,11 +250,12 @@ priv fn append_rigid_faces(mut b: RigidBody, mut sim: Solver) {
         let p = sim.particles.at(i)
         if p.x < lo_x || p.x > hi_x || p.y < lo_y || p.y > hi_y || p.z < lo_z || p.z > hi_z { continue }
         let q = g.cell(p.x, p.y, p.z)
-        if sim.solid[q] != 0 {
+        if sim.solid[q] == 2 {
             evacuate_rigid(mut p, g, sim.solid, q, b)
             sim.particles.put(i, p)
         }
     }
+    for m in b.marked { sim.solid[m.to_u64()] = 1 }
 }
 
 /// Place a single 6-DOF rigid body into the solver before stepping.
@@ -305,15 +281,18 @@ pub fn RigidBody.advance(mut b: RigidBody, sim: Solver, dt: f32) {
     assert dt > 0.0
     let g = sim.grid
     let h = g.h
-    let scale = (b.fluid_density * h * h * h).to_f64()
+    let rho = reference_density(sim,b.fluid_density)
+    let scale = (rho * h * h * h).to_f64()
     let imp = [0.0f64, 0.0, 0.0]
     let trq = [0.0f64, 0.0, 0.0]
-    let wet_faces = 0u64
+    let wet_faces = 0.0f64
     let total_faces = b.end_face - b.first_face
     if sim.wet > 0 {
         for face in sim.moving[b.first_face..b.end_face] {
-            if sim.occupied[face.fluid] != 0 { wet_faces += 1 }
-            let p = sim.pressure[face.fluid].to_f64()
+            if sim.occupied[face.fluid] != 0 {
+                wet_faces += if sim.is_multiphase() { sim.cell_density[face.fluid].to_f64() } else { 1.0f64 }
+            }
+            let p = wall_pressure(sim,face).to_f64()
             if p == 0.0 { continue }
             let axis = face.dof % 3
             let s = p * face.arm.to_f64() * scale
@@ -335,7 +314,7 @@ pub fn RigidBody.advance(mut b: RigidBody, sim: Solver, dt: f32) {
         }
     }
     let submerge = if total_faces > 0 { wet_faces.to_f32() / total_faces.to_f32() } else { 0.0f32 }
-    let displaced = b.marked.len().to_f32() * h * h * h * b.fluid_density * submerge
+    let displaced = b.marked.len().to_f32() * h * h * h * rho * submerge
     let eff_mass = b.mass + b.added_mass_factor * displaced
     for a in 0..3u64 { b.last_impulse[a] = imp[a].to_f32() }
     for a in 0..3u64 { b.last_torque[a] = trq[a].to_f32() }
@@ -345,22 +324,42 @@ pub fn RigidBody.advance(mut b: RigidBody, sim: Solver, dt: f32) {
     b.velocity[2] = (b.velocity[2] + (b.last_impulse[2] - b.mass * b.gravity * dt) / eff_mass) * damp_lin
     let damp_ang = 1.0 / (1.0 + dt * b.angular_damping)
     let added_i = b.added_mass_factor * displaced * h * h
+    let q = b.orientation.normalize()
+    let inertia = b.inertia
+    let local = q.rotate_inv(b.omega)
     for a in 0..3u64 {
-        b.omega[a] = (b.omega[a] + b.last_torque[a] / (b.inertia[a] + added_i)) * damp_ang
+        inertia[a] += added_i
+        local[a] *= inertia[a]
+        b.position[a] += dt*b.velocity[a]
     }
-    for a in 0..3u64 { b.position[a] += dt * b.velocity[a] }
-    let half_dt = 0.5 * dt
-    let q = b.orientation
-    let wx = b.omega[0]
-    let wy = b.omega[1]
-    let wz = b.omega[2]
-    b.orientation = Quat {
-        w: q.w + half_dt * (-q.x * wx - q.y * wy - q.z * wz),
-        x: q.x + half_dt * (q.w * wx + q.y * wz - q.z * wy),
-        y: q.y + half_dt * (q.w * wy + q.z * wx - q.x * wz),
-        z: q.z + half_dt * (q.w * wz + q.x * wy - q.y * wx),
-    }.normalize()
+    let momentum = q.rotate(local)
+    for a in 0..3u64 { momentum[a] = (momentum[a]+b.last_torque[a])*damp_ang }
+    // Advance orientation with a midpoint angular velocity. The world
+    // angular momentum stays fixed throughout the free rotation.
+    let half = rotate_world(q,angular_velocity(q,inertia,momentum),0.5*dt)
+    b.orientation = rotate_world(q,angular_velocity(half,inertia,momentum),dt)
+    b.omega = angular_velocity(b.orientation,inertia,momentum)
     if b.contain { contain_rigid(mut b, g) }
+}
+
+priv fn angular_velocity(q: Quat, inertia: [f32;3], momentum: [f32;3]) -> [f32;3] {
+    let local = q.rotate_inv(momentum)
+    for a in 0..3u64 { local[a] /= inertia[a] }
+    q.rotate(local)
+}
+
+// Left multiply by exp(omega * dt / 2), since omega is in world axes.
+priv fn rotate_world(q: Quat, w: [f32;3], dt: f32) -> Quat {
+    let speed = std.f32.sqrt(w[0]*w[0]+w[1]*w[1]+w[2]*w[2])
+    if speed == 0.0 { return q }
+    let (s,c) = std.f32.sin_cos(0.5*dt*speed)
+    let k = s/speed
+    Quat {
+        w:c*q.w-k*(w[0]*q.x+w[1]*q.y+w[2]*q.z),
+        x:c*q.x+k*(w[0]*q.w+w[1]*q.z-w[2]*q.y),
+        y:c*q.y+k*(w[1]*q.w+w[2]*q.x-w[0]*q.z),
+        z:c*q.z+k*(w[2]*q.w+w[0]*q.y-w[1]*q.x),
+    }.normalize()
 }
 
 priv fn contain_rigid(mut b: RigidBody, g: Grid) {
@@ -368,16 +367,23 @@ priv fn contain_rigid(mut b: RigidBody, g: Grid) {
     let lo = [0.0f32, 0.0, 0.0]
     let hi = [0.0f32, 0.0, 0.0]
     if b.shape is .Some(sdf) {
-        let cx = [sdf.bounds_lo[0], sdf.bounds_hi[0]]
-        let cy = [sdf.bounds_lo[1], sdf.bounds_hi[1]]
-        let cz = [sdf.bounds_lo[2], sdf.bounds_hi[2]]
-        for dx in cx {
-            for dy in cy {
-                for dz in cz {
-                    let w = q.rotate([dx, dy, dz])
-                    for a in 0..3u64 {
-                        lo[a] = std.num.min(lo[a], w[a])
-                        hi[a] = std.num.max(hi[a], w[a])
+        // A sphere's support is independent of orientation. Rotating its
+        // enclosing cube otherwise causes spurious bounces as it spins.
+        if sdf.mesh_sdf is .None && sdf.terms.len() == 1 && sdf.terms[0].prim is .Sphere { center, radius } {
+            let c = q.rotate(center)
+            for i in 0..3u64 { lo[i] = c[i]-radius; hi[i] = c[i]+radius }
+        } else {
+            let cx = [sdf.bounds_lo[0], sdf.bounds_hi[0]]
+            let cy = [sdf.bounds_lo[1], sdf.bounds_hi[1]]
+            let cz = [sdf.bounds_lo[2], sdf.bounds_hi[2]]
+            for dx in cx {
+                for dy in cy {
+                    for dz in cz {
+                        let w = q.rotate([dx, dy, dz])
+                        for a in 0..3u64 {
+                            lo[a] = std.num.min(lo[a], w[a])
+                            hi[a] = std.num.max(hi[a], w[a])
+                        }
                     }
                 }
             }
@@ -415,5 +421,10 @@ priv fn contain_rigid(mut b: RigidBody, g: Grid) {
     if b.position[1] > max_py { b.position[1] = max_py; if b.velocity[1] > 0.0 { b.velocity[1] *= -rest } }
     if b.position[2] < min_pz { b.position[2] = min_pz; if b.velocity[2] < 0.0 { b.velocity[2] *= -rest } }
     if b.position[2] > max_pz { b.position[2] = max_pz; if b.velocity[2] > 0.0 { b.velocity[2] *= -rest } }
-    for a in 0..3u64 { b.omega[a] = cap(b.omega[a], -b.max_omega, b.max_omega) }
+    let w = b.omega
+    let speed = std.f32.sqrt(w[0]*w[0]+w[1]*w[1]+w[2]*w[2])
+    if speed > b.max_omega && speed > 0.0 {
+        let scale = std.num.max(b.max_omega,0.0f32)/speed
+        for a in 0..3u64 { b.omega[a] *= scale }
+    }
 }
