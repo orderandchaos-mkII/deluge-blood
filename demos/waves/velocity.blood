@@ -1,0 +1,43 @@
+// A small error in the fundamental can conceal large velocities in a
+// thin surface band. Record the highest simultaneous count and the
+// deepest excursion below the level surface, both with a fixed cutoff.
+namespace waves
+
+@derive(Copy)
+priv struct VelocityProbe {
+    peak: f32 = 0.0
+    time: f64 = 0.0
+    most: u64 = 0
+    depth: f32 = 0.0
+}
+
+priv fn inspect_velocity(mut p: VelocityProbe, s: deluge.Solver, level: f32, scale: f32) {
+    let a = s.particles.view_of()
+    let count = 0u64
+    let threshold = (2.0*scale)*(2.0*scale)
+    for i in 0..a.z.len() {
+        let u = a.vx[i]
+        let v = a.vy[i]
+        let w = a.vz[i]
+        if u*u+v*v+w*w > threshold {
+            count += 1
+            p.depth = std.num.max(p.depth,(level-a.z[i])/s.grid.h)
+        }
+    }
+    p.most = std.num.max(p.most,count)
+}
+
+test "surface speed probe counts simultaneous exceedances and retains the greatest depth" {
+    let g = deluge.Grid.new(1.0,1.0,1.0,0.125)
+    let s = deluge.Solver.new(g,4,deluge.Options {})
+    s.add(0.0,0.25,0.25,0.0,-2.0,0.0)
+    s.add(0.0,0.25,0.375,0.0,-1.5,1.5)
+    s.add(0.0,0.25,0.625,-3.0,0.0,0.0)
+    let p = VelocityProbe {}
+    inspect_velocity(mut p,s,0.5,1.0)
+    assert p.most == 2 && p.depth == 1.0
+    let deep = deluge.Solver.new(g,1,deluge.Options {})
+    deep.add(0.0,0.25,0.125,0.0,0.0,3.0)
+    inspect_velocity(mut p,deep,0.5,1.0)
+    assert p.most == 2 && p.depth == 3.0
+}

@@ -60,7 +60,10 @@ priv fn record(mut r: Trace, t: f64, v: f64) {
     r.value = v
 }
 
-priv fn standing(n: u64, kind: u64, amplitude: f32, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+@derive(Copy)
+priv enum Report { Periods, Verify, Speeds { intervals: u64 } }
+
+priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let h = L/n.to_f32()
     let k = std.f32.PI/L
     let g = deluge.Grid.new(4.0*h,L,L,h)
@@ -91,20 +94,34 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, check: bool) needs { std.sys
     assert n0 == n*n*16
     let start = harmonic(s)
     let r = Trace {}
-    let maxvel = 0.0f32
+    let intervals = if report is .Speeds { intervals: count } { count } else { 192u64 }
+    let local = VelocityProbe {}
     while s.time < period*2.5 && r.crossings < 3 {
-        let dt = std.num.min((period/192.0).to_f32(),0.5*s.step_bound(s.speed(),0.75))
+        let dt = std.num.min((period/intervals.to_f64()).to_f32(),0.5*s.step_bound(s.speed(),0.75))
         s.step(dt)
         assert s.particles.len() == n0 && s.tick < 100000
         record(mut r,s.time/period,(harmonic(s)-start)/amplitude.to_f64())
-        maxvel = std.num.max(maxvel,s.speed()/(omega*a))
+        let speed = s.speed()/(omega*a)
+        if speed > local.peak {
+            local.peak = speed
+            local.time = s.time/period
+        }
+        if report is .Speeds { .. } && speed >= 2.0 { inspect_velocity(mut local,s,depth,omega*a) }
     }
     let ts = r.times
     let peaks = r.peaks
     assert r.time >= 1.0 && r.crossings == 3 && ts[0] > 0.0 && ts[0] < ts[1] && ts[1] < ts[2]
     let ratio = ts[2]-ts[0]
     let rms = std.f64.sqrt(r.error)
-    if check {
+    let maxvel = local.peak
+    if report is .Speeds { .. } {
+        let markers = local.most
+        let peak_time = local.time
+        let depth_h = local.depth
+        std.sys.Stdio.write_out("$n,$intervals,$n0,${s.tick},$ratio,$rms,$maxvel,$peak_time,$markers,$depth_h\n")?
+        return
+    }
+    if report is .Verify {
         assert std.f64.abs(ratio-1.0) < 0.06 && rms < 0.15
         for peak in peaks { assert peak > 0.8 && peak < 1.2 }
         assert maxvel < 2.5
@@ -116,10 +133,18 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, check: bool) needs { std.sys
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
     let args = std.os.args()
+    if !args.is_empty() && args[0] == "speeds" {
+        if args.len() > 2 { fail std.Malformed { at:2 } }
+        let n = if args.len() == 2 { std.num.parse_u64(args[1])? } else { 64u64 }
+        if n != 32 && n != 48 && n != 64 { fail std.Malformed { at:1 } }
+        std.sys.Stdio.write_out("cells,intervals,markers,steps,period_ratio,rms_first_period,max_speed_ratio,peak_time,max_fast_count,deepest_fast_cells\n")?
+        for intervals in [96u64,192,384,768] { standing(n,0,0.02,.Speeds { intervals })? }
+        return
+    }
     if args.len() > 1 { fail std.Malformed { at:1 } }
     if !args.is_empty() && args[0] == "pool" { hydrostatics()?; return }
     if !args.is_empty() && args[0] == "verify" {
-        for kind in [0u64,1,2] { standing(24,kind,0.02,true)? }
+        for kind in [0u64,1,2] { standing(24,kind,0.02,.Verify)? }
         std.sys.Stdio.write_out("Passed gravity, capillary and combined standing waves.\n")?
         return
     }
@@ -129,7 +154,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.
     }
     std.sys.Stdio.write_out("cells,mode,A_over_L,reference_seconds,steps,first,second,third,period_ratio,peak1,peak2,peak3,max_speed_ratio,rms_first_period\n")?
     for amplitude in [0.005f32,0.02] {
-        for kind in [0u64,1,2] { standing(n,kind,amplitude,false)? }
+        for kind in [0u64,1,2] { standing(n,kind,amplitude,.Periods)? }
     }
 }
 
