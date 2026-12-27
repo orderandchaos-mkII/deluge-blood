@@ -22,8 +22,8 @@ pub fn read_angle(folder: str,index: u64) -> f32 needs { std.sys.Fs } fails { st
     angle
 }
 
-priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    assert mm >= 12 && mm <= 120 && frames > 0 && frames <= 216
+priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    if mm < 12 || mm > 120 || frames == 0 || frames > 216 { fail std.Malformed { at:2 } }
     std.sys.Fs.make_dir_all(dest)?
     let g = domain(mm.to_f32()/1000.0)
     let cfg = deluge.Options {
@@ -115,5 +115,6 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fa
         }
     } else {
         std.sys.Stdio.write_out("Deluge  /  elevator\nsimulate DIRECTORY CELL_MM FRAMES\ncoat DIRECTORY FRAMES PIXELS_PER_METRE\ncue DIRECTORY FRAMES VOXELS\nlook|walls DIRECTORY SAMPLE OUT.png WIDTH SAMPLES VOXELS\nsequence DIRECTORY OUTPUT BEGIN END WIDTH SAMPLES VOXELS\n")?
+        if !a.is_empty() { fail std.Malformed { at:0 } }
     }
 }

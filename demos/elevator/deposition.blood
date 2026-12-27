@@ -94,7 +94,7 @@ priv fn adhesion(mut film: deluge.Film,primary: u64) {
 }
 
 pub fn coat(folder: str, frames: u64, ppm: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    assert ppm >= 32 && ppm <= 1080
+    if ppm < 32 || ppm > 1080 || frames == 0 || frames > 216 { fail std.Malformed { at:2 } }
     let clock = std.time.Timer.start()
     let prev = read_frame(folder,1)?
     let g = domain(prev.h)

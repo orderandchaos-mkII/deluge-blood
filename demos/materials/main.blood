@@ -44,7 +44,7 @@ impl optics.Texture for Tile {
         let a = 10.0*p.x-x
         let b = 10.0*p.y-y
         let grout = std.num.min(a,b) < 0.014
-        let shade = if grout { 0.5f32 } else if (x+y+100.0).to_u64()%2 == 0 { 0.92f32 } else { 1.0f32 }
+        let shade = if grout { 0.5f32 } else if (x+y+400.0).to_u64()%2 == 0 { 0.92f32 } else { 1.0f32 }
         let fade = deluge.cap((p.y-0.1)*0.42-p.x*0.17,0.0,1.0)
         let studio = base.mix(optics.v3(0.0097,0.0273,0.063),deluge.ease(fade))
         let spread = (p.x+0.25)*(p.x+0.25)+0.5*(p.y-0.25)*(p.y-0.25)
@@ -57,9 +57,9 @@ priv fn studio() -> optics.Environment {
     let camera = optics.Lens.look_at(optics.v3(0.69,-1.03,0.624),optics.v3(0.045,0.488,0.102),
         optics.v3(0.0,0.0,1.0),895.0,320.0,200.0)
     let projection = optics.Projection { lens:camera,frame_width:640.0,frame_height:400.0 }
-    let env = optics.Environment { projection,sky:optics.v3(0.015,0.042,0.097) }
+    let env = optics.Environment { projection,direct_cards:true,sky:optics.v3(0.015,0.042,0.097) }
     let floor = optics.block(deluge.bounds(0.0,0.0,-0.05,40.0,40.0,0.1),optics.rgb8(163,184,194))
-    floor.reflection = 0.13
+    floor.reflection = 0.025
     floor.pattern = 1
     env.objects.push(floor)
     env.cards.push(optics.card(optics.v3(-0.6,0.5,0.86),optics.v3(0.0,0.95,0.0),
@@ -71,7 +71,7 @@ priv fn studio() -> optics.Environment {
     env
 }
 
-pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.Malformed,deluge.SurfaceError } {
+pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
     let args = std.os.args()
     let mode = if args.len() == 0 { "standard" } else { args[0] }
     let tier: optics.Quality = if mode == "preview" { .Preview } else if mode == "final" { .Final }
@@ -84,6 +84,7 @@ pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails
     let rates = [0.000001f32,0.007,0.087]
     let settings = optics.RenderSettings.new(tier,640,400)
     settings.surface.floor = true
+    if mode != "preview" { settings.surface.smoothing = 10 }
     settings.surface.radius = 1.18
     settings.surface.centering = 0.52
     settings.transport.shadow_floor = 0.73
@@ -100,7 +101,12 @@ pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails
                 if !matrix && m != i { continue }
                 view.liquid = liquid(i)
                 let timer = std.time.Timer.start()
-                let pixels = view.expose_with(settings.exposure,Tile {})
+                if mode != "preview" {
+                    view.build_floor_lighting_parallel(optics.FloorSettings {
+                        center:optics.v3(0.0,0.48,0.0),radius:1.35,resolution:224,samples:56
+                    })?
+                }
+                let pixels = settings.render_parallel_with(view,Tile {})
                 let trace = timer.elapsed_ms()
                 let image = optics.develop(pixels,settings.exposure.width,settings.exposure.height)
                 let file = "$folder/${names[m]}-${names[i]}.png"

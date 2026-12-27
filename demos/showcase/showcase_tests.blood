@@ -1,0 +1,46 @@
+namespace showcase
+
+priv fn vector_at(v: [f32],i: u64) -> optics.V3 {
+    optics.v3(v[3*i],v[3*i+1],v[3*i+2])
+}
+
+test "showcase sphere has shared poles and strictly outward facing triangles" {
+    let centre = [0.05f32,0.4,0.35]
+    let q = quat_euler(1.73,-0.42,0.86)
+    for rings in [2u64,3,32] {
+        let sectors = rings*2
+        let m = make_sphere_mesh(centre,q,0.126,rings,sectors)
+        m.validate()?
+        assert m.vertex_count() == 2+(rings-1)*sectors
+        assert m.triangle_count() == 2*(rings-1)*sectors
+        for t in 0..m.triangle_count() {
+            let i = m.indices[3*t].to_u64()
+            let a = vector_at(m.positions,i)
+            let b = vector_at(m.positions,m.indices[3*t+1].to_u64())
+            let c = vector_at(m.positions,m.indices[3*t+2].to_u64())
+            let n = vector_at(m.normals,i)
+            assert b.sub(a).cross(c.sub(a)).dot(n) > 0.0
+            let d = a.sub(optics.v3(centre[0],centre[1],centre[2])).sub(n.scale(0.126))
+            assert d.dot(d) < 1.0e-12
+        }
+    }
+}
+
+test "showcase split preserves each source row on its side of the divider" {
+    let l = optics.Image { width:3,height:2,channels:3,pixels:Vec.filled<u8>(18,50u8) }
+    let r = optics.Image { width:3,height:2,channels:3,pixels:Vec.filled<u8>(18,150u8) }
+    l.pixels[9] = 70u8
+    r.pixels[17] = 180u8
+    let out = hstack_images(l,r)
+    assert out.width == 6 && out.height == 2 && out.pixels.len() == 36
+    assert out.pixels[0] == 50 && out.pixels[18] == 70
+    assert out.pixels[17] == 150 && out.pixels[35] == 180
+    for row in [0u64,18] {
+        assert out.pixels[row+5] == 50 && out.pixels[row+12] == 150
+        for x in [6u64,9] {
+            let c = row+x
+            assert out.pixels[c] == 28 && out.pixels[c+1] == 32 && out.pixels[c+2] == 38
+        }
+    }
+}
+

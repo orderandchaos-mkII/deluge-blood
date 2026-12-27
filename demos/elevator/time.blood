@@ -9,7 +9,7 @@ pub fn sample_position(n: u64,cue: f32) -> f32 {
 }
 
 pub fn surface(k: f32) -> deluge.SurfaceOptions {
-    deluge.SurfaceOptions { floor:true,samples_per_cell:k,radius:1.17,centering:0.55,level:0.419 }
+    deluge.SurfaceOptions { floor:true,samples_per_cell:k,radius:1.17,centering:0.55,level:0.419,smoothing:4 }
 }
 
 // Coverage of the optical gate by the first up-rush along the camera
@@ -54,6 +54,7 @@ pub const MIN_COVER: f32 = 0.012
 /// Locate the first coherent strike. Testing an area instead of a single
 /// extremal marker excludes disconnected beads and the low floor wave.
 pub fn calibrate(folder: str,frames: u64,k: f32) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    if frames < 2 || frames > 216 || !(k >= 1.0 && k <= 8.0) { fail std.Malformed { at:2 } }
     let previous = read_frame(folder,1)?
     let cue = 0.0f32
     let report = Vec.new<u8>()

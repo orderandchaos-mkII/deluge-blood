@@ -1,4 +1,4 @@
-// Deluge + Optics v1.0.0 Showreel Scenes:
+// Deluge + Optics showcase studies 5–8
 //   caustics   - Refractive floor caustics + dielectric glass aquarium + SVGF AgX
 //   whitewater - Plunging 6-DOF SDF sphere + unified Whitewater foam/bubbles/spray + adaptive APIC
 //   multiphase - Two-phase variable-density buoyancy + adaptive reseeding + faceted TriMesh monolith
@@ -11,30 +11,39 @@ priv fn make_sphere_mesh(center: [f32; 3], q: deluge.Quat, radius: f32, rings: u
     let positions = Vec.new<f32>()
     let normals = Vec.new<f32>()
     let indices = Vec.new<u32>()
+    assert rings >= 2 && sectors >= 3 && radius > 0.0
+    // Share the seam and both poles. Two triangles per sector at
+    // latitude zero would leave an extra ring of zero-area faces.
     for r in 0..=rings {
+        let pole = r == 0 || r == rings
         let theta = (r.to_f32() / rings.to_f32()) * std.f32.PI
-        let (st, ct) = std.f32.sin_cos(theta)
-        for s in 0..=sectors {
+        let (st,ct) = std.f32.sin_cos(theta)
+        if pole { st = 0.0 }
+        let count = if pole { 1u64 } else { sectors }
+        for s in 0..count {
             let phi = (s.to_f32() / sectors.to_f32()) * std.f32.TAU
-            let (sp, cp) = std.f32.sin_cos(phi)
-            let lx = st * cp; let ly = st * sp; let lz = ct
-            let wn = q.rotate([lx, ly, lz])
-            positions.push(center[0] + radius * wn[0])
-            positions.push(center[1] + radius * wn[1])
-            positions.push(center[2] + radius * wn[2])
-            normals.push(wn[0]); normals.push(wn[1]); normals.push(wn[2])
+            let (sp,cp) = std.f32.sin_cos(phi)
+            let wn = q.rotate([st*cp,st*sp,ct])
+            for axis in 0..3u64 {
+                positions.push(center[axis]+radius*wn[axis])
+                normals.push(wn[axis])
+            }
         }
     }
-    let stride = sectors + 1
-    for r in 0..rings {
-        for s in 0..sectors {
-            let a = (r * stride + s).to_u32()
-            let b = ((r + 1) * stride + s).to_u32()
-            let c = ((r + 1) * stride + s + 1).to_u32()
-            let d = (r * stride + s + 1).to_u32()
-            indices.push(a); indices.push(b); indices.push(c)
-            indices.push(a); indices.push(c); indices.push(d)
+    let bottom = (1+(rings-1)*sectors).to_u32()
+    for s in 0..sectors {
+        let next = (s+1)%sectors
+        indices.push(0)
+        indices.push((1+s).to_u32())
+        indices.push((1+next).to_u32())
+        for r in 0..rings-2 {
+            let a = 1+r*sectors+s
+            let d = 1+r*sectors+next
+            for i in [a,a+sectors,d+sectors,a,d+sectors,d] { indices.push(i.to_u32()) }
         }
+        indices.push((1+(rings-2)*sectors+s).to_u32())
+        indices.push(bottom)
+        indices.push((1+(rings-2)*sectors+next).to_u32())
     }
     deluge.Mesh { positions, normals, indices }
 }
@@ -42,7 +51,7 @@ priv fn make_sphere_mesh(center: [f32; 3], q: deluge.Quat, radius: f32, rings: u
 /// Faceted diamond-prism monolith mesh centered at `(cx, cy, z0..z1)` for
 /// both `Grid.voxelize_mesh` collision and `optics.TriMesh` raytracing.
 priv fn make_monolith_mesh(cx: f32, cy: f32, z0: f32, z1: f32, rx: f32, ry: f32) -> deluge.Mesh {
-    let zm = 0.36 * (z0 + z1)
+    let zm = z0 + 0.36 * (z1 - z0)
     let pts: [[f32; 3]; 8] = [
         [cx, cy, z0],                                 // 0 bottom apex
         [cx, cy, z1],                                 // 1 top apex
@@ -106,19 +115,19 @@ priv fn wipe_images(left: optics.Image, right: optics.Image, split_x: u64) -> op
 priv fn caustics_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
     let ang = -0.32 + 0.56 * progress
     let (sn, cs) = std.f32.sin_cos(ang)
-    let eye = optics.v3(1.80 * sn, 0.38 - 1.80 * cs, 0.90 - 0.12 * progress)
+    let eye = optics.v3(1.38 * sn, 0.38 - 1.38 * cs, 1.22 + 0.23 * progress)
     let target = optics.v3(0.0, 0.38, 0.10)
-    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.06, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 0.97, w.to_f32() * 0.5, h.to_f32() * 0.5)
     let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
     let env = optics.Environment {
         projection: proj,
         sky: optics.v3(0.18, 0.24, 0.36),
         sky_map: .Some(sky.clone()),
-        direct_cards: false,
+        direct_cards: true,
     }
     // Mid-slate limestone tiles so focused sunlit caustic filaments shine with high contrast.
-    let floor = optics.block(deluge.bounds(0.0, 0.38, -0.05, 16.0, 16.0, 0.10), optics.rgb8(116, 128, 138))
-    floor.reflection = 0.10
+    let floor = optics.block(deluge.bounds(0.0, 0.38, -0.05, 200.0, 200.0, 0.10), optics.rgb8(84, 108, 119))
+    floor.reflection = 0.022
     floor.pattern = 1
     env.objects.push(floor)
 
@@ -156,9 +165,9 @@ priv fn caustics_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optic
     env
 }
 
-pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool, stride: u64)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
-    fails { std.sys.IoError, deluge.SurfaceError } {
+    fails { std.sys.IoError, deluge.SurfaceError, optics.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
     let grid = deluge.Grid.new(1.06, 0.70, 0.52, 0.014)
     let opt = deluge.Options {
@@ -174,7 +183,7 @@ pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
     }
     let sim = deluge.Solver.new(grid, grid.capacity(0.16), opt)
     // Silky clear pool + twin centered plunging water domes creating smooth concentric optical lens waves!
-    sim.fill(deluge.bounds(0.0, 0.35, 0.065, 1.00, 0.64, 0.11), 0.0, 0.0, 0.0)
+    sim.fill(deluge.bounds(0.0, 0.35, 0.055, 1.10, 0.74, 0.11), 0.0, 0.0, 0.0)
     sim.seed { x, y, z =>
         let dx1 = x + 0.16; let dy1 = y - 0.34; let dz1 = z - 0.22
         let dx2 = x - 0.18; let dy2 = y - 0.39; let dz2 = z - 0.28
@@ -192,6 +201,7 @@ pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
     }
     let settings = optics.RenderSettings.new(.Standard, w, h)
     settings.surface.floor = true
+    settings.surface.smoothing = 10
     settings.surface.samples_per_cell = 2.2
     settings.surface.radius = 1.28
     settings.surface.centering = 0.54
@@ -201,11 +211,11 @@ pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
 
     let caustic_opt = optics.CausticSettings {
         light_dir: optics.v3(-0.36, 0.26, 0.90).unit(),
-        light_color: optics.v3(2.15, 1.88, 1.35),
-        photons: 98304,
+        light_color: optics.v3(2.45, 2.65, 2.42),
+        photons: 393216,
         resolution: 256,
-        splat_radius: 1.35,
-        intensity: 1.85,
+        splat_radius: 1.15,
+        intensity: 3.25,
         receiver_z: 0.0,
         z_tolerance: 0.055,
         seed: 2026,
@@ -221,13 +231,12 @@ pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
     let t0 = std.time.Timer.start()
     for f in 0..n_frames {
         step_until(mut sim, (f + 1).to_f64() * dt_frame, 0.0035)
-        if hero_only && f != target_hero { continue }
+        if !selected_frame(f,frames,target_hero,hero_only,stride) { continue }
         extract_xyz(sim, mut xyz)
         let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
         let view = build_view(settings, mut ws, xyz, grid.h, liquid, caustics_env(sky, w, h, prog))?
         view.build_caustics_parallel(caustic_opt)
-        let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
+        let denoised = studio_exposure(view,settings)
         let img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let path = if hero_only { "$out_dir/hero-05-caustics-glass.png" } else { "$out_dir/${pad4(f + 1)}.png" }
         save_png(path, img, mut png_sc, mut png_buf)?
@@ -244,18 +253,18 @@ pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
 priv fn whitewater_env(body: deluge.RigidBody, sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
     let ang = -0.28 + 0.52 * progress
     let (sn, cs) = std.f32.sin_cos(ang)
-    let eye = optics.v3(1.82 * sn, 0.38 - 1.82 * cs, 0.70 - 0.06 * progress)
+    let eye = optics.v3(1.82 * sn, 0.38 - 1.82 * cs, 0.79 - 0.05 * progress)
     let target = optics.v3(0.02, 0.38, 0.17)
-    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.05, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 0.97, w.to_f32() * 0.5, h.to_f32() * 0.5)
     let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
     let env = optics.Environment {
         projection: proj,
         sky: optics.v3(0.06, 0.10, 0.16),
         sky_map: .Some(sky.clone()),
-        direct_cards: false,
+        direct_cards: true,
     }
-    let floor = optics.block(deluge.bounds(0.0, 0.38, -0.05, 16.0, 16.0, 0.10), optics.rgb8(136, 152, 168))
-    floor.reflection = 0.16
+    let floor = optics.block(deluge.bounds(0.0, 0.38, -0.05, 200.0, 200.0, 0.10), optics.rgb8(136, 152, 168))
+    floor.reflection = 0.022
     floor.pattern = 1
     env.objects.push(floor)
     let back_curb = optics.block(deluge.bounds(0.0, 0.84, 0.055, 1.36, 0.08, 0.11), optics.rgb8(102, 112, 124))
@@ -273,7 +282,7 @@ priv fn whitewater_env(body: deluge.RigidBody, sky: optics.SkyMap, w: u64, h: u6
     env.cards.push(optics.card(optics.v3(0.95, 0.70, 0.80), optics.v3(-0.18, 0.0, 0.12), optics.v3(0.0, 0.80, 0.0), optics.v3(2.0, 2.6, 3.4), 0.22))
 
     // Smooth metallic copper-gold sphere rendered as TriMesh in lockstep with 6-DOF SDF RigidBody.
-    let sph_mesh = make_sphere_mesh(body.position, body.orientation, 0.122, 16, 28)
+    let sph_mesh = make_sphere_mesh(body.position, body.orientation, 0.126, 32, 64)
     let tm = optics.TriMesh.from_mesh(sph_mesh, optics.rgb8(236, 168, 72))
     tm.reflection = 0.30
     tm.key = optics.v3(-0.55, -0.45, 0.72).unit()
@@ -282,9 +291,9 @@ priv fn whitewater_env(body: deluge.RigidBody, sky: optics.SkyMap, w: u64, h: u6
     env
 }
 
-pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool, stride: u64)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
-    fails { std.sys.IoError, deluge.SurfaceError } {
+    fails { std.sys.IoError, deluge.SurfaceError, optics.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
     let grid = deluge.Grid.new(1.24, 0.80, 0.68, 0.015)
     let opt = deluge.Options {
@@ -299,12 +308,12 @@ pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
         relative_tolerance: 0.0005,
     }
     let sim = deluge.Solver.new(grid, grid.capacity(0.20), opt)
-    // Flush-seated calm deep marine pool (exact wall-to-wall hydrostatic equilibrium -> ZERO corner jets!).
-    sim.fill(deluge.bounds(0.0, 0.40, 0.080, 1.24, 0.80, 0.16), 0.0, 0.0, 0.0)
+    // Fill to the rounded tank walls to avoid a strip of empty cells.
+    sim.fill(deluge.bounds(0.0, 0.40, 0.080, 1.28, 0.84, 0.16), 0.0, 0.0, 0.0)
 
     // 6-DOF SDF Sphere rigid body plunging centrally into the basin and rebounding buoyantly.
     let body = deluge.RigidBody.from_sdf([0.05, 0.40, 0.35], 2.4, [0.014, 0.014, 0.014], deluge.ShapeSdf.sphere(0.126))
-    body.velocity = [-0.22, 0.0, -2.05]
+    body.velocity = [-0.22, 0.0, -2.8]
     body.added_mass_factor = 0.65
     body.linear_damping = 0.50
     body.angular_damping = 0.60
@@ -336,6 +345,7 @@ pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
     }
     let settings = optics.RenderSettings.new(.Standard, w, h)
     settings.surface.floor = true
+    settings.surface.smoothing = 10
     settings.surface.samples_per_cell = 2.0
     settings.surface.radius = 1.22
     settings.surface.centering = 0.52
@@ -375,15 +385,14 @@ pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
             body.advance(sim, dt)
             ww.step(sim, dt)
         }
-        if hero_only && f != target_hero { continue }
+        if !selected_frame(f,frames,target_hero,hero_only,stride) { continue }
         extract_xyz(sim, mut xyz)
         let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
         let view = build_view(settings, mut ws, xyz, grid.h, liquid, whitewater_env(body, sky, w, h, prog))?
         view.foam = ww.particles.clone()
         view.foam_color = optics.v3(0.92, 0.96, 1.0)
         view.build_caustics_parallel(caustic_opt)
-        let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
+        let denoised = studio_exposure(view,settings)
         let img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let path = if hero_only { "$out_dir/hero-06-whitewater-sdf.png" } else { "$out_dir/${pad4(f + 1)}.png" }
         save_png(path, img, mut png_sc, mut png_buf)?
@@ -401,18 +410,18 @@ pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
 priv fn multiphase_env(monolith: deluge.Mesh, sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
     let ang = -0.34 + 0.60 * progress
     let (sn, cs) = std.f32.sin_cos(ang)
-    let eye = optics.v3(1.84 * sn, 0.36 - 1.84 * cs, 0.72 - 0.08 * progress)
-    let target = optics.v3(0.02, 0.36, 0.18)
+    let eye = optics.v3(1.84 * sn, 0.36 - 1.84 * cs, 0.82 - 0.06 * progress)
+    let target = optics.v3(0.02, 0.36, 0.20)
     let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.04, w.to_f32() * 0.5, h.to_f32() * 0.5)
     let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
     let env = optics.Environment {
         projection: proj,
         sky: optics.v3(0.18, 0.22, 0.30),
         sky_map: .Some(sky.clone()),
-        direct_cards: false,
+        direct_cards: true,
     }
-    let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 16.0, 16.0, 0.10), optics.rgb8(146, 150, 158))
-    floor.reflection = 0.16
+    let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 200.0, 200.0, 0.10), optics.rgb8(146, 150, 158))
+    floor.reflection = 0.022
     floor.pattern = 1
     env.objects.push(floor)
     let back_curb = optics.block(deluge.bounds(0.0, 0.78, 0.055, 1.28, 0.08, 0.11), optics.rgb8(96, 102, 112))
@@ -432,11 +441,11 @@ priv fn multiphase_env(monolith: deluge.Mesh, sky: optics.SkyMap, w: u64, h: u64
     env
 }
 
-pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool, stride: u64)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
-    fails { std.sys.IoError, deluge.SurfaceError } {
+    fails { std.sys.IoError, deluge.SurfaceError, optics.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
-    let grid = deluge.Grid.new(1.16, 0.72, 0.62, 0.015)
+    let grid = deluge.Grid.new(1.16, 0.72, 1.05, 0.015)
     let opt = deluge.Options {
         transfer: .Apic,
         adaptive_apic: true,
@@ -461,15 +470,16 @@ pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
     sim.fill_phase(deluge.bounds(0.40, 0.36, 0.16, 0.22, 0.64, 0.20), -0.58, 0.0, 0.0, light)
 
     let sky = sunset_sky()
-    // Luminous translucent amber-honey glass wrapping the dark obsidian prism.
+    // A common dielectric with a distinct absorption field for each phase.
     let liquid = optics.Liquid {
         ior: 1.42,
         roughness: 0.014,
-        extinction: optics.v3(0.50, 1.50, 4.00),
-        return_color: optics.v3(0.11, 0.042, 0.006),
+        extinction: optics.ONE.scale(0.96),
+        return_color: optics.v3(0.18, 0.18, 0.19),
     }
     let settings = optics.RenderSettings.new(.Standard, w, h)
     settings.surface.floor = true
+    settings.surface.smoothing = 10
     settings.surface.samples_per_cell = 2.0
     settings.surface.radius = 1.24
     settings.surface.centering = 0.52
@@ -500,16 +510,17 @@ pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
     for f in 0..n_frames {
         step_until(mut sim, (f + 1).to_f64() * dt_frame, 0.0035)
         if f % 10 == 5 {
-            let _ = sim.reseed(deluge.ReseedOptions { min_per_cell: 4, max_per_cell: 12, target_per_cell: 8, band_cells: 2, max_particles: 160000, seed: 700 + f })
+            let _ = sim.reseed(deluge.ReseedOptions { min_per_cell: 4, max_per_cell: 12, target_per_cell: 8, band_cells: 2, max_particles: 400000, seed: 700 + f })
         }
-        if hero_only && f != target_hero { continue }
+        if !selected_frame(f,frames,target_hero,hero_only,stride) { continue }
         extract_xyz(sim, mut xyz)
         let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
         let view = settings.prepare_weighted_into(mut ws, xyz, sim.particle_weights, grid.h, liquid,
                                                   multiphase_env(monolith, sky, w, h, prog), [])?
+        view.pigment = optics.Pigment.from_particles(xyz,sim.particle_colors_rgb(),sim.particle_weights,grid.h,0.135)?
+        studio_floor(mut view,settings)?
         view.build_caustics_parallel(caustic_opt)
-        let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
+        let denoised = studio_exposure(view,settings)
         let img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let path = if hero_only { "$out_dir/hero-07-multiphase-trimesh.png" } else { "$out_dir/${pad4(f + 1)}.png" }
         save_png(path, img, mut png_sc, mut png_buf)?
@@ -539,7 +550,7 @@ priv fn aov_obstacles() -> Vec<deluge.Box3> {
 priv fn aov_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
     let ang = -0.26 + 0.40 * progress
     let (sn, cs) = std.f32.sin_cos(ang)
-    let eye = optics.v3(1.86 * sn + 0.04, 0.36 - 1.86 * cs, 0.68 - 0.05 * progress)
+    let eye = optics.v3(1.86 * sn + 0.04, 0.36 - 1.86 * cs, 0.78 - 0.05 * progress)
     let target = optics.v3(0.02, 0.36, 0.18)
     let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.04, w.to_f32() * 0.5, h.to_f32() * 0.5)
     let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
@@ -547,10 +558,10 @@ priv fn aov_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Env
         projection: proj,
         sky: optics.v3(0.08, 0.12, 0.18),
         sky_map: .Some(sky.clone()),
-        direct_cards: false,
+        direct_cards: true,
     }
-    let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 16.0, 16.0, 0.10), optics.rgb8(138, 150, 160))
-    floor.reflection = 0.15
+    let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 200.0, 200.0, 0.10), optics.rgb8(138, 150, 160))
+    floor.reflection = 0.022
     floor.pattern = 1
     env.objects.push(floor)
     for b in aov_obstacles() {
@@ -566,9 +577,9 @@ priv fn aov_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Env
     env
 }
 
-pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool)
+pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool, stride: u64)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
-    fails { std.sys.IoError, deluge.SurfaceError } {
+    fails { std.sys.IoError, deluge.SurfaceError, optics.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
     let grid = deluge.Grid.new(1.18, 0.72, 0.60, 0.015)
     let opt = deluge.Options {
@@ -602,6 +613,7 @@ pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_onl
     liquid.roughness = 0.016
     let settings = optics.RenderSettings.new(.Standard, w, h)
     settings.surface.floor = true
+    settings.surface.smoothing = 10
     settings.surface.samples_per_cell = 2.0
     settings.surface.radius = 1.24
     settings.surface.centering = 0.52
@@ -641,7 +653,7 @@ pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_onl
             sim.step_parallel(dt)
             ww.step(sim, dt)
         }
-        if hero_only && f != target_hero { continue }
+        if !selected_frame(f,frames,target_hero,hero_only,stride) { continue }
         extract_xyz(sim, mut xyz)
         let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
         let view = build_view(settings, mut ws, xyz, grid.h, liquid, aov_env(sky, w, h, prog))?
@@ -649,7 +661,7 @@ pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_onl
         view.foam_color = optics.v3(0.92, 0.97, 0.96)
         view.build_caustics_parallel(caustic_opt)
         let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
+        let denoised = optics.denoise_atrous_svgf_parallel(aovs, 2, 1.75, 48.0, 0.14)
         let final_img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let img = if hero_only {
             wipe_images(aovs.normal_image(), final_img, w / 2)

@@ -29,6 +29,20 @@ mkdir -p .work output
 width=${WIDTH:-960}
 samples=${SAMPLES:-6}
 detail=${DETAIL:-2.14}
+cell=${CELL_MM:-38}
+ppm=${COAT_PPM:-315}
+# Fail before the solve if these settings cannot make a 16:9 4:2:0 film.
+case "$width:$samples:$cell:$ppm" in
+    *[!0-9:]*) echo 'Expected integer WIDTH, SAMPLES, CELL_MM and COAT_PPM.' >&2; exit 2 ;;
+esac
+if ! awk -v w="$width" -v n="$samples" -v d="$detail" -v h="$cell" -v p="$ppm" 'BEGIN {
+    exit !(w >= 32 && w <= 8192 && w % 32 == 0 && n > 0 &&
+        d ~ /^[0-9]+([.][0-9]+)?$/ && d >= 1 && d <= 8 &&
+        h >= 12 && h <= 120 && p >= 32 && p <= 1080)
+}'; then
+    echo 'Use WIDTH divisible by 32 (32–8192), positive SAMPLES, DETAIL 1–8, CELL_MM 12–120 and COAT_PPM 32–1080.' >&2
+    exit 2
+fi
 take=$(mktemp -d .work/elevator.XXXXXXXX)
 bin=$take/elevator
 frames=$take/frames
@@ -40,11 +54,11 @@ fi
 tools/blood build elevator.main --opt 3 -o "$bin"
 built=$(date +%s)
 echo 'Simulating 176 samples at 192 Hz'
-"$bin" simulate "$cache" 38 176 > "$take/solve.log"
+"$bin" simulate "$cache" "$cell" 176 > "$take/solve.log"
 solved=$(date +%s)
 echo "Solve finished in $((solved-built)) s. Depositing spray and measuring contact."
-"$bin" coat "$cache" 176 315 > "$take/coat.log"
-"$bin" cue "$cache" 176 2.14
+"$bin" coat "$cache" 176 "$ppm" > "$take/coat.log"
+"$bin" cue "$cache" 176 "$detail"
 coated=$(date +%s)
 echo "Calibration and deposition finished in $((coated-solved)) s. Tracing at width $width, $samples samples per pixel and 24 fps."
 for first in 36 96 156 216 276 336 396 456 516; do
@@ -59,7 +73,7 @@ end=$(date +%s)
 printf 'build_s,solve_s,coat_cue_s,render_s,encode_check_s,total_s\n%d,%d,%d,%d,%d,%d\n' \
     "$((built-start))" "$((solved-built))" "$((coated-solved))" "$((rendered-coated))" \
     "$((end-rendered))" "$((end-start))" > "$take/timing.csv"
-echo "Verified output/Deluge.mp4 in $((end-start)) s. Measurements in $take"
+echo "Verified ${OUTPUT:-output/Deluge.mp4} in $((end-start)) s. Measurements in $take"
 if [ "${KEEP_CACHE:-0}" != 1 ]; then
     # Remove only scratch data created by this invocation after a successful decode.
     rm -r "$cache" "$frames"

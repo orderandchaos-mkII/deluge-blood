@@ -89,6 +89,9 @@ impl optics.Texture for ShowcaseTex {
     fn albedo(shader: ShowcaseTex, pattern: u64, p: optics.V3, n: optics.V3, base: optics.V3) -> optics.V3 {
         if pattern == 1 {
             // Studio tiled slate floor with warm light pool and clean grout lines.
+            let r2 = p.x * p.x + (p.y - 0.42) * (p.y - 0.42)
+            let slate = optics.v3(0.015, 0.025, 0.045)
+            if r2 >= 4.5 { return slate.scale(0.48) }
             let x = std.f32.floor(8.0 * p.x)
             let y = std.f32.floor(8.0 * p.y)
             let a = 8.0 * p.x - x
@@ -96,10 +99,9 @@ impl optics.Texture for ShowcaseTex {
             let grout = std.num.min(a, b) < 0.022 || std.num.max(a, b) > 0.978
             let checker = ((x + 200.0).to_u64() + (y + 200.0).to_u64()) % 2 == 0
             let shade = if grout { 0.42f32 } else if checker { 0.88f32 } else { 1.0f32 }
-            let r2 = p.x * p.x + (p.y - 0.42) * (p.y - 0.42)
             let pool = 0.48 + 0.72 * std.f32.exp(-1.15 * r2)
             let fade = deluge.cap((r2 - 0.5) * 0.25, 0.0, 1.0)
-            return base.mix(optics.v3(0.015, 0.025, 0.045), deluge.ease(fade)).scale(shade * pool)
+            return base.scale(shade * pool).mix(slate.scale(0.48), deluge.ease(fade))
         }
         if pattern == 2 {
             // Warm teak wood grain in rigid-body local coordinates.
@@ -192,6 +194,13 @@ pub fn develop_wipe(linear: [f32], width: u64, height: u64, split_x: u64,
         }
     }
     optics.Image { width, height, channels: 3, pixels }
+}
+
+// Strided previews integrate every step. Keep the opening, final pose
+// and original frame numbers for a direct comparison with the full take.
+pub fn selected_frame(f: u64,frames: u64,hero: u64,still: bool,stride: u64) -> bool {
+    if still { return f == hero }
+    f%stride == 0 || f+1 == frames
 }
 
 /// Zero-pad a 4-digit frame number like `0001`.
