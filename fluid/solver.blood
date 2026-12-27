@@ -236,7 +236,9 @@ pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
     let a = s.config.acceleration
     let z = a[2]-s.config.gravity
     let acceleration = std.f32.sqrt(a[0]*a[0]+a[1]*a[1]+z*z)
-    let del = cap(cfl,0.01,0.93) * h
+    // The caller may request a tighter bound than a hundredth of a cell.
+    // Retain the upper limit required by the adjacent-cell stencils.
+    let del = cap(cfl,0.0,0.93) * h
     let bound = 2.0*del / std.num.max(0.00001f32,speed + std.f32.sqrt(speed*speed+4.0*del*acceleration))
     // Explicit capillary waves can limit a step even at zero initial speed.
     if s.config.surface_tension <= 0.0 { return bound }

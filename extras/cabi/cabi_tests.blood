@@ -48,6 +48,9 @@ test "C ABI checkpoint steps reject short buffers atomically and report retry si
     let out = Vec.filled<u8>(65536,174u8)
     let meta = Vec.filled<u32>(1,11)
     let xyz = Vec.filled<f32>(1536,-9.0)
+    let huge = SimConfigC { viscosity:3.0e38,dt:1.0,..cfg }
+    assert deluge_checkpoint_step(input,huge,mut out,mut meta,mut xyz) == -2
+    assert meta[0] == 11 && out[0] == 174 && xyz[0] == -9.0
     let short = deluge_checkpoint_step(input,cfg,mut out,mut meta,mut xyz[..3])
     assert short == -6 && meta[0] > 1 && out[0] == 174 && xyz[0] == -9.0
     let required_points = meta[0]

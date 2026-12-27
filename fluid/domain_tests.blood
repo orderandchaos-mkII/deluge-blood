@@ -185,3 +185,76 @@ test "checked grid layouts and particle reservations reject overflow before allo
         assert (try g.capacity_checked(invalid)).is_err()
     }
 }
+
+test "a small positive CFL limits motion even below one percent of a cell" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let cfl = 1.0f32/512.0
+    let s = Solver.from_options(g,0,Options { gravity:0.0 })?
+    assert s.step_bound(1.0,cfl) == g.h*cfl
+    s.prescribe_checked(.MinY,0,0,1.0)?
+    assert s.advance(1.0/1024.0,cfl)? == 4
+    provide { std.tasks.PoolTasks } {
+        assert s.advance_parallel(1.0/1024.0,cfl)? == 4
+    }
+    assert s.tick == 8 && s.time == 1.0/512.0
+}
+
+test "an observed step validates edited options before advancing the clock" {
+    let s = Solver.new(Grid.new(1.0,1.0,1.0,0.125),0,Options {})
+    s.config.gravity = std.f32.from_bits(0x7fc00000)
+    provide { Observer.Null } {
+        assert (try s.step_observed(0.005)) is .Err(Error { kind:.InvalidOptions })
+    }
+    assert s.time == 0.0 && s.tick == 0
+}
+
+test "checked manual steps reject invalid coefficients and clocks without updating state" {
+    let s = Solver.new(Grid.new(1.0,1.0,1.0,0.125),0,Options.water())
+    s.add(0.0,0.5,0.5,1.0,0.0,0.0)
+    let before = s.save_checkpoint()
+    s.config.viscosity = 3.0e38
+    assert (try s.step_checked(1.0)) is .Err(Error { kind:.InvalidStep })
+    provide { std.tasks.PoolTasks } {
+        assert (try s.step_parallel_checked(1.0)) is .Err(Error { kind:.InvalidStep })
+    }
+    assert s.save_checkpoint() == before
+    s.config = Options.water()
+    s.tick = 0xffff_ffff_ffff_fffeu64
+    assert (try s.step_checked(0.01)) is .Err(Error { kind:.InvalidStep })
+    assert (try s.advance(0.01,0.7)) is .Err(Error { kind:.InvalidStep })
+    assert s.tick == 0xffff_ffff_ffff_fffeu64 && s.time == 0.0
+    s.tick = 0
+    s.time = 1.0e18
+    assert (try s.step_checked(0.01)) is .Err(Error { kind:.InvalidStep })
+    assert s.tick == 0 && s.time == 1.0e18
+    s.time = 0.0
+    assert s.save_checkpoint() == before
+    s.step_checked(0.005)?
+    provide { std.tasks.PoolTasks } { s.step_parallel_checked(0.005)? }
+    assert s.tick == 2 && s.time == 2.0*0.005f32.to_f64()
+}
+
+test "checked phase registration and marker insertion report bad fields and preserve aligned arrays" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options {})
+    let nan = std.f32.from_bits(0x7fc00000)
+    for bad in [Phase { density:0.0 },Phase { viscosity:-1.0 },Phase { color:[0.0,nan,1.0] }] {
+        assert (try s.add_phase_checked(bad)) is .Err(Error { kind:.InvalidOptions })
+        assert s.phases.is_empty()
+    }
+    let first = s.add_phase_checked(Phase {})?
+    let second = s.add_phase_checked(Phase { density:700.0,color:[0.4,0.7,0.1] })?
+    assert first == 0 && second == 1
+    s.solid[g.cell(0.0,0.5,0.5)] = 1
+    s.add_phased_checked(-0.25,0.5,0.5,0.0,0.0,0.0,second)?
+    let before = s.save_checkpoint()
+    assert (try s.add_phased_checked(0.0,0.5,0.5,0.0,0.0,0.0,first)) is .Err(Error { kind:.SolidCell })
+    assert (try s.add_phased_checked(0.25,0.5,0.5,0.0,0.0,0.0,2)) is .Err(Error { kind:.OutOfBounds })
+    assert (try s.add_checked(0.25,0.5,0.5,0.0,nan,0.0)) is .Err(Error { kind:.InvalidOptions })
+    assert (try s.add_checked(nan,0.5,0.5,0.0,0.0,0.0)) is .Err(Error { kind:.OutOfBounds })
+    assert !s.try_add(0.0,0.5,0.5,0.0,0.0,0.0)
+    assert s.save_checkpoint() == before
+    s.add_checked(0.25,0.5,0.5,0.0,0.0,0.0)?
+    assert s.particle_phase.len() == 2 && s.particle_phase[0] == second && s.particle_phase[1] == first
+    assert s.particle_color[0][1] == 0.7 && s.particle_color[1][1] == 0.58
+}

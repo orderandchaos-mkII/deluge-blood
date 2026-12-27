@@ -106,7 +106,7 @@ priv fn run_steps(mut sim: deluge.Solver,cfg: SimConfigC) -> bool {
     for _ in 0..cfg.steps.to_u64() {
         let bound = sim.step_bound(sim.speed(),0.75)
         if !(bound > 0.0 && std.f32.is_finite(bound)) { return false }
-        sim.step(std.num.min(cfg.dt,bound))
+        if (try sim.step_checked(std.num.min(cfg.dt,bound))).is_err() { return false }
     }
     true
 }

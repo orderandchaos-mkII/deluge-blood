@@ -16,12 +16,34 @@ pub struct Phase {
     pub miscible: bool = true
 }
 
+pub fn Phase.validate(phase: Phase) fails { Error } {
+    if !(phase.density > 0.0 && std.f32.is_finite(phase.density)) {
+        fail Error { kind:.InvalidOptions,field:"phase.density",detail:"expected a finite positive density" }
+    }
+    if !(phase.viscosity >= 0.0 && std.f32.is_finite(phase.viscosity)) {
+        fail Error { kind:.InvalidOptions,field:"phase.viscosity",detail:"expected a finite nonnegative viscosity" }
+    }
+    for component in phase.color {
+        if !std.f32.is_finite(component) {
+            fail Error { kind:.InvalidOptions,field:"phase.color",detail:"expected three finite components" }
+        }
+    }
+}
+
 /// Register a phase on the solver and return its 0-based phase ID.
 pub fn Solver.add_phase(mut s: Solver, phase: Phase) -> u8 {
-    assert phase.density > 0.0 && std.f32.is_finite(phase.density)
-    assert phase.viscosity >= 0.0 && std.f32.is_finite(phase.viscosity)
-    for component in phase.color { assert std.f32.is_finite(component) }
-    assert s.phases.len() < 255
+    let .Ok(id) = try s.add_phase_checked(phase) else {
+        assert false
+        return 0
+    }
+    id
+}
+
+pub fn Solver.add_phase_checked(mut s: Solver,phase: Phase) -> u8 fails { Error } {
+    phase.validate()?
+    if s.phases.len() >= 255 {
+        fail Error { kind:.OutOfBounds,field:"phases",detail:"at most 255 phases can be registered" }
+    }
     let id = s.phases.len().to_u8()
     s.phases.push(phase)
     if id == 0 { ensure_phase_arrays(mut s) }
@@ -51,6 +73,15 @@ pub fn Solver.add_phased(mut s: Solver, x: f32, y: f32, z: f32, vx: f32, vy: f32
     s.add(x, y, z, vx, vy, vz)
     s.particle_phase[i] = phase_id
     s.particle_color[i] = s.phases[phase_id.to_u64()].color
+}
+
+/// Validate the phase and marker before extending any particle arrays.
+pub fn Solver.add_phased_checked(mut s: Solver,x: f32,y: f32,z: f32,vx: f32,vy: f32,vz: f32,phase_id: u8) fails { Error } {
+    if phase_id.to_u64() >= s.phases.len() {
+        fail Error { kind:.OutOfBounds,field:"phase_id",detail:"register the phase before adding markers" }
+    }
+    check_marker(s,x,y,z,vx,vy,vz)?
+    s.add_phased(x,y,z,vx,vy,vz,phase_id)
 }
 
 /// Fill a box region with markers tagged with `phase_id`.

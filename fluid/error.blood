@@ -292,6 +292,23 @@ pub fn Grid.from_bounds(box: Box3, h: f32) -> Grid fails { Error } {
     Grid.from_dimensions(box.width, box.depth, box.height, h)?
 }
 
+// Check the arithmetic shared by an observed, manual or scheduled step.
+// The largest tick is reserved as an invalid value in checkpoints.
+priv fn check_interval(s: Solver,dt: f32) fails { Error } {
+    if s.tick >= 0xffff_ffff_ffff_fffeu64 {
+        fail Error { kind:.InvalidStep,field:"tick",detail:"next tick cannot be stored in a checkpoint" }
+    }
+    let next = s.time+dt.to_f64()
+    if !(dt > 0.0 && std.f32.is_finite(dt) && s.time >= 0.0 && next > s.time && std.f64.is_finite(next)) {
+        fail Error { kind:.InvalidStep,field:"dt",detail:"step must advance the clock by a finite positive interval" }
+    }
+    let h = s.grid.h
+    if !std.f32.is_finite(s.config.viscosity*dt/(h*h)) ||
+       !std.f32.is_finite(s.config.compression*h/dt) || !std.f32.is_finite(dt/h) {
+        fail Error { kind:.InvalidStep,field:"dt",detail:"grid-scaled step coefficients must be finite" }
+    }
+}
+
 priv fn frame_target(s: Solver, dt_frame: f64, cfl: f32) -> f64 fails { Error } {
     let target = s.time + dt_frame
     if !(dt_frame > 0.0 && std.f64.is_finite(target) && target > s.time) {
@@ -300,6 +317,7 @@ priv fn frame_target(s: Solver, dt_frame: f64, cfl: f32) -> f64 fails { Error } 
     if !(cfl > 0.0 && std.f32.is_finite(cfl)) {
         fail Error { kind:.InvalidStep, field:"cfl", detail:"must be finite and > 0" }
     }
+    s.grid.validate()?
     s.config.validate()?
     target
 }
@@ -311,8 +329,9 @@ priv fn frame_step(s: Solver, target: f64, cfl: f32) -> (f32,bool) fails { Error
     let bound = s.step_bound(peak,cfl)
     let remaining = (target-s.time).to_f32()
     let dt = std.num.min(remaining,bound)
-    if !(dt > 0.0 && std.f32.is_finite(dt) && s.time + dt.to_f64() > s.time) {
-        fail Error { kind:.InvalidStep, field:"dt", detail:"CFL step is not representable at this clock value" }
+    check_interval(s,dt)?
+    if target-dt.to_f64() >= target {
+        fail Error { kind:.InvalidStep,field:"dt",detail:"CFL step is too small to reach the target clock" }
     }
     (dt,dt == remaining)
 }
@@ -363,15 +382,33 @@ priv fn interior_point(g: Grid, x: f32, y: f32, z: f32) -> bool {
         iz >= 2.0 && iz < (g.nz-2).to_f32()
 }
 
+priv fn check_marker(s: Solver,x: f32,y: f32,z: f32,vx: f32,vy: f32,vz: f32) fails { Error } {
+    let g = s.grid
+    if !interior_point(g,x,y,z) {
+        fail Error { kind:.OutOfBounds,field:"position",detail:"marker must lie inside the grid" }
+    }
+    if !(std.f32.is_finite(vx) && std.f32.is_finite(vy) && std.f32.is_finite(vz)) {
+        fail Error { kind:.InvalidOptions,field:"velocity",detail:"expected three finite components" }
+    }
+    let cell = g.cell(x,y,z)
+    if cell >= s.solid.len() || s.solid[cell] != 0 {
+        fail Error { kind:.SolidCell,field:"position",detail:"marker must lie in a fluid or air cell" }
+    }
+    if s.particles.len() >= 4_294_967_295u64 {
+        fail Error { kind:.OutOfBounds,field:"particles",detail:"particle index limit reached" }
+    }
+}
+
+/// Insert one unit-volume marker, reporting a field-specific error on failure.
+pub fn Solver.add_checked(mut s: Solver,x: f32,y: f32,z: f32,vx: f32,vy: f32,vz: f32) fails { Error } {
+    check_marker(s,x,y,z,vx,vy,vz)?
+    s.add(x,y,z,vx,vy,vz)
+}
+
 /// Non-trapping marker insertion. Returns false for invalid velocities,
 /// coordinates outside the interior domain or positions inside solids.
 pub fn Solver.try_add(mut s: Solver, x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32) -> bool {
-    let g = s.grid
-    if !interior_point(g,x,y,z) || !std.f32.is_finite(vx) || !std.f32.is_finite(vy) || !std.f32.is_finite(vz) { return false }
-    let cell = g.cell(x, y, z)
-    if cell >= s.solid.len() || s.solid[cell] != 0 { return false }
-    s.add(x,y,z,vx,vy,vz)
-    true
+    (try s.add_checked(x,y,z,vx,vy,vz)).is_ok()
 }
 
 pub fn Pivot.from_inertia(x: f32, y: f32, inertia: f32) -> Pivot fails { Error } {
@@ -404,11 +441,24 @@ pub layer Observer.Null: Observer {
     fn on_step(event: StepEvent) {}
 }
 
-pub fn Solver.step_observed(mut s: Solver, dt: f32) needs { Observer } fails { Error } {
-    if !(dt > 0.0 && std.f32.is_finite(dt)) {
-        fail Error { kind: .InvalidStep, field: "dt", detail: "must be finite and > 0" }
-    }
+/// Validate the interval, grid layout and mutable options before one
+/// manual step. Use advance for automatic CFL subdivision.
+pub fn Solver.step_checked(mut s: Solver,dt: f32) fails { Error } {
+    s.grid.validate()?
+    s.config.validate()?
+    check_interval(s,dt)?
     s.step(dt)
+}
+
+pub fn Solver.step_parallel_checked(mut s: Solver,dt: f32) needs { std.tasks.Tasks } fails { Error } {
+    s.grid.validate()?
+    s.config.validate()?
+    check_interval(s,dt)?
+    s.step_parallel(dt)
+}
+
+pub fn Solver.step_observed(mut s: Solver, dt: f32) needs { Observer } fails { Error } {
+    s.step_checked(dt)?
     Observer.on_step(StepEvent {
         tick: s.tick, time: s.time, particles: s.particles.len(),
         wet: s.wet, pressure: s.stats, viscosity: s.viscous_stats
