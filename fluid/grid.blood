@@ -508,9 +508,11 @@ priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut 
     let nz = solid.len() / slab
     let ceil_z = (nz - 4).to_f32() / inv - pad
     let use_flip = blend > 0.0 && old.len() == g.len()
-    let max_x = (nx - 2).to_f32() - 0.01
-    let max_y = (slab / nx - 2).to_f32() - 0.01
-    let max_z = (nz - 2).to_f32() - 0.01
+    // A half-step can enter either inner guard. Leave a full cell for
+    // the outermost offset of the staggered interpolation stencil.
+    let max_x = nx.to_f32() - 1.5
+    let max_y = (slab / nx).to_f32() - 1.5
+    let max_z = nz.to_f32() - 1.5
     for p in 0..n {
         let x = px[p] * inv + half
         let y = py[p] * inv + 2.0
@@ -537,12 +539,15 @@ priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut 
             pvy[p] = cap(v0, -limit, limit)
             pvz[p] = cap(w0, -limit, limit)
         }
-        let mx = cap(x + 0.5 * dt * cap(u0, -limit, limit) * inv, 1.5, max_x)
-        let my = cap(y + 0.5 * dt * cap(v0, -limit, limit) * inv, 1.5, max_y)
-        let mz = cap(z + 0.5 * dt * cap(w0, -limit, limit) * inv, 1.5, max_z)
-        let u = sample_field(g, 0, row3, slab3, mx, my - 0.5, mz - 0.5) + advect * free * mix * du
-        let v = sample_field(g, 1, row3, slab3, mx - 0.5, my, mz - 0.5) + advect * free * mix * dv
-        let w = sample_field(g, 2, row3, slab3, mx - 0.5, my - 0.5, mz) + advect * free * mix * dw
+        // The sub-grid drift travels with the particle. Both RK stages
+        // sample the same velocity law, even in a sheared grid field.
+        let residual = advect * free * mix
+        let mx = cap(x + 0.5 * dt * cap(u0 + residual*du, -limit, limit) * inv, 1.5, max_x)
+        let my = cap(y + 0.5 * dt * cap(v0 + residual*dv, -limit, limit) * inv, 1.5, max_y)
+        let mz = cap(z + 0.5 * dt * cap(w0 + residual*dw, -limit, limit) * inv, 1.5, max_z)
+        let u = sample_field(g, 0, row3, slab3, mx, my - 0.5, mz - 0.5) + residual*du
+        let v = sample_field(g, 1, row3, slab3, mx - 0.5, my, mz - 0.5) + residual*dv
+        let w = sample_field(g, 2, row3, slab3, mx - 0.5, my - 0.5, mz) + residual*dw
         step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, pad, half_x, reach, ceil_z, floor_drag, restitution, x, y, z, u, v, w)
     }
 }

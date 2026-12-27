@@ -172,3 +172,27 @@ test "invalid inflow and flux updates preserve the existing slot, source phase a
         assert s.imposed[0].speed == -0.375*old
     }
 }
+
+test "midpoint samples the half-cell guard symmetrically on open faces" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let dt = 0.0625f32
+    for sign in [-1.0f32,1.0] {
+        let s = Solver.new(g,1,Options { transfer:.Pic,advection:.Midpoint })
+        s.add_outflow(if sign < 0.0 { Face.MinX } else { Face.MaxX })
+        set_outflow_guards(mut s,true)
+        let start = sign*0.4921875
+        s.add(start,0.5,0.5,0.5*sign,start,0.0)
+        // Analytic field in the extended domain, u = +/-1/2, v = x.
+        for i in 0..g.size {
+            let (x,_,_) = g.center(i)
+            s.velocity[3*i] = 0.5*sign
+            s.velocity[3*i+1] = x
+        }
+        soa_gather(mut s.particles,s.velocity,[],s.solid,g,s.config,dt)
+        let p = s.particles.at(0)
+        assert p.x == sign*0.5234375
+        assert p.y == 0.5+dt*sign*0.5078125
+        drain_outflows(mut s)
+        assert s.particles.is_empty()
+    }
+}

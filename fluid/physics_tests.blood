@@ -40,7 +40,7 @@ test "midpoint RK2 advection preserves circular vortex radius better than forwar
     for i in 0..ev.x.len() { re += std.f32.sqrt(ev.x[i]*ev.x[i]+(ev.y[i]-0.5)*(ev.y[i]-0.5)).to_f64() }
     let rkv2 = rk2.particles.view_of()
     for i in 0..rkv2.x.len() { rm += std.f32.sqrt(rkv2.x[i]*rkv2.x[i]+(rkv2.y[i]-0.5)*(rkv2.y[i]-0.5)).to_f64() }
-    assert std.f64.abs(rm - r0) <= std.f64.abs(re - r0) + 1.0
+    assert std.f64.abs(rm - r0) < std.f64.abs(re - r0)
     assert rk2.particles.len() == euler.particles.len()
 }
 
@@ -129,4 +129,69 @@ test "extract_mesh builds an outward-oriented sphere mesh and exports valid OBJ"
     }
     let obj = mesh.to_obj()
     assert obj.len() > 1000
+}
+
+// Prescribe a steady, exactly representable MAC field to isolate the
+// transport integrator from remeshing, projection and moving free surfaces.
+priv fn circle_error(method: Advection,n: u64) -> f64 {
+    let g = Grid.new(1.0,1.0,0.5,0.0625)
+    let s = Solver.new(g,1,Options { gravity:0.0,transfer:.Pic,advection:method })
+    s.add(0.125,0.5,0.25,0.0,0.25,0.0)
+    for q in 0..g.size {
+        let (x,y,_) = g.center(q)
+        s.velocity[3*q] = -2.0*(y-0.5)
+        s.velocity[3*q+1] = 2.0*x
+    }
+    for _ in 0..n {
+        soa_gather(mut s.particles,s.velocity,[],s.solid,g,s.config,0.5/n.to_f32())
+    }
+    let p = s.particles.at(0)
+    let dx = p.x.to_f64()-0.125*std.f64.cos(1.0)
+    let dy = p.y.to_f64()-0.5-0.125*std.f64.sin(1.0)
+    assert p.z == 0.25
+    std.f64.sqrt(dx*dx+dy*dy)
+}
+
+test "tracer error in solid rotation converges at first and second order" {
+    let euler = circle_error(.Euler,4)
+    let midpoint = circle_error(.Midpoint,4)
+    for n in [8u64,16,32] {
+        let e = circle_error(.Euler,n)
+        let m = circle_error(.Midpoint,n)
+        assert e/euler > 0.48 && e/euler < 0.52
+        assert m/midpoint > 0.24 && m/midpoint < 0.26
+        euler = e
+        midpoint = m
+    }
+    assert euler < 0.002 && midpoint < 0.000021
+}
+
+test "midpoint transports the FLIP residual through both stages of a linear shear" {
+    // u = 2*(y-1/2), v = 0.125 from the sub-grid velocity. Starting
+    // on the centreline, the exact displacement is (v*dt²,v*dt,0).
+    let g = Grid.new(1.0,1.0,0.5,0.0625)
+    let s = Solver.new(g,4097,Options { gravity:0.0,transfer:.Flip { fraction:0.5 },
+                                       residual_advection:0.5,advection:.Midpoint })
+    for q in 0..g.size {
+        let (_,y,_) = g.center(q)
+        s.velocity[3*q] = 2.0*(y-0.5)
+    }
+    let old = Vec.filled<f32>(3*g.size,0.0)
+    let dt = 0.0625f32
+    let expected = 0.125*dt*dt
+    for _ in 0..4097u64 { s.add(0.0,0.5,0.25,0.0,0.5,0.0) }
+    provide { std.tasks.PoolTasks } {
+        soa_gather_parallel(mut s.particles,s.velocity,old,s.solid,g,s.config,dt)
+    }
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        assert p.x == expected
+        assert p.y == 0.5+0.125*dt && p.z == 0.25
+        assert p.vx == 0.0 && p.vy == 0.25
+    }
+    s.config.residual_advection = 0.0
+    s.particles.put(0,Particle { x:0.0,y:0.5,z:0.25,vy:0.5 })
+    soa_gather(mut s.particles,s.velocity,old,s.solid,g,s.config,dt)
+    let p = s.particles.at(0)
+    assert p.x == 0.0 && p.y == 0.5
 }
