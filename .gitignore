@@ -1,4 +1,4 @@
-# Only the README images are distributed with the sources.
+# Only documentation images are distributed with the sources.
 *.[Ww][Aa][Vv]
 *.m4a
 *.mp3
@@ -15,6 +15,7 @@
 !/demos/elevator/lobby.jpg
 !/docs/elevator.jpg
 !/docs/elevator-mobile.jpg
+!/docs/elevator-lighting.jpg
 !/docs/contact-sheet.jpg
 !/docs/showcase-contact.jpg
 !/docs/v1-showreel-contact.jpg

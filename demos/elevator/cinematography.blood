@@ -55,8 +55,8 @@ pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
     let scene = optics.Environment { projection,sky:optics.v3(0.075,0.069,0.06) }
     if scene.projection.width == 0 { furnish_lobby(mut scene,t) }
     else { dress_plate(mut scene,t) }
-    scene.cards.push(optics.card(optics.v3(0.0,0.42,1.06),optics.v3(1.89,0.0,0.0),
-        optics.v3(0.0,0.0,0.79),optics.v3(0.89,0.98,1.10),0.96))
+    // Keep the lights above the inlets. A card across the doors is
+    // invisible to the camera but becomes visible inside the refracted wave.
     scene.cards.push(optics.card(optics.v3(0.0,1.12,3.67),optics.v3(1.18,0.0,0.0),
         optics.v3(0.0,0.85,0.0),optics.v3(1.72,1.64,1.56),0.47))
     scene.cards.push(optics.card(optics.v3(-0.35,5.63,2.74),optics.v3(1.42,0.0,0.0),

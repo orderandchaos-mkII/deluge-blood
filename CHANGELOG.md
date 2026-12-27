@@ -33,6 +33,7 @@ This minor release adds public Blood APIs and keeps the 1.0 entry points, unweig
 - Keep the terminal viewer’s Space shortcut independent of button focus. Export the current image and its surface together when keys arrive in the same batch.
 - Export an interactive WebGPU snapshot. Correct the GPU classifier, transfer example and readback. Keep the optional host ABI at `0x0100_0000` and report insufficient checkpoint and particle capacity.
 - Add a procedural lobby for checkouts without a projection plate. Extend the elevator simulation automatically when the wave reaches the lens late.
+- Keep the elevator lights clear of the inlets so refracted rays see the doors through the wave. Stream the edit directly to FFmpeg to avoid a second copy of the frames.
 - Verify the two-library ZIP, runnable README examples, native bindings and Wasm exports. Add the [chaptered showreel](demos/README.md#showreel) and twelve stills from the new elevator render.
 
 ### Upgrading from 1.0

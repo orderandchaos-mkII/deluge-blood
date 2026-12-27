@@ -34,3 +34,25 @@ test "the asset-free lobby lights are finite in facing and reflected views" {
         }
     }
 }
+
+test "secondary rays can see the elevator doors through the whole inlet region" {
+    // A secondary-only card at y=0.42 used to cut through the surge.
+    // Refraction then exposed a white section through the middle of the sheet.
+    for plated in [false,true] {
+        let projection = if plated {
+            optics.Projection.from_plate(CAMERA,1152.0,648.0,optics.Image.black(16,9,3),1.0,1.0)
+        } else { optics.Projection { lens:CAMERA,frame_width:1152.0,frame_height:648.0 } }
+        let scene = room(0.16,projection)
+        scene.build_bvh()
+        for x in 0..13u64 {
+            for z in 1..9u64 {
+                let p = optics.v3(0.25*x.to_f32()-1.5,0.6,0.25*z.to_f32())
+                let r = optics.ray(p,optics.v3(0.0,-1.0,0.0))
+                let primary = scene.look_with(r,true,Upholstery {})
+                let secondary = scene.look_with(r,false,Upholstery {})
+                assert primary.id != 0 && secondary.id == primary.id
+                assert secondary.t == primary.t
+            }
+        }
+    }
+}
