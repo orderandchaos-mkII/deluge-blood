@@ -1,0 +1,102 @@
+// Sensitivity to the reservoir width, front statistic and local marker
+// counts. Keep the monitored regions fixed in metres as the grid refines.
+namespace dam
+
+@derive(Copy)
+priv struct SpanSample {
+    median: f64
+    rms: f64
+    worst: f64
+}
+
+priv fn span_sample(s: deluge.Solver,n: u64) -> SpanSample {
+    let g = s.grid
+    assert n%12 == 0 && n >= 12 && g.nx == n+4 && s.particle_weights.is_empty()
+    let tips = Vec.filled<f32>(12,0.0)
+    let boxes = Vec.filled<u64>(16,0)
+    let q = n/4
+    let p = s.particles.view_of()
+    for i in 0..p.x.len() {
+        let cell = g.cell(p.x[i],p.y[i],p.z[i])
+        let x = cell%g.nx-2
+        let y = (cell/g.nx)%g.ny-2
+        let z = cell/g.slab-2
+        let strip = x/(n/12)
+        tips[strip] = std.num.max(tips[strip],p.y[i])
+        // Four by two by two cubes of side a/4 along the bottom rear.
+        if y < 2*q && z < 2*q { boxes[x/q+4*(y/q)+8*(z/q)] += 1 }
+    }
+    tips.sort()
+    let middle = (0.5*(tips[5]+tips[6])+0.25*g.h)/BASE
+    let expected = (8*q*q*q).to_f64()
+    let square = 0.0f64
+    let worst = 0.0f64
+    for count in boxes {
+        let d = count.to_f64()/expected-1.0
+        square += d*d
+        worst = std.num.max(worst,std.f64.abs(d))
+    }
+    SpanSample { median:middle.to_f64(),rms:std.f64.sqrt(square/16.0),worst }
+}
+
+priv fn span_study(only: u64) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("mode,cells,markers,tip3,tip411,H1,H2,fall,median3,median411,peak_rms_fraction,peak_box_fraction\n")?
+    for cells in [12u64,24,48] {
+        if only != 0 && only != cells { continue }
+        for affine in [true,false] {
+            let sim = column(cells,affine,0.98,true,cells)
+            let count = 16*cells*cells*cells
+            let vol = sim.volume()
+            let tip = Vec.filled<f64>(121,0.0)
+            let median = Vec.filled<f64>(121,0.0)
+            let h = Vec.filled<f64>(121,0.0)
+            let rms = 0.0f64
+            let worst = 0.0f64
+            for frame in 0..121u64 {
+                let end = (frame.to_f64()/40.0)*std.f64.sqrt(BASE.to_f64()/9.81)
+                sample_until(mut sim,end,true)
+                assert sim.particles.len() == count && sim.volume() == vol
+                let m = measure(sim,BASE)
+                let part = span_sample(sim,cells)
+                if frame == 0 { assert part.worst == 0.0 }
+                if frame <= 80 {
+                    rms = std.num.max(rms,part.rms)
+                    worst = std.num.max(worst,part.worst)
+                }
+                assert part.median <= m.z.to_f64()
+                tip[frame] = m.z.to_f64()
+                median[frame] = part.median
+                h[frame] = m.column.to_f64()
+            }
+            let a = arrival(tip,1.44)
+            let b = arrival(median,1.44)
+            let primary = [arrival(tip,3.0)-a,arrival(tip,4.11)-a,h[40],h[80],h[40]-h[80]]
+            let mode = if affine { "APIC" } else { "FLIP" }
+            let line = "$mode,$cells,$count"
+            for v in primary {
+                line.push(",")
+                line.push(std.text.fmt_f64_fixed(v,6))
+            }
+            for v in [arrival(median,3.0)-b,arrival(median,4.11)-b,rms,worst] {
+                line.push(",")
+                line.push(std.text.fmt_f64_fixed(v,6))
+            }
+            std.sys.Stdio.write_out("$line\n")?
+            for i in 0..5u64 { assert std.f64.abs(primary[i]/REFERENCE[i]-1.0) <= BANDS[i] }
+        }
+    }
+}
+
+test "square reservoir diagnostics resist one runaway marker and detect a local deficit" {
+    let sim = column(12,true,0.98,true,12)
+    let before = span_sample(sim,12)
+    assert before.rms == 0.0 && before.worst == 0.0
+    let p = sim.particles.at(0)
+    assert p.y < BASE/2.0 && p.z < BASE/2.0
+    p.y = BASE*4.0
+    sim.particles.put(0,p)
+    let after = span_sample(sim,12)
+    assert after.median < 1.05 && measure(sim,BASE).z > 4.0
+    assert std.f64.abs(after.worst-1.0/216.0) < 1.0e-12
+    assert std.f64.abs(after.rms-after.worst/4.0) < 1.0e-12
+}

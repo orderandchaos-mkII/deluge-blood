@@ -65,11 +65,11 @@ priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
 
 priv const BASE: f32 = 0.05715
 
-priv fn column(resolution: u64,affine: bool,ratio: f32,water: bool) -> deluge.Solver {
+priv fn column(resolution: u64,affine: bool,ratio: f32,water: bool,span: u64) -> deluge.Solver {
     let a = BASE
     let h = a / resolution.to_f32()
-    // A shallow span with free slip models plane symmetry in a 3D solve.
-    let width = 8.0*h
+    // Compare the original eight-cell slice with the square reservoir.
+    let width = span.to_f32()*h
     let grid = deluge.Grid.new(width,5.5*a,3.0*a,h)
     let transfer: deluge.Transfer = if affine { .Apic } else if ratio == 0.0 { .Pic } else { .Flip { fraction: ratio } }
     // Keep the 1.0 inviscid release as a control. For the water runs only
@@ -105,6 +105,13 @@ priv fn run_dam() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.T
         verify_column(args.len() == 2)?
         return
     }
+    if args.len() > 0 && args[0] == "span" {
+        if args.len() > 2 { fail std.Malformed { at:1 } }
+        let n = if args.len() == 2 { std.num.parse_u64(args[1])? } else { 0u64 }
+        if args.len() == 2 && n != 12 && n != 24 && n != 48 { fail std.Malformed { at:1 } }
+        span_study(n)?
+        return
+    }
     let pooled = false
     let water = false
     let summary = false
@@ -120,9 +127,10 @@ priv fn run_dam() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.T
     let frames = if args.len() > 1 { std.num.parse_u64(args[1])? } else { 120u64 }
     let affine = args.len() > 2 && args[2] == "apic"
     let ratio = if args.len() > 2 && !affine { std.num.parse_f32(args[2])? } else { 0.98f32 }
-    assert resolution >= 4 && resolution <= 96 && resolution%4 == 0
+    if resolution < 4 || resolution > 96 || resolution%4 != 0 { fail std.Malformed { at:0 } }
+    if !(ratio >= 0.0 && ratio <= 1.0) { fail std.Malformed { at:2 } }
     let a = BASE
-    let sim = column(resolution,affine,ratio,water)
+    let sim = column(resolution,affine,ratio,water,8)
     let stations = Stations {}
     let watch = std.time.Timer.start()
     let scale = std.f64.sqrt(a.to_f64()/9.81)

@@ -14,8 +14,8 @@ priv fn arrival(front: [f64],target: f64) -> f64 {
 }
 
 priv fn verify_case(cells: u64,affine: bool,water: bool) -> [f64;5] needs { std.tasks.Tasks } {
-    let serial = column(cells,affine,0.98,water)
-    let pooled = column(cells,affine,0.98,water)
+    let serial = column(cells,affine,0.98,water,8)
+    let pooled = column(cells,affine,0.98,water,8)
     let initial = serial.volume()
     let count = 128*cells*cells
     let stations = Stations {}
@@ -56,9 +56,10 @@ priv fn verify_case(cells: u64,affine: bool,water: bool) -> [f64;5] needs { std.
 
 // FieldCraft compares the two front intervals, H(2) and the fall ΔH.
 // H(1) is also useful for identifying the source of an error in the fall.
+priv const REFERENCE: [f64; 5] = [1.320,2.140,0.806,0.500,0.306]
+priv const BANDS: [f64; 5] = [0.16,0.14,0.05,0.05,0.05]
+
 priv fn verify_column(full: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let ref = [1.320f64,2.140,0.806,0.500,0.306]
-    let bands = [0.16f64,0.14,0.05,0.05,0.05]
     std.sys.Stdio.write_out("case mode cells ΔT(3) ΔT(4.11) H(1) H(2) ΔH and signed errors (%)\n")?
     for water in [false,true] {
         let model = if water { "Water" } else { "Inviscid" }
@@ -70,16 +71,16 @@ priv fn verify_column(full: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails
                 let row = "$model $label $cells"
                 for v in values { row.push(" "); row.push(std.text.fmt_f64_fixed(v,6)) }
                 for i in 0..5u64 {
-                    let error = values[i]/ref[i]-1.0
+                    let error = values[i]/REFERENCE[i]-1.0
                     row.push(" ")
                     row.push(std.text.fmt_f64_fixed(100.0*error,3))
                 }
                 std.sys.Stdio.write_out("$row\n")?
                 for i in 0..5u64 {
-                    let error = std.f64.abs(values[i]/ref[i]-1.0)
+                    let error = std.f64.abs(values[i]/REFERENCE[i]-1.0)
                     if water {
                         // The H(1) ceiling is an extra local guard.
-                        assert error <= bands[i]
+                        assert error <= BANDS[i]
                     } else if i < 4 {
                         // Keep the original four regression checks for the
                         // inviscid control. It misses the height bands.
