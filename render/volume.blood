@@ -40,34 +40,55 @@ priv fn mixed(d: [f32], i: u64, nx: u64, slab: u64, iso: f32) -> bool {
 /// A trilinear interpolation is a convex combination of its corner values.
 /// Equal corner signs imply that the entire cell can safely be skipped.
 pub fn Volume.new(move field: deluge.Field) -> Volume {
-    let v = allocate_index(field)
-    classify(v.field,v.lrow,v.lslab,0,mut v.leaf)
-    collect_leaves(mut v)
+    let v = empty_index(field)
+    reindex(mut v)
     v
 }
 
 pub fn Volume.new_parallel(move field: deluge.Field) -> Volume needs { std.tasks.Tasks } {
-    let v = allocate_index(field)
-    index_layers(v.field,v.lrow,v.lslab,mut v.leaf)
-    collect_leaves(mut v)
+    let v = empty_index(field)
+    reindex_parallel(mut v)
     v
 }
 
-priv fn allocate_index(move field: deluge.Field) -> Volume {
-    let nx = field.nx
-    let ny = field.ny
-    let nz = field.nz
-    assert nx >= 2 && ny >= 2 && nz >= 2 && field.plane == nx*ny
-    assert field.density.len() == field.plane*nz && field.dx > 0.0 && field.iso > 0.0
-    let row = (nx+2)/4
-    let slab = row*((ny+2)/4)
-    let cr = (nx+14)/16
-    let cs = cr*((ny+14)/16)
-    let leaf = Vec.filled<u64>(slab*((nz+2)/4),0)
-    let coarse = Vec.filled<u8>(cs*((nz+14)/16),0)
-    let lo = v3(field.x0,field.y0,field.z0)
-    let hi = lo.mad(v3((nx-1).to_f32(),(ny-1).to_f32(),(nz-1).to_f32()),field.dx)
-    Volume { field,leaf,coarse,lrow:row,lslab:slab,crow:cr,cslab:cs,lo,hi }
+priv fn empty_index(move field: deluge.Field) -> Volume {
+    Volume { field,leaf:[],coarse:[],lrow:0,lslab:0,crow:0,cslab:0,lo:ZERO,hi:ZERO }
+}
+
+priv fn reindex(mut v: Volume) {
+    reset_index(mut v)
+    classify(v.field,v.lrow,v.lslab,0,mut v.leaf)
+    collect_leaves(mut v)
+}
+
+priv fn reindex_parallel(mut v: Volume) needs { std.tasks.Tasks } {
+    reset_index(mut v)
+    index_layers(v.field,v.lrow,v.lslab,mut v.leaf)
+    collect_leaves(mut v)
+}
+
+// Both classifiers OR into their masks. Clear even on same-size refreshes
+// so an empty block cannot retain the previous frame's surface bits.
+priv fn reset_index(mut v: Volume) {
+    let nx = v.field.nx
+    let ny = v.field.ny
+    let nz = v.field.nz
+    assert nx >= 2 && ny >= 2 && nz >= 2 && v.field.plane == nx*ny
+    assert v.field.density.len() == v.field.plane*nz && v.field.dx > 0.0 && v.field.iso > 0.0
+    v.lrow = (nx+2)/4
+    v.lslab = v.lrow*((ny+2)/4)
+    v.crow = (nx+14)/16
+    v.cslab = v.crow*((ny+14)/16)
+    let count = v.lslab*((nz+2)/4)
+    if v.leaf.len() < count {
+        v.leaf.reserve(count-v.leaf.len())
+        while v.leaf.len() < count { v.leaf.push(0u64) }
+    } else { v.leaf.truncate(count) }
+    std.slice.fill(mut v.leaf,0u64)
+    v.coarse.resize_u8(v.cslab*((nz+14)/16),0)
+    std.slice.fill(mut v.coarse,0u8)
+    v.lo = v3(v.field.x0,v.field.y0,v.field.z0)
+    v.hi = v.lo.mad(v3((nx-1).to_f32(),(ny-1).to_f32(),(nz-1).to_f32()),v.field.dx)
 }
 
 priv fn index_layers(field: deluge.Field,row: u64,slab: u64,mut leaf: [u64]) needs { std.tasks.Tasks } {

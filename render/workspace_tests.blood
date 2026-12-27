@@ -1,0 +1,71 @@
+namespace optics
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_refresh(cfg: RenderSettings,mut work: RenderWorkspace,mut v: View,
+                       xyz: [f32],weights: [f32],h: f32) fails { deluge.SurfaceError } {
+    cfg.refresh_serial(mut work,mut v,xyz,weights,h)?
+}
+
+priv fn check_refresh(cfg: RenderSettings,v: View,expected: View) {
+    assert v.volume.field.density == expected.volume.field.density
+    assert v.volume.field.support == expected.volume.field.support
+    assert v.volume.leaf == expected.volume.leaf && v.volume.coarse == expected.volume.coarse
+    assert v.light.data == expected.light.data
+    assert v.scene.floor_light.energy.is_empty() && v.caustics.energy.is_empty()
+    assert v.pigment.sigma.is_empty() && v.foam.is_empty() && v.drops.is_empty()
+    assert cfg.render_serial(v) == cfg.render_serial(expected)
+}
+
+test "warm serial refresh reuses the weighted field, index and incident grid and clears stale passes" {
+    let g = deluge.Grid.new(0.75,0.75,0.75,0.0625)
+    let s = deluge.Solver.new(g,0,deluge.Options {})
+    s.fill(deluge.bounds(0.0,0.375,0.25,0.5,0.5,0.5),0.0,0.0,0.0)
+    let frame = s.snapshot()
+    let weights = Vec.filled<f32>(s.particles.len(),1.0)
+    let cfg = RenderSettings.new(.Standard,32,20)
+    cfg.surface.smoothing = 2
+    let work = RenderWorkspace.new()
+    let v = cfg.prepare_serial(frame.xyz,g.h,Liquid.water(),test_scene(),[])?
+    cfg.refresh_serial(mut work,mut v,frame.xyz,weights,g.h)?
+    let old = v.volume.field.density.clone()
+    v.drops.push(deluge.Droplet { body:s.particles.at(0),radius:0.003,id:1 })
+    v.scene.floor_light.energy.push(ONE)
+    v.caustics.energy.push(ONE)
+    v.pigment = Pigment.from_particles([0.0,0.0,0.0],[0.2,0.4,0.6],[],0.0625,0.1)?
+    let bad = try cfg.refresh_serial(mut work,mut v,frame.xyz,[1.0],g.h)
+    assert bad is .Err(.InvalidInput) && v.volume.field.density == old && v.drops.len() == 1
+    // Change the support mask while keeping exactly the same bounds.
+    for i in 0..weights.len() { if frame.xyz[3*i] < 0.0 { weights[i] = 0.04 } }
+    warmed_refresh(cfg,mut work,mut v,frame.xyz,weights,g.h)?
+    let expected = cfg.prepare_weighted_serial(frame.xyz,weights,g.h,Liquid.water(),test_scene(),[])?
+    assert v.volume.field.density != old
+    check_refresh(cfg,v,expected)
+    cfg.scatter = .None
+    cfg.surface.smoothing = 0
+    warmed_refresh(cfg,mut work,mut v,[],[],g.h)?
+    check_refresh(cfg,v,cfg.prepare_serial([],g.h,Liquid.water(),test_scene(),[])?)
+    cfg.scatter = .Some(ScatterLights {})
+    warmed_refresh(cfg,mut work,mut v,frame.xyz,weights,g.h)?
+    check_refresh(cfg,v,cfg.prepare_weighted_serial(frame.xyz,weights,g.h,Liquid.water(),test_scene(),[])?)
+}
+
+test "pooled refresh matches serial preparation through varying bounds, lights and particle counts" {
+    let g = deluge.Grid.new(1.0,1.0,0.75,0.04)
+    let s = deluge.Solver.new(g,0,deluge.Options {})
+    s.fill(deluge.bounds(-0.05,0.44,0.28,0.74,0.60,0.52),0.0,0.0,0.0)
+    let frame = s.snapshot()
+    let cfg = RenderSettings.new(.Standard,32,20)
+    let work = RenderWorkspace.new()
+    let weights = Vec.filled<f32>(s.particles.len(),0.8)
+    provide { std.tasks.PoolTasks } {
+        let v = cfg.prepare_weighted_with_workspace(mut work,frame.xyz,weights,g.h,Liquid.water(),test_scene(),[])?
+        assert v.light.data.len() > 8192
+        check_refresh(cfg,v,cfg.prepare_weighted_serial(frame.xyz,weights,g.h,Liquid.water(),test_scene(),[])?)
+        for count in [1u64,s.particles.len()/3,s.particles.len(),0] {
+            cfg.scatter = .Some(ScatterLights { top:0.3,rear:2.1,extinction:4.3 })
+            let xyz = frame.xyz[..3*count]
+            cfg.refresh_parallel(mut work,mut v,xyz,[],g.h)?
+            check_refresh(cfg,v,cfg.prepare_serial(xyz,g.h,Liquid.water(),test_scene(),[])?)
+        }
+    }
+}

@@ -6,6 +6,8 @@ pub struct RenderWorkspace {
     pub surface: deluge.SurfaceWorkspace
     pub png_scratch: PngScratch
     pub png_bytes: Vec<u8>
+    /// Reused x-column strips during pooled incident-light reconstruction.
+    pub light_scratch: Vec<f32> = []
 }
 
 pub fn RenderWorkspace.new() -> RenderWorkspace {
@@ -21,7 +23,57 @@ pub fn RenderSettings.prepare_with_workspace(settings: RenderSettings, mut rws: 
                                              xyz: [f32], spacing: f32, liquid: Liquid,
                                              move scene: Environment, move drops: Vec<deluge.Droplet>) -> View
                                              needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
-    settings.prepare_into(mut rws.surface, xyz, spacing, liquid, move scene, move drops)?
+    settings.prepare_weighted_with_workspace(mut rws,xyz,[],spacing,liquid,move scene,move drops)?
+}
+
+pub fn RenderSettings.prepare_weighted_with_workspace(settings: RenderSettings,mut rws: RenderWorkspace,
+                              xyz: [f32],weights: [f32],spacing: f32,liquid: Liquid,
+                              move scene: Environment,move drops: Vec<deluge.Droplet>) -> View
+                              needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let field = deluge.Field.empty()
+    rws.surface.reconstruct_weighted_parallel_into(xyz,weights,spacing,settings.surface,mut field)?
+    let volume = Volume.new_parallel(field)
+    let light = Irradiance {}
+    if settings.scatter is .Some(lights) {
+        fill_light_parallel(mut light,volume.field,lights,mut rws.light_scratch)
+    }
+    let beads = if settings.spray { drops } else { Vec.new<deluge.Droplet>() }
+    View { volume,scene,liquid,light,drops:beads,transport:settings.transport }
+}
+
+// The camera, scene geometry, material and foam colour carry over. All
+// marker-dependent data must be regenerated for the new frame.
+priv fn reset_frame(settings: RenderSettings,mut view: View) {
+    view.transport = settings.transport
+    view.pigment = Pigment {}
+    view.caustics = CausticMap {}
+    view.scene.floor_light = CausticMap {}
+    view.foam.clear()
+    view.drops.clear()
+}
+
+/// Replace a view's surface, ray index and incident light in place. Pass []
+/// for unit-volume markers. Reattach droplets, foam, pigment and floor
+/// lighting after a successful refresh. Invalid input leaves the view intact.
+pub fn RenderSettings.refresh_serial(settings: RenderSettings,mut rws: RenderWorkspace,mut view: View,
+                                      xyz: [f32],weights: [f32],spacing: f32) fails { deluge.SurfaceError } {
+    rws.surface.reconstruct_weighted_into(xyz,weights,spacing,settings.surface,mut view.volume.field)?
+    reindex(mut view.volume)
+    if settings.scatter is .Some(lights) { fill_light(mut view.light,view.volume.field,lights) }
+    else { clear_light(mut view.light) }
+    reset_frame(settings,mut view)
+}
+
+/// Pooled counterpart to refresh_serial with the same frame lifetime.
+pub fn RenderSettings.refresh_parallel(settings: RenderSettings,mut rws: RenderWorkspace,mut view: View,
+                                        xyz: [f32],weights: [f32],spacing: f32)
+                                        needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    rws.surface.reconstruct_weighted_parallel_into(xyz,weights,spacing,settings.surface,mut view.volume.field)?
+    reindex_parallel(mut view.volume)
+    if settings.scatter is .Some(lights) {
+        fill_light_parallel(mut view.light,view.volume.field,lights,mut rws.light_scratch)
+    } else { clear_light(mut view.light) }
+    reset_frame(settings,mut view)
 }
 
 /// Encode an `Image` into `rws.png_bytes` reusing `rws.png_scratch` (zero heap allocs once warm).
