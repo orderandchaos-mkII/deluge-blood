@@ -7,7 +7,7 @@ namespace deluge
 pub struct ReseedOptions {
     /// Minimum desired markers per occupied narrow-band cell before splitting.
     pub min_per_cell: u32 = 4
-    /// Maximum markers per cell before merging excess pairs.
+    /// Maximum markers per cell before merging excess pairs (0 disables merging).
     pub max_per_cell: u32 = 12
     /// Target marker count after splitting or merging a cell.
     pub target_per_cell: u32 = 8
@@ -49,6 +49,14 @@ priv fn merge_markers(mut s: Solver, a: u64, b: u64) {
             s.particle_color[a][k] = c+t*(s.particle_color[b][k]-c)
         }
     }
+    // The same average reproduces any shared linear velocity field at
+    // the new centre. More general velocity variation can be dissipated.
+    if !s.gradients.is_empty() {
+        for k in 0..9u64 {
+            let c = s.gradients[9*a+k]
+            s.gradients[9*a+k] = c+t*(s.gradients[9*b+k]-c)
+        }
+    }
     s.particle_weights[a] = wa+wb
 }
 
@@ -57,8 +65,8 @@ priv fn split_offset(x: f32, center: f32, h: f32, random: f32) -> f32 {
     (2.0*random-1.0)*0.65*margin
 }
 
-// Symmetric jitter keeps the centre of mass fixed. The two children carry
-// the parent's velocity and concentration, each with half its volume.
+// Evaluate the parent's affine field at opposite offsets. The two
+// half-volume children retain the original first moment and momentum.
 priv fn split_marker(mut s: Solver, i: u64, cell: u64, mut stream: u64) {
     ensure_weights(mut s)
     let g = s.grid
@@ -70,8 +78,18 @@ priv fn split_marker(mut s: Solver, i: u64, cell: u64, mut stream: u64) {
     let dy = split_offset(p.y,cy,g.h,uniform(stream))
     stream = advance(stream)
     let dz = split_offset(p.z,cz,g.h,uniform(stream))
-    s.particles.put(i,Particle { x:p.x-dx,y:p.y-dy,z:p.z-dz,..p })
-    s.particles.push(Particle { x:p.x+dx,y:p.y+dy,z:p.z+dz,..p })
+    let dv = [0.0f32; 3]
+    if !s.gradients.is_empty() {
+        for row in 0..3u64 {
+            let r = 9*i+3*row
+            dv[row] = (s.gradients[r]*dx+s.gradients[r+1]*dy+s.gradients[r+2]*dz)/g.h
+        }
+        for k in 0..9u64 { s.gradients.push(s.gradients[9*i+k]) }
+    }
+    s.particles.put(i,Particle { x:p.x-dx,y:p.y-dy,z:p.z-dz,
+        vx:p.vx-dv[0],vy:p.vy-dv[1],vz:p.vz-dv[2] })
+    s.particles.push(Particle { x:p.x+dx,y:p.y+dy,z:p.z+dz,
+        vx:p.vx+dv[0],vy:p.vy+dv[1],vz:p.vz+dv[2] })
     s.particle_weights[i] *= 0.5
     s.particle_weights.push(s.particle_weights[i])
     if !s.particle_phase.is_empty() { s.particle_phase.push(s.particle_phase[i]) }
@@ -79,13 +97,16 @@ priv fn split_marker(mut s: Solver, i: u64, cell: u64, mut stream: u64) {
 }
 
 /// Adaptively split under-populated narrow-band cells and merge over-dense
-/// pockets. Synchronizes phase/color arrays and resets APIC gradients on change.
+/// pockets. Move phase, colour, volume and any APIC state with each marker.
 @overflow(wrap)
 pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
     if s.particles.is_empty() { return ReseedStats {} }
     let g = s.grid
     let n = g.size
     sync_metadata(mut s)
+    if !s.gradients.is_empty() {
+        if s.config.transfer.is_affine() { align_affine(mut s) } else { s.reset_affine() }
+    }
     let has_phase = !s.particle_phase.is_empty()
 
     // 1. Build per-cell particle CSR buckets and surface BFS distance.
@@ -144,7 +165,8 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
     // 2. Merge over-dense pockets (conserving local average velocity and phase).
     let dead = Vec.filled<u8>(np, 0u8)
     let merged = 0u64
-    let target = std.num.max(1u32, std.num.min(opt.target_per_cell, opt.max_per_cell))
+    let target = std.num.max(1u32,opt.target_per_cell)
+    if opt.max_per_cell > 0 { target = std.num.min(target,opt.max_per_cell) }
     if opt.max_per_cell > 0 {
         for cell in g.slab..n - g.slab {
             if counts[cell] <= opt.max_per_cell { continue }
@@ -215,7 +237,6 @@ pub fn Solver.reseed(mut s: Solver, opt: ReseedOptions) -> ReseedStats {
             }
         }
     }
-    if merged > 0 || spawned > 0 { s.reset_affine() }
     if merged > 0 {
         let write = 0u64
         for i in 0..s.particles.len() {

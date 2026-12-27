@@ -46,6 +46,17 @@ priv fn affine_scatter(mut g: [f32], mut m: [f32], mut inertia: [f32], volume: f
     }
 }
 
+// Rows store a component's first differences in cell units. A newly
+// appended marker has no previous velocity stencil and starts at zero.
+priv fn align_affine(mut s: Solver) {
+    let size = 9*s.particles.len()
+    if s.gradients.len() > size { s.gradients.truncate(size) }
+    if s.gradients.len() < size {
+        s.gradients.reserve(size-s.gradients.len())
+        for _ in s.gradients.len()..size { s.gradients.push(0.0) }
+    }
+}
+
 // APIC and variable-volume or multi-phase PIC/FLIP share this scatter.
 // Empty gradients reduce it to ordinary trilinear transfer.
 @overflow(wrap)
@@ -55,13 +66,7 @@ priv fn prepare_scatter(mut s: Solver) {
     let adaptive = affine && s.config.adaptive_apic
     let phases = s.is_multiphase()
     let n = s.particles.len()
-    if affine {
-        if s.gradients.len() > 9*n { s.gradients.truncate(9*n) }
-        if s.gradients.len() < 9*n {
-            s.gradients.reserve(9*n - s.gradients.len())
-            for _ in s.gradients.len()..9*n { s.gradients.push(0.0) }
-        }
-    }
+    if affine { align_affine(mut s) }
     if phases {
         if s.face_inertia.len() != 3*grid.size { s.face_inertia = Vec.filled<f32>(3*grid.size,0.0) }
         else { std.slice.fill(mut s.face_inertia,0.0) }

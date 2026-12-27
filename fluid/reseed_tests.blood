@@ -102,3 +102,71 @@ test "miscible pigment diffusion conserves integrated colour with unequal marker
     assert std.f64.abs(a[7]+b[7]-1.0) < 1.0e-6
     assert std.f64.abs(a[9]+b[9]-9.0) < 1.0e-6
 }
+
+priv fn linear_velocity(x: f32,y: f32,z: f32) -> [f32; 3] {
+    [0.5*x-2.0*y+z,1.3+3.0*x-z,-x+y-0.25*z]
+}
+
+test "reseeding retains all three rows of a linear APIC field through compaction" {
+    let s = make_mixed_cloud()
+    let c = [0.5f32,-2.0,1.0,3.0,0.0,-1.0,-1.0,1.0,-0.25]
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        let v = linear_velocity(p.x,p.y,p.z)
+        s.particles.put(i,Particle { vx:v[0],vy:v[1],vz:v[2],..p })
+        for k in 0..9u64 { s.gradients.push(c[k]*s.grid.h) }
+    }
+    let before = [phase_moments(s,0u8),phase_moments(s,1u8)]
+    for opt in [ReseedOptions { max_per_cell:8,target_per_cell:6 },
+                ReseedOptions { min_per_cell:0,max_per_cell:4,target_per_cell:2 },
+                ReseedOptions { max_per_cell:12,target_per_cell:7 }] {
+        let stats = s.reseed(opt)
+        assert stats.merged+stats.spawned > 0
+        assert s.gradients.len() == 9*s.particles.len()
+        for i in 0..s.particles.len() {
+            let p = s.particles.at(i)
+            let v = linear_velocity(p.x,p.y,p.z)
+            assert std.f32.abs(v[0]-p.vx)+std.f32.abs(v[1]-p.vy)+std.f32.abs(v[2]-p.vz) < 2.0e-6
+            for j in 0..9u64 { assert s.gradients[9*i+j] == c[j]*s.grid.h }
+        }
+        for tag in 0..2u64 {
+            let after = phase_moments(s,tag.to_u8())
+            for k in 0..10u64 { assert std.f64.abs(after[k]-before[tag][k]) < 4.0e-6 }
+        }
+    }
+    let other = Solver.new(s.grid,0,s.config.clone())
+    other.load_checkpoint(s.save_checkpoint())?
+    assert other.gradients == s.gradients && other.particle_weights == s.particle_weights
+    other.step(0.002)
+    s.step(0.002)
+    assert other.save_checkpoint() == s.save_checkpoint()
+}
+
+test "reseeding a fresh append does not remove the gradient of a distant marker" {
+    let s = Solver.new(Grid.new(1.0,1.0,1.0,0.125),0,Options { transfer:.Apic })
+    for _ in 0..4u64 {
+        s.add(-0.375,0.3125,0.3125,0.0,0.0,0.0)
+        for j in 0..9u64 { s.gradients.push(j.to_f32()*0.125) }
+    }
+    s.add(0.1875,0.1875,0.1875,1.0,0.0,0.0)
+    let stats = s.reseed(ReseedOptions { max_per_cell:0,target_per_cell:6 })
+    assert stats.spawned == 5 && stats.merged == 0
+    assert s.gradients.len() == 9*s.particles.len()
+    for i in 0..s.gradients.len() {
+        assert s.gradients[i] == (if i < 36 { (i%9).to_f32()*0.125 } else { 0.0f32 })
+    }
+}
+
+test "same-phase merging uses the two represented volumes for every gradient" {
+    let s = Solver.new(Grid.new(1.0,1.0,1.0,0.125),0,Options { transfer:.Apic,adaptive_apic:true })
+    for i in 0..2u64 {
+        s.add(0.15+0.05*i.to_f32(),0.1875,0.1875,i.to_f32(),0.0,0.0)
+        for k in 0..9u64 { s.gradients.push(k.to_f32()*0.125+i.to_f32()) }
+    }
+    s.particle_weights.push(0.5)
+    s.particle_weights.push(1.5)
+    let stats = s.reseed(ReseedOptions { min_per_cell:0,max_per_cell:1,target_per_cell:1 })
+    assert stats.merged == 1 && s.particles.len() == 1
+    assert s.particle_weight(0) == 2.0 && s.particles.at(0).vx == 0.75
+    for k in 0..9u64 { assert s.gradients[k] == k.to_f32()*0.125+0.75 }
+}
