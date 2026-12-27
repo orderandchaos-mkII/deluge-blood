@@ -40,12 +40,35 @@ pub fn Exposure.with_sampling(ex: Exposure, mode: Sampling) -> Exposure {
     }
 }
 
+@inline(always)
+priv fn finite_rgb(c: V3) -> bool {
+    std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && std.f32.is_finite(c.z)
+}
+
+priv fn valid_lens(l: Lens) -> bool {
+    l.focal > 0.0 && std.f32.is_finite(l.focal) && std.f32.is_finite(l.cx) && std.f32.is_finite(l.cy) &&
+    finite_rgb(l.eye) && std.f32.abs(l.forward.dot(l.forward)-1.0) < 0.0001 &&
+    std.f32.abs(l.right.dot(l.right)-1.0) < 0.0001 && std.f32.abs(l.up.dot(l.up)-1.0) < 0.0001 &&
+    std.f32.abs(l.forward.dot(l.right)) < 0.0001 && std.f32.abs(l.forward.dot(l.up)) < 0.0001 &&
+    std.f32.abs(l.right.dot(l.up)) < 0.0001
+}
+
+priv fn image_shape(w: u64,h: u64,n: u64) -> bool {
+    if w == 0 || h == 0 { return w == 0 && h == 0 && n == 0 }
+    w <= n/h && w*h == n
+}
+
+priv fn valid_finish(color: V3,reflection: f32,transmission: f32,ior: f32) -> bool {
+    finite_rgb(color) && reflection >= 0.0 && reflection <= 1.0 && transmission >= 0.0 &&
+    transmission <= 1.0 && ior > 0.0 && std.f32.is_finite(ior)
+}
+
 pub fn Lens.from_look_at(eye: V3, target: V3, up: V3, focal: f32, cx: f32, cy: f32) -> Lens fails { Error } {
     let delta = target.sub(eye)
     if !(focal > 0.0 && std.f32.is_finite(focal)) {
         fail Error { kind: .InvalidLens, field: "focal", detail: "must be finite and > 0" }
     }
-    if !(delta.dot(delta) > 0.0) {
+    if !(delta.dot(delta) > 1.0e-24 && std.f32.is_finite(delta.dot(delta))) {
         fail Error { kind: .InvalidLens, field: "target", detail: "target must differ from eye" }
     }
     let forward = delta.unit()
@@ -54,7 +77,11 @@ pub fn Lens.from_look_at(eye: V3, target: V3, up: V3, focal: f32, cx: f32, cy: f
         fail Error { kind: .InvalidLens, field: "up", detail: "up vector cannot be collinear with view direction" }
     }
     let right = horizontal.unit()
-    Lens { eye, forward, right, up: right.cross(forward).unit(), focal, cx, cy }
+    let lens = Lens { eye, forward, right, up: right.cross(forward).unit(), focal, cx, cy }
+    if !valid_lens(lens) {
+        fail Error { kind:.InvalidLens, field:"lens", detail:"expected finite intrinsics and an orthonormal basis" }
+    }
+    lens
 }
 
 pub fn Liquid.from_linear_transmission(rgb: V3, depth: f32) -> Liquid fails { Error } {
@@ -64,19 +91,25 @@ pub fn Liquid.from_linear_transmission(rgb: V3, depth: f32) -> Liquid fails { Er
     if !(rgb.x >= 0.0 && rgb.y >= 0.0 && rgb.z >= 0.0 && rgb.max() <= 1.0 && std.f32.is_finite(rgb.x + rgb.y + rgb.z)) {
         fail Error { kind: .InvalidLiquid, field: "rgb", detail: "channels must be finite and in [0, 1]" }
     }
-    Liquid.from_transmission(rgb, depth)
+    let material = Liquid.from_transmission(rgb,depth)
+    if !finite_rgb(material.extinction) {
+        fail Error { kind:.InvalidLiquid, field:"depth", detail:"extinction overflows f32" }
+    }
+    material
 }
 
 pub fn Exposure.validate(ex: Exposure) fails { Error } {
     if !(ex.samples > 0 && ex.min_samples > 0) {
         fail Error { kind: .InvalidExposure, field: "samples", detail: "samples and min_samples must be > 0" }
     }
-    if !(ex.width > 0 && ex.height > 0) {
-        fail Error { kind: .InvalidExposure, field: "dimensions", detail: "width and height must be > 0" }
+    if ex.width == 0 || ex.height == 0 || ex.width > 268435456/ex.height {
+        fail Error { kind: .InvalidExposure, field: "dimensions", detail: "expected a nonempty frame of at most 268435456 pixels" }
     }
     if !(ex.focus > 0.0 && ex.shutter >= 0.0 && ex.aperture_radius >= 0.0 && ex.pixel_filter >= 0.0 &&
-        ex.gain >= 0.0 && ex.noise_limit >= 0.0) {
-        fail Error { kind: .InvalidExposure, field: "optics", detail: "focus must be > 0 and shutter/aperture/filter/gain/noise_limit >= 0" }
+        ex.gain >= 0.0 && ex.noise_limit >= 0.0 && std.f32.is_finite(ex.focus) &&
+        std.f32.is_finite(ex.shutter) && std.f32.is_finite(ex.aperture_radius) && std.f32.is_finite(ex.pixel_filter) &&
+        std.f32.is_finite(ex.gain) && std.f32.is_finite(ex.noise_limit)) {
+        fail Error { kind: .InvalidExposure, field: "optics", detail: "expected finite positive focus and finite nonnegative optics" }
     }
 }
 
@@ -87,14 +120,54 @@ pub fn View.validate(viewer: View) fails { Error } {
     if !(viewer.scene.far_clip > 0.0 && std.f32.is_finite(viewer.scene.far_clip)) {
         fail Error { kind: .InvalidView, field: "scene.far_clip", detail: "must be finite and > 0" }
     }
-    if !(p.frame_width > 0.0 && p.frame_height > 0.0 && p.lens.focal > 0.0) {
-        fail Error { kind: .InvalidView, field: "scene.projection", detail: "frame dimensions and focal must be > 0" }
+    if !(p.frame_width > 0.0 && p.frame_height > 0.0 && std.f32.is_finite(p.frame_width) &&
+        std.f32.is_finite(p.frame_height) && valid_lens(p.lens) && image_shape(p.width,p.height,p.data.len()) &&
+        p.crop > 0.0 && std.f32.is_finite(p.crop)) {
+        fail Error { kind:.InvalidView, field:"scene.projection", detail:"invalid frame, lens or plate" }
     }
-    if !(liquid.ior > 0.0 && liquid.extinction.min() >= 0.0 && liquid.roughness >= 0.0 && liquid.roughness <= 1.0) {
-        fail Error { kind: .InvalidView, field: "liquid", detail: "ior > 0, extinction >= 0, roughness in [0, 1]" }
+    if p.capture is .Some(cam) && !valid_lens(cam) { fail Error { kind:.InvalidView, field:"scene.capture" } }
+    if !(liquid.ior > 0.0 && std.f32.is_finite(liquid.ior) && finite_rgb(liquid.extinction) &&
+        liquid.extinction.min() >= 0.0 && liquid.roughness >= 0.0 && liquid.roughness <= 1.0 &&
+        finite_rgb(liquid.return_color) && finite_rgb(liquid.haze)) {
+        fail Error { kind:.InvalidView, field:"liquid", detail:"expected finite optical properties, positive IOR and roughness in [0, 1]" }
+    }
+    let scene = viewer.scene
+    if !finite_rgb(scene.sky) || !finite_rgb(viewer.foam_color) { fail Error { kind:.InvalidView, field:"scene.colour" } }
+    if scene.sky_map is .Some(map) && !image_shape(map.width,map.height,map.pixels.len()) {
+        fail Error { kind:.InvalidView, field:"scene.sky_map" }
+    }
+    let mask = scene.paint.mask
+    if !image_shape(mask.width,mask.height,mask.pixels.len()) { fail Error { kind:.InvalidView, field:"scene.paint.mask" } }
+    let cm = viewer.caustics
+    if !image_shape(cm.width,cm.height,cm.energy.len()) { fail Error { kind:.InvalidView, field:"caustics" } }
+    if !scene.bvh.is_empty() && scene.bvh.order.len() != scene.objects.len() {
+        fail Error { kind:.InvalidView, field:"scene.bvh", detail:"rebuild the BVH after editing objects" }
+    }
+    for o in scene.objects {
+        if !finite_rgb(o.lo) || !finite_rgb(o.hi) || o.hi.sub(o.lo).min() < 0.0 ||
+            !valid_finish(o.color,o.reflection,o.transmission,o.ior) {
+            fail Error { kind:.InvalidView, field:"scene.objects", detail:"invalid bounds or optical properties" }
+        }
+    }
+    for m in scene.meshes {
+        if m.indices.len() != 3*m.order.len() || !valid_finish(m.color,m.reflection,m.transmission,m.ior) {
+            fail Error { kind:.InvalidView, field:"scene.meshes", detail:"invalid primitive count or optical properties" }
+        }
+    }
+    for drop in viewer.drops {
+        let b = drop.body
+        if !finite_rgb(v3(b.x,b.y,b.z)) || !finite_rgb(v3(b.vx,b.vy,b.vz)) || !(drop.radius > 0.0 && std.f32.is_finite(drop.radius)) {
+            fail Error { kind:.InvalidView, field:"drops" }
+        }
+    }
+    for f in viewer.foam {
+        if !finite_rgb(v3(f.x,f.y,f.z)) || !(f.radius > 0.0 && std.f32.is_finite(f.radius)) {
+            fail Error { kind:.InvalidView, field:"foam" }
+        }
     }
     if !(t.interfaces > 0 && t.cutoff >= 0.0 && t.cutoff < 1.0 && t.scatter_distance >= 0.0 &&
         t.reflection_distance >= 0.0 && t.receiver_distance >= 0.0 &&
+        std.f32.is_finite(t.reflection_distance) && std.f32.is_finite(t.receiver_distance) && std.f32.is_finite(t.scatter_distance) &&
         t.shadow_floor >= 0.0 && t.shadow_floor <= 1.0 &&
         t.reflection_occlusion >= 0.0 && t.reflection_occlusion <= 1.0) {
         fail Error { kind: .InvalidView, field: "transport", detail: "invalid interface/cutoff/distance/shadow bounds" }

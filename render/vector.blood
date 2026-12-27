@@ -74,11 +74,23 @@ pub fn ray(origin: V3, dir: V3) -> Ray {
 @inline(always)
 pub fn Ray.at(r: Ray,t: f32) -> V3 { r.origin.mad(r.direction,t) }
 
+// A parallel ray on either face belongs to the closed slab. Multiplying
+// a zero offset by a large reciprocal would incorrectly force t_exit=0.
+@inline(always)
+priv fn axis_interval(o: f32, d: f32, inv: f32, lo: f32, hi: f32) -> (f32,f32) {
+    if d == 0.0 {
+        if o < lo || o > hi { return (1.0e30f32,-1.0e30f32) }
+        return (-1.0e30f32,1.0e30f32)
+    }
+    let a = (lo-o)*inv
+    let b = (hi-o)*inv
+    (std.num.min(a,b),std.num.max(a,b))
+}
+
 @inline(always)
 pub fn Ray.interval(r: Ray,lo: V3,hi: V3) -> (f32,f32) {
-    let a = lo.sub(r.origin).hadamard(r.inverse)
-    let b = hi.sub(r.origin).hadamard(r.inverse)
-    let near = v3(std.num.min(a.x,b.x),std.num.min(a.y,b.y),std.num.min(a.z,b.z))
-    let far = v3(std.num.max(a.x,b.x),std.num.max(a.y,b.y),std.num.max(a.z,b.z))
-    (near.max(),far.min())
+    let (ax,bx) = axis_interval(r.origin.x,r.direction.x,r.inverse.x,lo.x,hi.x)
+    let (ay,by) = axis_interval(r.origin.y,r.direction.y,r.inverse.y,lo.y,hi.y)
+    let (az,bz) = axis_interval(r.origin.z,r.direction.z,r.inverse.z,lo.z,hi.z)
+    (std.num.max(ax,std.num.max(ay,az)),std.num.min(bx,std.num.min(by,bz)))
 }

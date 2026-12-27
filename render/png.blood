@@ -203,13 +203,21 @@ pub fn png_decode(data: [u8]) -> Image fails { std.Malformed } {
     let stride: u64 = 0
     let stream = Vec.new<u8>()
     let finished = false
+    let seen_data = false
+    let data_closed = false
+    let seen_palette = false
     while at+12 <= data.len() {
         let n = be32(data,at).to_u64()
         let tag = be32(data,at+4)
         let b = at+8
-        if b+n+4 > data.len() || std.hash.crc32(data[at+4..b+n]) != be32(data,b+n) {
+        if n > 0x7fff_ffff || b+n+4 > data.len() || std.hash.crc32(data[at+4..b+n]) != be32(data,b+n) {
             fail std.Malformed { at }
         }
+        for j in at+4..b {
+            let c = data[j]
+            if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) { fail std.Malformed { at:j } }
+        }
+        if seen_data && tag != 0x49444154 { data_closed = true }
         if tag == 0x49484452 {
             if at != 8 || n != 13 || data[b+8] != 8 || data[b+10] != 0 || data[b+11] != 0 || data[b+12] != 0 {
                 fail std.Malformed { at }
@@ -219,11 +227,24 @@ pub fn png_decode(data: [u8]) -> Image fails { std.Malformed } {
             stride = match data[b+9] {
                 0 => 1u64, 2 => 3u64, 6 => 4u64, _ => { fail std.Malformed { at } }
             }
+        } else if at == 8 {
+            fail std.Malformed { at }
+        } else if tag == 0x504c5445 {
+            if seen_palette || seen_data || stride == 1 || n == 0 || n > 768 || n%3 != 0 {
+                fail std.Malformed { at }
+            }
+            seen_palette = true
         } else if tag == 0x49444154 {
+            if data_closed { fail std.Malformed { at } }
+            seen_data = true
             stream.push_bytes(data[b..b+n])
         } else if tag == 0x49454e44 {
+            if !seen_data || n != 0 || b+4 != data.len() { fail std.Malformed { at } }
             finished = true
             break
+        } else if (tag & 0x20000000u32) == 0 {
+            // A decoder cannot safely ignore an unknown critical chunk.
+            fail std.Malformed { at }
         }
         at = b+n+4
     }

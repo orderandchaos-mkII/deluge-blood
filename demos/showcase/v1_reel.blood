@@ -227,7 +227,7 @@ pub fn run_caustics(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
         let view = build_view(settings, mut ws, xyz, grid.h, liquid, caustics_env(sky, w, h, prog))?
         view.build_caustics_parallel(caustic_opt)
         let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
         let img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let path = if hero_only { "$out_dir/hero-05-caustics-glass.png" } else { "$out_dir/${pad4(f + 1)}.png" }
         save_png(path, img, mut png_sc, mut png_buf)?
@@ -383,7 +383,7 @@ pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
         view.foam_color = optics.v3(0.92, 0.96, 1.0)
         view.build_caustics_parallel(caustic_opt)
         let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
         let img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let path = if hero_only { "$out_dir/hero-06-whitewater-sdf.png" } else { "$out_dir/${pad4(f + 1)}.png" }
         save_png(path, img, mut png_sc, mut png_buf)?
@@ -509,7 +509,7 @@ pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
                                                   multiphase_env(monolith, sky, w, h, prog), [])?
         view.build_caustics_parallel(caustic_opt)
         let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
         let img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let path = if hero_only { "$out_dir/hero-07-multiphase-trimesh.png" } else { "$out_dir/${pad4(f + 1)}.png" }
         save_png(path, img, mut png_sc, mut png_buf)?
@@ -649,7 +649,7 @@ pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_onl
         view.foam_color = optics.v3(0.92, 0.97, 0.96)
         view.build_caustics_parallel(caustic_opt)
         let aovs = view.expose_aov_with(settings.exposure, ShowcaseTex {})
-        let denoised = optics.denoise_atrous_svgf(aovs, 2, 0.24, 48.0, 0.14)
+        let denoised = optics.denoise_atrous_svgf(aovs, 2, 1.75, 48.0, 0.14)
         let final_img = optics.develop_with_parallel(denoised, w, h, .AgX)
         let img = if hero_only {
             wipe_images(aovs.normal_image(), final_img, w / 2)

@@ -199,33 +199,36 @@ priv struct Cubic {
 }
 
 @inline(always)
-priv fn Cubic.eval(p: Cubic, t: f32) -> f32 { ((p.a*t+p.b)*t+p.c)*t+p.d }
+priv fn Cubic.eval(p: Cubic, t: f64) -> f64 { ((p.a.to_f64()*t+p.b.to_f64())*t+p.c.to_f64())*t+p.d.to_f64() }
 
 @inline(always)
-priv fn straddles(a: f32,b: f32) -> bool { (a >= 0.0) != (b >= 0.0) }
+priv fn straddles(a: f64,b: f64) -> bool { (a >= 0.0) != (b >= 0.0) }
 
 // For a trilinear cell the restriction to an arbitrary ray is a cubic.
 // Check both extrema before bracketing the first root. Merely testing the
 // two segment endpoints misses thin sheets and some grazing intersections.
 priv fn first_root(p: Cubic) -> f32 {
-    let lo: f32 = 0.0
-    let hi: f32 = 1.0
-    let f = p.d
+    // The discriminant squares density coefficients. Evaluate it in
+    // double precision so changing density units cannot change degree.
+    let lo = 0.0f64
+    let hi = 1.0f64
+    let f = p.d.to_f64()
     let g = p.eval(hi)
-    let extremum = [1.0f32,1.0]
-    let a = 3.0*p.a
-    let disc = p.b*p.b-a*p.c
+    let extremum = [1.0f64,1.0]
+    let a = 3.0*p.a.to_f64()
+    let b = p.b.to_f64()
+    let c = p.c.to_f64()
+    let disc = b*b-a*c
     if disc > 0.0 {
-        if std.f32.abs(a) > 0.0000001 {
-            let root = std.f32.sqrt(disc)
-            let s = if p.b < 0.0 { root } else { -root }
-            let q = s-p.b
+        if a != 0.0 {
+            let root = std.f64.sqrt(disc)
+            let q = if b < 0.0 { root-b } else { -root-b }
             let u = q/a
-            let v = p.c/q
+            let v = c/q
             extremum[0] = std.num.min(u,v)
             extremum[1] = std.num.max(u,v)
-        } else if std.f32.abs(p.b) > 0.0000001 {
-            extremum[0] = -0.5*p.c/p.b
+        } else {
+            extremum[0] = -0.5*c/b
         }
         for t in extremum {
             if t > lo && t < 1.0 {
@@ -241,7 +244,10 @@ priv fn first_root(p: Cubic) -> f32 {
         }
     }
     if !straddles(f,g) { return -1.0 }
-    for pass in 0..7u64 {
+    if f == 0.0 { return lo.to_f32() }
+    if g == 0.0 { return hi.to_f32() }
+    if a == 0.0 && b == 0.0 { return (-p.d.to_f64()/c).to_f32() }
+    for pass in 0..13u64 {
         let t = (lo+hi)*0.5
         let h = p.eval(t)
         if straddles(f,h) {
@@ -252,7 +258,7 @@ priv fn first_root(p: Cubic) -> f32 {
             f = h
         }
     }
-    lerp(lo,hi,saturate(f/(f-g)))
+    (lo+(hi-lo)*(f/(f-g))).to_f32()
 }
 
 @inline(always)
@@ -296,6 +302,11 @@ pub fn Volume.intersect(v: Volume, r: Ray, near: f32, far: f32) -> Option<Crossi
     let (enter,exit) = r.interval(v.lo,v.hi)
     let t0 = std.num.max(enter,near)
     let t1 = std.num.min(exit,far)
+    walk_volume(v,r,t0,t1)
+}
+
+@overflow(wrap)
+priv fn walk_volume(v: Volume, r: Ray, t0: f32, t1: f32) -> Option<Crossing> {
     if t1 <= t0 { return .None }
     let f = v.field
     let dir = r.direction

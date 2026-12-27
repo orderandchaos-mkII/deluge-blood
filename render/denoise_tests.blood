@@ -1,0 +1,140 @@
+namespace optics
+
+test "AOV variance estimates the gain-scaled pixel mean with the actual adaptive ray count" {
+    let scene = packet_scene()
+    scene.sky = ZERO
+    scene.projection.lens.eye.x = 4.0
+    scene.objects.push(block(deluge.bounds(5.0,0.0,0.0,2.0,0.1,3.0),ONE))
+    let view = View { volume:unit_sphere(),liquid:Liquid.water(),scene }
+    let ex = Exposure { width:1,height:1,samples:32,min_samples:8,noise_limit:2.0,gain:1.5 }
+    let a = view.expose_aov_serial(ex)
+    let p = a.beauty[0]/ex.gain
+    assert a.sample_count[0] == 8 && p > 0.0 && p < 1.0
+    assert std.f32.abs(a.variance[0]-p*(1.0-p)*ex.gain*ex.gain/7.0) < 1.0e-6
+    ex.samples = 1
+    let b = view.expose_aov_serial(ex)
+    assert b.sample_count[0] == 1 && b.variance[0] == 0.0
+}
+
+test "AOV centre rays resolve droplet depth and unlit albedo and match pooled beauty at odd sizes" {
+    let scene = packet_scene()
+    scene.direct_cards = true
+    scene.objects.push(block(deluge.bounds(0.0,-1.4,0.0,5.0,0.1,4.0),ONE))
+    scene.cards.push(card(v3(-1.0,-4.0,0.0),v3(1.0,0.0,0.0),v3(0.0,0.0,1.0),ONE,0.2))
+    let drops: Vec<deluge.Droplet> = [deluge.Droplet { id:1,radius:0.1,body:deluge.Particle { x:0.0,y:-2.0,z:0.0 } }]
+    let view = View { volume:unit_sphere(),liquid:Liquid.water(),scene,drops }
+    let ex = Exposure { width:67,height:65,samples:5,min_samples:4,noise_limit:0.001,aperture_radius:0.001,shutter:0.01 }
+    let a = view.expose_aov_serial(ex)
+    let mid = 32*67+33
+    assert std.f32.abs(a.depth[mid]-0.9) < 0.00001 && a.normal[3*mid+1] < -0.999
+    assert a.albedo[0] == 1.0 && a.beauty[0] != a.albedo[0]
+    assert a.beauty == view.expose_serial(ex)
+    provide { std.tasks.PoolTasks } {
+        let b = view.expose_aov(ex)
+        assert b.beauty == a.beauty && b.normal == a.normal && b.depth == a.depth
+        assert b.albedo == a.albedo && b.sample_count == a.sample_count && b.variance == a.variance
+    }
+}
+
+priv fn noisy_edge(width: u64,flip: bool) -> AovBuffers {
+    let a = empty_aovs(width,16,1.0)
+    for i in 0..a.depth.len() {
+        let noise = if ((i%width+i/width)%2 == 1) == flip { 0.1f32 } else { -0.1f32 }
+        let level = if i%width < width/2 { 0.5f32 } else { 0.8f32 }
+        if i%width < width/2 { a.normal[3*i+2] = 1.0 }
+        write_rgb(mut a.beauty,i,ONE.scale(level+noise))
+        a.sample_count[i] = 1
+    }
+    a
+}
+
+test "single-sample spatial filter reduces squared error without mixing sky and geometry" {
+    let a = noisy_edge(16,false)
+    let standard = RenderSettings.new(.Standard,16,16)
+    let clean = denoise_atrous_svgf(a,standard.denoise_passes,standard.denoise_sigma,32.0,0.2)
+    let err = 0.0f32
+    for i in 0..256u64 {
+        let level = if i%16 < 8 { 0.5f32 } else { 0.8f32 }
+        let residual = clean[3*i]-level
+        assert std.f32.abs(residual) < 0.05
+        err += residual*residual
+    }
+    assert err < 0.1*256.0*0.01
+    let flat = noisy_edge(16,false)
+    for i in 0..256u64 {
+        write_rgb(mut flat.beauty,i,ONE.scale(if i%16 < 8 { 0.5f32 } else { 0.8f32 }))
+        flat.variance[i] = 1.0
+    }
+    let result = denoise_atrous_svgf(flat,2,10.0,1.0,1.0)
+    for i in 0..256u64 { assert std.f32.abs(result[3*i]-flat.beauty[3*i]) < 1.0e-5 }
+}
+
+test "temporal SVGF accumulates complementary samples, clamps lighting changes and resets on cuts and resize" {
+    let history = SvgfHistory {}
+    let opts = SvgfOptions { passes:0,max_frames:3 }
+    let first = history.resolve(noisy_edge(16,false),[],opts)
+    let second = history.resolve(noisy_edge(16,true),[],opts)
+    for i in 0..256u64 {
+        let expected = if i%16 < 8 { 0.5f32 } else { 0.8f32 }
+        assert std.f32.abs(first[3*i]-expected) > 0.09
+        assert std.f32.abs(second[3*i]-expected) < 0.00001 && history.age[i] == 2
+    }
+    let flat = noisy_edge(16,true)
+    std.slice.fill(mut flat.beauty,0.25)
+    let changed = history.resolve(flat,[],opts)
+    assert changed[0] == 0.25
+    let _ = history.resolve(noisy_edge(16,true),[],opts)
+    assert history.age[0] == 3
+    let _ = history.resolve(noisy_edge(12,true),[],opts)
+    assert history.age.len() == 192 && history.age[0] == 1
+    history.reset()
+    assert history.age.is_empty() && history.frame.is_none()
+}
+
+test "temporal SVGF reprojects fractional motion and rejects disoccluded or invalid history" {
+    let history = SvgfHistory {}
+    let opts = SvgfOptions { passes:0 }
+    let _ = history.resolve(noisy_edge(16,false),[],opts)
+    let motion = Vec.filled<MotionVector>(256,MotionVector {})
+    motion[0].x = 0.5
+    motion[1].x = -1.0
+    motion[2].previous_depth = -1.0
+    motion[3].x = std.f32.from_bits(0x7fc00000u32)
+    motion[4].x = -8.0
+    motion[7].x = 1.0
+    let current = noisy_edge(16,false)
+    current.depth[5] = 2.0
+    current.depth[6] = 2.0
+    motion[6].previous_depth = 1.0
+    current.albedo[3*8] = 0.7
+    let second = history.resolve(current,motion,opts)
+    assert std.f32.abs(second[0]-0.55) < 1.0e-5
+    assert std.f32.abs(second[3]-0.5) < 1.0e-5
+    assert history.age[6] == 2
+    for i in [2u64,3,4,5,7,8] { assert history.age[i] == 1 }
+}
+
+priv fn squared_error(rgb: [f32],ref: [f32]) -> f64 {
+    let sum = 0.0f64
+    for i in 0..rgb.len() {
+        let residual = rgb[i].to_f64()-ref[i].to_f64()
+        sum += residual*residual
+    }
+    sum
+}
+
+test "spatial SVGF reduces linear RGB error on rough liquid against a 128 ray reference" {
+    let scene = packet_scene()
+    scene.sky_map = .Some(SkyMap.studio())
+    let liquid = Liquid.water()
+    liquid.roughness = 0.24
+    let view = View { volume:unit_sphere(),scene,liquid }
+    let ex = Exposure { width:42,height:34,samples:4,seed:726 }
+    let reference = view.expose_serial(Exposure { samples:128,seed:17777,..ex })
+    let a = view.expose_aov_serial(ex)
+    let cfg = RenderSettings.new(.Standard,42,34)
+    let filtered = denoise_atrous_svgf(a,cfg.denoise_passes,cfg.denoise_sigma,32.0,0.2)
+    let ratio = squared_error(filtered,reference)/squared_error(a.beauty,reference)
+    // Allow platform-dependent roughness and floating-point variation.
+    assert ratio < 0.8
+}

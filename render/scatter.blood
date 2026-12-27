@@ -164,25 +164,48 @@ pub fn Irradiance.from_directions(f: deluge.Field, ambient: f32, extinction: f32
     let cells = Vec.filled<f32>(plane * nz, ambient)
     let total_intensity = 0.0f32
     for src in sources {
-        let dir = src.0.unit()
+        let norm2 = src.0.dot(src.0)
+        assert norm2 > 0.0 && std.f32.is_finite(norm2) && src.1 >= 0.0 && std.f32.is_finite(src.1)
+        let dir = src.0.scale(1.0/std.f32.sqrt(norm2))
+        let dx = std.f32.abs(rcp(dir.x))
+        let dy = std.f32.abs(rcp(dir.y))
+        let dz = std.f32.abs(rcp(dir.z))
         let intensity = src.1
         total_intensity += intensity
         for z in 0..nz {
             for y in 0..ny {
                 let dst = z * plane + y * nx
                 for x in 0..nx {
-                    let depth = 0.5 * tau[dst + x]
-                    let px = x.to_f32() + 0.5
-                    let py = y.to_f32() + 0.5
-                    let pz = z.to_f32() + 0.5
-                    for _ in 0..nx + ny + nz {
-                        px += dir.x
-                        py += dir.y
-                        pz += dir.z
-                        if px < 0.0 || py < 0.0 || pz < 0.0 ||
-                           px >= nx.to_f32() || py >= ny.to_f32() || pz >= nz.to_f32() { break }
-                        depth += tau[px.to_u64() + py.to_u64() * nx + pz.to_u64() * plane]
-                        if depth > 12.0 { break }
+                    // Exact length inside each constant-density cell,
+                    // measured in reduced grid spacings. Step all tied axes.
+                    let ix = x
+                    let iy = y
+                    let iz = z
+                    let tx = 0.5*dx
+                    let ty = 0.5*dy
+                    let tz = 0.5*dz
+                    let t = 0.0f32
+                    let depth = 0.0f32
+                    for _ in 0..nx+ny+nz {
+                        let next = std.num.min(tx,std.num.min(ty,tz))
+                        depth += (next-t)*tau[ix + iy*nx + iz*plane]
+                        if depth >= 40.0 { break }
+                        t = next
+                        if tx == t {
+                            if dir.x < 0.0 { if ix == 0 { break }; ix -= 1 }
+                            else { ix += 1; if ix >= nx { break } }
+                            tx += dx
+                        }
+                        if ty == t {
+                            if dir.y < 0.0 { if iy == 0 { break }; iy -= 1 }
+                            else { iy += 1; if iy >= ny { break } }
+                            ty += dy
+                        }
+                        if tz == t {
+                            if dir.z < 0.0 { if iz == 0 { break }; iz -= 1 }
+                            else { iz += 1; if iz >= nz { break } }
+                            tz += dz
+                        }
                     }
                     cells[dst + x] += intensity * std.f32.exp(-depth)
                 }

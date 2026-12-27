@@ -14,13 +14,11 @@ pub struct Lens {
 }
 
 pub fn Lens.look_at(eye: V3,target: V3,up: V3,focal: f32,cx: f32,cy: f32) -> Lens {
-    let delta = target.sub(eye)
-    assert focal > 0.0 && delta.dot(delta) > 0.0
-    let forward = delta.unit()
-    let horizontal = forward.cross(up)
-    assert horizontal.dot(horizontal) > 0.000000000001
-    let right = horizontal.unit()
-    Lens { eye,forward,right,up:right.cross(forward).unit(),focal,cx,cy }
+    let .Ok(lens) = try Lens.from_look_at(eye,target,up,focal,cx,cy) else {
+        assert false
+        return Lens { eye,focal,cx,cy }
+    }
+    lens
 }
 
 @inline(always)
@@ -65,6 +63,16 @@ priv struct TileRect {
 @inline(always)
 @overflow(wrap)
 priv fn trace_pixel_with_foam<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, settings: Exposure, cam: Lens, scale: f32, dy: f32, has_dof: bool, px: u64, py: u64, shader: T) -> V3 {
+    sample_pixel(viewer,index,fi,settings,cam,scale,dy,has_dof,px,py,shader,false).0
+}
+
+// Both beauty and AOV rendering consume exactly the same samples and
+// stopping decisions. The beauty-only specialization elides the moments.
+@inline(always)
+@overflow(wrap)
+priv fn sample_pixel<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, settings: Exposure,
+                                cam: Lens, scale: f32, dy: f32, has_dof: bool,
+                                px: u64, py: u64, shader: T, moments: bool) -> (V3,f32,u64) {
     let i = py * settings.width + px
     let x = px.to_f32()
     let y = py.to_f32()
@@ -76,6 +84,8 @@ priv fn trace_pixel_with_foam<T: Texture>(viewer: View, index: SprayIndex, fi: F
     let sum = ZERO
     let mean = ZERO
     let deviations = ZERO
+    let lum_mean = 0.0f32
+    let lum_m2 = 0.0f32
     let count = settings.samples
     for sample in 0..settings.samples {
         // Randomly shifted low discrepancy sequence over the pixel.
@@ -100,8 +110,14 @@ priv fn trace_pixel_with_foam<T: Texture>(viewer: View, index: SprayIndex, fi: F
         let bead = nearest_bead(index,viewer.drops,px,py,primary,time)
         let colour = radiance_with_foam(viewer,primary,bead,fi,mut state,shader)
         sum = sum.add(colour)
+        let n = sample+1
+        if moments {
+            let luminance = 0.2126*colour.x+0.7152*colour.y+0.0722*colour.z
+            let residual = luminance-lum_mean
+            lum_mean += residual/n.to_f32()
+            lum_m2 += residual*(luminance-lum_mean)
+        }
         if settings.noise_limit > 0.0 {
-            let n = sample+1
             let residual = colour.sub(mean)
             mean = mean.mad(residual,1.0/n.to_f32())
             deviations = deviations.add(residual.hadamard(colour.sub(mean)))
@@ -115,7 +131,10 @@ priv fn trace_pixel_with_foam<T: Texture>(viewer: View, index: SprayIndex, fi: F
         }
     }
     let weight = settings.gain/count.to_f32()
-    sum.scale(weight)
+    let variance = if moments && count > 1 {
+        std.num.max(0.0f32,lum_m2)*weight*settings.gain/(count-1).to_f32()
+    } else { 0.0f32 }
+    (sum.scale(weight),variance,count)
 }
 
 @overflow(wrap)
@@ -134,21 +153,7 @@ priv fn draw_rows<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, se
     }
 }
 
-pub fn View.expose(viewer: View,settings: Exposure) -> Vec<f32> needs { std.tasks.Tasks } {
-    viewer.expose_with(settings,SolidColour {})
-}
-
-/// Work-stealing 16×16 tile scheduler. Balances liquid-heavy and sky regions
-/// across workers, preserves spatial cache locality in the volume hierarchy,
-/// responds to structured task cancellation, and matches serial samples bit-for-bit.
-@overflow(wrap)
-pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Exposure,shader: T) -> Vec<f32> needs { std.tasks.Tasks } {
-    assert settings.valid() && viewer.valid()
-    if std.tasks.Tasks.width() < 2 || settings.width*settings.height < 4096 {
-        return viewer.expose_serial_with(settings,shader)
-    }
-    let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
-    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
+priv fn camera_tiles(settings: Exposure) -> Vec<TileRect> {
     let tile_size = 16u64
     let tx_count = (settings.width+tile_size-1)/tile_size
     let ty_count = (settings.height+tile_size-1)/tile_size
@@ -162,6 +167,25 @@ pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Expos
             tiles.push(TileRect { x0,y0,x1,y1 })
         }
     }
+    tiles
+}
+
+pub fn View.expose(viewer: View,settings: Exposure) -> Vec<f32> needs { std.tasks.Tasks } {
+    viewer.expose_with(settings,SolidColour {})
+}
+
+/// Work-stealing 16×16 tile scheduler. Balances liquid-heavy and sky regions
+/// across workers, preserves spatial cache locality in the volume hierarchy,
+/// responds to structured task cancellation, and matches serial samples bit-for-bit.
+@overflow(wrap)
+pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Exposure,shader: T) -> Vec<f32> needs { std.tasks.Tasks } {
+    assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
+    if std.tasks.Tasks.width() < 2 || settings.width*settings.height < 4096 {
+        return viewer.expose_serial_with(settings,shader)
+    }
+    let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
+    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
+    let tiles = camera_tiles(settings)
     let cam = viewer.scene.projection.lens
     let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
     let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
@@ -197,33 +221,13 @@ pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Expos
     out
 }
 
-priv fn Exposure.valid(ex: Exposure) -> bool {
-    ex.samples > 0 && ex.width > 0 && ex.height > 0 && ex.focus > 0.0 &&
-    ex.shutter >= 0.0 && ex.aperture_radius >= 0.0 && ex.pixel_filter >= 0.0 &&
-    ex.gain >= 0.0 && ex.noise_limit >= 0.0 && ex.min_samples > 0
-}
-
-priv fn View.valid(viewer: View) -> bool {
-    let p = viewer.scene.projection
-    let liquid = viewer.liquid
-    let t = viewer.transport
-    viewer.scene.far_clip > 0.0 && std.f32.is_finite(viewer.scene.far_clip) &&
-        p.frame_width > 0.0 && p.frame_height > 0.0 && p.lens.focal > 0.0 &&
-        liquid.ior > 0.0 && liquid.extinction.min() >= 0.0 &&
-        liquid.roughness >= 0.0 && liquid.roughness <= 1.0 && t.interfaces > 0 &&
-        t.cutoff >= 0.0 && t.cutoff < 1.0 && t.scatter_distance >= 0.0 &&
-        t.reflection_distance >= 0.0 && t.receiver_distance >= 0.0 &&
-        t.shadow_floor >= 0.0 && t.shadow_floor <= 1.0 &&
-        t.reflection_occlusion >= 0.0 && t.reflection_occlusion <= 1.0
-}
-
 /// Serial tracing needs no task provider. It uses exactly the same samples.
 pub fn View.expose_serial(viewer: View,settings: Exposure) -> Vec<f32> {
     viewer.expose_serial_with(settings,SolidColour {})
 }
 
 pub fn View.expose_serial_with<T: Texture>(viewer: View,settings: Exposure,shader: T) -> Vec<f32> {
-    assert settings.valid() && viewer.valid()
+    assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
     let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
     let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
     let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)

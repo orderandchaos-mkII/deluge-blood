@@ -1,0 +1,37 @@
+namespace optics
+
+// z=1.5h to 6.5h, uniform along x,y. Every vertical photon crosses
+// two parallel interfaces unless the receiver lies inside the liquid.
+priv fn flat_slab(h: f32) -> Volume {
+    let d = Vec.filled<f32>(9*9*9,0.0)
+    for i in 2*81u64..7*81u64 { d[i] = 1.0 }
+    Volume.new(deluge.Field { nx:9,ny:9,nz:9,plane:81,x0:-4.0*h,y0:-4.0*h,z0:0.0,
+                              dx:h,iso:0.5,density:d,support:[] })
+}
+
+priv fn caustic_flux(m: CausticMap) -> f32 {
+    let sum = 0.0f64
+    for c in m.energy { sum += c.x.to_f64() }
+    sum.to_f32()/(m.inv_dx*m.inv_dy)
+}
+
+test "caustic flux follows area, Fresnel and Beer attenuation at any photon count and receiver depth" {
+    for h in [0.01f32,0.125] {
+        let vol = flat_slab(h)
+        let liquid = Liquid { ior:1.5,extinction:ONE.scale(0.17/h),roughness:0.0 }
+        for count in [31u64,256,4103] {
+            let cfg = CausticSettings { photons:count,resolution:64,light_dir:v3(0.0,0.0,1.0),light_color:ONE }
+            let a = CausticMap.trace(vol,liquid,cfg)
+            let expected = 64.0*h*h*0.96*0.96*std.f32.exp(-5.0*0.17)
+            assert std.f32.abs(caustic_flux(a)/expected-1.0) < 0.0001
+            cfg.receiver_z = 4.0*h
+            let b = CausticMap.trace(vol,liquid,cfg)
+            let inside = 64.0*h*h*0.96*std.f32.exp(-2.5*0.17)
+            assert std.f32.abs(caustic_flux(b)/inside-1.0) < 0.0001
+            if count > 4096 {
+                let c = provide { std.tasks.PoolTasks } { CausticMap.trace_parallel(vol,liquid,cfg) }
+                for i in 0..c.energy.len() { assert std.f32.to_bits(b.energy[i].x) == std.f32.to_bits(c.energy[i].x) }
+            }
+        }
+    }
+}

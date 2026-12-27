@@ -1,0 +1,103 @@
+namespace optics
+
+priv fn packet_scene() -> Environment {
+    let lens = Lens.look_at(v3(0.0,-3.0,0.0),ZERO,v3(0.0,0.0,1.0),24.0,10.5,8.5)
+    Environment { projection:Projection { lens,frame_width:21.0,frame_height:17.0 },sky:v3(0.7,0.2,0.4) }
+}
+
+test "SIMD box traversal preserves glass exits, boundary-parallel rays, ties and strict limits" {
+    let scene = packet_scene()
+    let glass = block(deluge.bounds(0.0,0.0,0.0,2.0,2.0,2.0),ONE)
+    glass.transmission = 1.0
+    scene.objects.push(glass)
+    for i in 0..10u64 {
+        // Coincident front faces, scattered box centres.
+        scene.objects.push(block(deluge.bounds(0.0,-0.625+0.125*i.to_f32(),0.0,2.0,0.75+0.25*i.to_f32(),2.0),ZERO))
+    }
+    let rays = [ray(ZERO,v3(0.0,1.0,0.0)),
+                ray(v3(1.0,-3.0,0.0),v3(0.0,1.0,0.0)),
+                ray(v3(0.0,-3.0,0.0),v3(0.0,1.0,0.0)),
+                ray(v3(0.0,-3.0,0.0),v3(0.0,1.0,0.0))]
+    for k in 0..3u64 { assert scene.look(rays[k],true).id == 1 }
+    scene.build_bvh()
+    let limits = [10.0f32,10.0,10.0,2.0]
+    let (ids,ts) = scene.bvh.intersect4(scene.objects,Ray4.from_rays(rays[0],rays[1],rays[2],rays[3]),limits)
+    for k in 0..4u64 {
+        let (id,t) = scene.bvh.intersect(scene.objects,rays[k],limits[k])
+        assert id == (if k == 3 { 0u64 } else { 1u64 })
+        assert t == (if k == 0 { 1.0f32 } else { 2.0f32 })
+        assert ids[k] == id && ts[k] == t
+    }
+}
+
+test "packet exposure matches every pixel of odd and one-pixel dimensions" {
+    let scene = packet_scene()
+    let box = block(deluge.bounds(0.0,-3.0,0.0,3.0,1.0,3.0),v3(0.9,0.85,0.65))
+    box.transmission = 0.91
+    scene.objects.push(box)
+    scene.build_bvh()
+    let view = View { volume:unit_sphere(),liquid:Liquid.water(),scene }
+    for width in [1u64,2,21,22] {
+        for height in [1u64,2,17,18] {
+            let ex = Exposure { width,height,samples:1,seed:32 }
+            let serial = view.expose_serial(ex)
+            let packet = view.expose_packet_serial(ex)
+            for i in 0..serial.len() { assert std.f32.to_bits(serial[i]) == std.f32.to_bits(packet[i]) }
+        }
+    }
+}
+
+test "triangle hits are scale independent and watertight on shared edges and vertices" {
+    for side in [1.0f32,0.001,0.00001,0.0000001] {
+        let m = deluge.Mesh {
+            positions:[0.0,0.0,0.0, side,0.0,0.0, side,side,0.0, 0.0,side,0.0],
+            indices:[0,1,2, 0,2,3],
+        }
+        let mesh = TriMesh.from_mesh(m,ONE)
+        for i in 0..17u64 {
+            let s = side*i.to_f32()/16.0
+            for z in [-1.0f32,1.0] {
+                let r = ray(v3(s,s,z),v3(0.0,0.0,-z))
+                let hit = mesh.closest(r,2.0)
+                assert hit.id == 1 && hit.t == 1.0 && hit.normal.z > 0.9999
+                assert mesh.closest(r,1.0).id == 0
+            }
+        }
+    }
+}
+
+test "tiny and grazing rounded pieces resolve the curved surface and reject box corners" {
+    for radius in [1.0f32,0.0001] {
+        let sphere = Instance.new(ZERO,0.0)
+        sphere.add(Piece { center:ZERO,half:ONE.scale(radius),radius,colour:ONE })
+        for offset in [0.5f32, 0.999, 0.9999] {
+            let r = ray(v3(radius*offset,-2.0*radius,0.0),v3(0.0,1.0,0.0))
+            let hit = sphere.closest(r,3.0*radius)
+            assert hit.id == 1
+            assert std.f32.abs(hit.t/radius-(2.0-std.f32.sqrt(1.0-offset*offset))) < 0.00005
+            assert std.f32.abs(hit.normal.x-offset) < 0.00001
+        }
+        let corner = ray(v3(0.9,-2.0,0.9).scale(radius),v3(0.0,1.0,0.0))
+        assert sphere.closest(corner,4.0*radius).id == 0
+        let toward = ray(v3(0.8,-0.9,0.0).scale(radius),v3(0.0,1.0,0.0))
+        assert std.f32.abs(sphere.closest(toward,radius).t/radius-0.3) < 0.00001
+    }
+}
+
+test "first root handles equal endpoint signs at small and large density scales" {
+    for s in [1.0e-24f32,1.0e-10,1.0,1.0e24] {
+        let root = first_root(Cubic { a:s,b:0.1*s,c:-0.76*s,d:0.14*s })
+        assert std.f32.abs(root-0.2) < 0.000001
+        let thin = first_root(Cubic { a:0.0,b:s,c:-0.9*s,d:0.2*s })
+        assert std.f32.abs(thin-0.4) < 0.000002
+    }
+}
+
+test "spray tiles include droplets crossing the camera plane during exposure" {
+    let pr = packet_scene().projection
+    let ex = Exposure { width:21,height:17,shutter:0.04 }
+    let drops = [deluge.Droplet { body:deluge.Particle { x:0.0,y:-3.1,z:0.0,vy:20.0 },radius:0.01,id:1 }]
+    let index = spray_index(drops,pr,ex)
+    let r = ray(pr.lens.eye,pr.lens.forward)
+    assert nearest_bead(index,drops,10,8,r,0.01).is_some()
+}

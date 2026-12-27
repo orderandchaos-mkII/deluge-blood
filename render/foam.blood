@@ -15,6 +15,14 @@ priv struct FoamIndex {
     order: Vec<u32> = []
 }
 
+priv fn foam_cells(p: deluge.WhitewaterParticle,lo: V3,inv: f32,nx: u64,ny: u64,nz: u64) -> [u64;6] {
+    let x = p.x-lo.x; let y = p.y-lo.y; let z = p.z-lo.z
+    let r = p.radius
+    [deluge.cap((x-r)*inv,0.0,(nx-1).to_f32()).to_u64(),deluge.cap((x+r)*inv,0.0,(nx-1).to_f32()).to_u64(),
+     deluge.cap((y-r)*inv,0.0,(ny-1).to_f32()).to_u64(),deluge.cap((y+r)*inv,0.0,(ny-1).to_f32()).to_u64(),
+     deluge.cap((z-r)*inv,0.0,(nz-1).to_f32()).to_u64(),deluge.cap((z+r)*inv,0.0,(nz-1).to_f32()).to_u64()]
+}
+
 @overflow(wrap)
 priv fn build_foam_index(foam: [deluge.WhitewaterParticle], hint_dx: f32) -> FoamIndex {
     if foam.is_empty() { return FoamIndex {} }
@@ -41,34 +49,43 @@ priv fn build_foam_index(foam: [deluge.WhitewaterParticle], hint_dx: f32) -> Foa
     hi = lo.add(v3(nx.to_f32() * eff_dx, ny.to_f32() * eff_dx, nz.to_f32() * eff_dx))
     let plane = nx * ny
     let total = plane * nz
-    let counts = Vec.filled<u32>(total, 0u32)
+    // Each radius is smaller than half a cell, so at most eight bins
+    // overlap a sphere. Index all of them, then integrate disjoint chords.
+    let offsets = Vec.filled<u32>(total+1,0)
     for p in foam {
-        let ix = deluge.cap(std.f32.floor((p.x - lo.x) * eff_inv), 0.0, (nx - 1).to_f32()).to_u64()
-        let iy = deluge.cap(std.f32.floor((p.y - lo.y) * eff_inv), 0.0, (ny - 1).to_f32()).to_u64()
-        let iz = deluge.cap(std.f32.floor((p.z - lo.z) * eff_inv), 0.0, (nz - 1).to_f32()).to_u64()
-        counts[ix + iy * nx + iz * plane] += 1
+        if p.life <= 0.0 || p.radius <= 0.0 { continue }
+        let b = foam_cells(p,lo,eff_inv,nx,ny,nz)
+        for z in b[4]..=b[5] {
+            for y in b[2]..=b[3] {
+                for x in b[0]..=b[1] { offsets[x+y*nx+z*plane+1] += 1 }
+            }
+        }
     }
-    let offsets = Vec.filled<u32>(total + 1, 0u32)
-    for i in 0..total { offsets[i + 1] = offsets[i] + counts[i] }
+    for i in 0..total { offsets[i+1] += offsets[i] }
     let cursor = offsets.clone()
-    let order = Vec.filled<u32>(foam.len(), 0u32)
+    let order = Vec.filled<u32>(offsets[total].to_u64(),0)
     for i in 0..foam.len() {
         let p = foam[i]
-        let ix = deluge.cap(std.f32.floor((p.x - lo.x) * eff_inv), 0.0, (nx - 1).to_f32()).to_u64()
-        let iy = deluge.cap(std.f32.floor((p.y - lo.y) * eff_inv), 0.0, (ny - 1).to_f32()).to_u64()
-        let iz = deluge.cap(std.f32.floor((p.z - lo.z) * eff_inv), 0.0, (nz - 1).to_f32()).to_u64()
-        let c = ix + iy * nx + iz * plane
-        let slot = cursor[c].to_u64()
-        order[slot] = i.to_u32()
-        cursor[c] += 1
+        if p.life <= 0.0 || p.radius <= 0.0 { continue }
+        let b = foam_cells(p,lo,eff_inv,nx,ny,nz)
+        for z in b[4]..=b[5] {
+            for y in b[2]..=b[3] {
+                for x in b[0]..=b[1] {
+                    let c = x+y*nx+z*plane
+                    order[cursor[c].to_u64()] = i.to_u32()
+                    cursor[c] += 1
+                }
+            }
+        }
     }
     FoamIndex { nx, ny, nz, plane, lo, hi, dx: eff_dx, inv_dx: eff_inv, offsets, order }
 }
 
-/// Evaluate volumetric whitewater optical depth and multiple-scattered radiance
-/// along ray `r` on interval `[near, far]`. Returns `(in_scatter_rgb, transmittance)`.
+/// Composite whitewater on a homogeneous segment. The result is the
+/// source correction relative to the liquid and the remaining foam
+/// transmission. Chords in one bin are mixed by their optical depths.
 @overflow(wrap)
-priv fn trace_foam(fi: FoamIndex, foam: [deluge.WhitewaterParticle], r: Ray, near: f32, far: f32, foam_color: V3, light: Irradiance, ambient: V3) -> (V3, f32) {
+priv fn trace_foam(fi: FoamIndex, foam: [deluge.WhitewaterParticle], r: Ray, near: f32, far: f32, foam_color: V3, light: Irradiance, ambient: V3, sigma: V3, source: V3) -> (V3, f32) {
     if fi.nx == 0 || foam.is_empty() { return (ZERO, 1.0) }
     let (enter, exit) = r.interval(fi.lo, fi.hi)
     let t0 = std.num.max(enter, near)
@@ -88,21 +105,34 @@ priv fn trace_foam(fi: FoamIndex, foam: [deluge.WhitewaterParticle], r: Ray, nea
     let accum = ZERO
     let t = 0.0f32
     let steps = 0u64
-    while t < limit && steps < 256 && tau < 5.0 {
+    let start = r.at(t0)
+    while t < limit && steps <= fi.nx+fi.ny+fi.nz && tau < 15.0 {
         steps += 1
+        let tx = if std.f32.abs(inv.x) > 1.0e17 { 1.0e25f32 } else { ((if sx > 0 { ix + 1 } else { ix }).to_f32() - origin.x) * inv.x }
+        let ty = if std.f32.abs(inv.y) > 1.0e17 { 1.0e25f32 } else { ((if sy > 0 { iy + 1 } else { iy }).to_f32() - origin.y) * inv.y }
+        let tz = if std.f32.abs(inv.z) > 1.0e17 { 1.0e25f32 } else { ((if sz > 0 { iz + 1 } else { iz }).to_f32() - origin.z) * inv.z }
+        let next_t = std.num.min(tx, std.num.min(ty, tz))
+        let clip_lo = t*fi.dx
+        let clip_hi = std.num.min(next_t,limit)*fi.dx
+        let bin_tau = 0.0f32
+        let bin_source = ZERO
+        let depth = 0.0f32
         let cell = ix + iy * fi.nx + iz * fi.plane
         let lo_i = fi.offsets[cell].to_u64()
         let hi_i = fi.offsets[cell + 1].to_u64()
         for k in lo_i..hi_i {
             let wp = foam[fi.order[k].to_u64()]
-            let oc = v3(wp.x, wp.y, wp.z).sub(r.origin)
+            let oc = v3(wp.x,wp.y,wp.z).sub(start)
             let proj = oc.dot(dir)
-            if proj < near || proj > far { continue }
-            let d2 = oc.dot(oc) - proj * proj
-            let r2 = wp.radius * wp.radius
-            if d2 >= r2 { continue }
-            let chord_frac = std.f32.sqrt(std.num.max(0.0f32, 1.0 - d2 / r2))
-            let life_frac = deluge.cap(wp.life / std.num.max(0.01f32, wp.max_life), 0.1, 1.0)
+            let axis = oc.mad(dir,-proj)
+            let extent2 = wp.radius*wp.radius-axis.dot(axis)
+            if extent2 <= 0.0 { continue }
+            let half = std.f32.sqrt(extent2)
+            let low = std.num.max(clip_lo,proj-half)
+            let high = std.num.min(clip_hi,proj+half)
+            if high <= low { continue }
+            let chord_frac = (high-low)/(2.0*wp.radius)
+            let life_frac = saturate(wp.life/std.num.max(1.0e-8f32,wp.max_life))
             let density = match wp.kind {
                 .Foam => 1.85f32,
                 .Bubble => 0.95f32,
@@ -120,16 +150,17 @@ priv fn trace_foam(fi: FoamIndex, foam: [deluge.WhitewaterParticle], r: Ray, nea
                 .Bubble => foam_color.scale(0.82),
                 .Spray => foam_color.scale(1.05),
             }
-            let alpha = 1.0 - std.f32.exp(-d_tau)
-            let contrib = tint.hadamard(lit).scale(alpha * std.f32.exp(-tau))
-            accum = accum.add(contrib)
-            tau += d_tau
-            if tau >= 5.0 { break }
+            bin_source = bin_source.mad(tint.hadamard(lit),d_tau)
+            depth += 0.5*(low+high)*d_tau
+            bin_tau += d_tau
         }
-        let tx = if std.f32.abs(inv.x) > 1.0e17 { 1.0e25f32 } else { ((if sx > 0 { ix + 1 } else { ix }).to_f32() - origin.x) * inv.x }
-        let ty = if std.f32.abs(inv.y) > 1.0e17 { 1.0e25f32 } else { ((if sy > 0 { iy + 1 } else { iy }).to_f32() - origin.y) * inv.y }
-        let tz = if std.f32.abs(inv.z) > 1.0e17 { 1.0e25f32 } else { ((if sz > 0 { iz + 1 } else { iz }).to_f32() - origin.z) * inv.z }
-        let next_t = std.num.min(tx, std.num.min(ty, tz))
+        if bin_tau > 0.0 {
+            let lit = bin_source.scale(1.0/bin_tau).sub(source)
+            let weight = (1.0-std.f32.exp(-bin_tau))*std.f32.exp(-tau)
+            let tint = transmittance(sigma,t0+depth/bin_tau)
+            accum = accum.mad(lit.hadamard(tint),weight)
+            tau += bin_tau
+        }
         if next_t >= limit { break }
         t = std.num.max(t, next_t)
         if tx <= ty && tx <= tz {

@@ -1,0 +1,106 @@
+namespace optics
+
+test "equirectangular longitudes blend continuously across the wrap seam" {
+    let sky = SkyMap { width:2,height:1,pixels:[ZERO,ONE] }
+    for y in [0.0f32,0.000001,-0.000001] {
+        assert std.f32.abs(sky.sample(v3(-1.0,y,0.0)).x-0.5) < 0.00001
+    }
+}
+
+test "PFM reads positive big endian scale and rejects hostile dimensions or samples" {
+    let bytes = Vec.new<u8>()
+    bytes.push_str("PF\r\n  1   2\r\n2.0\r\n")
+    for v in [1.0f32,0.5,0.0,-1.0,2.0,0.25] { bytes.push_u32_be(std.f32.to_bits(v)) }
+    let .Ok(sky) = try SkyMap.from_pfm(bytes) else { assert false; return }
+    assert sky.pixels[0].x == -2.0 && sky.pixels[1].y == 1.0
+    for end in 0..bytes.len() { assert (try SkyMap.from_pfm(bytes[0..end])).is_err() }
+    let bad = encode_pfm([0.0f32,0.5,std.f32.from_bits(0x7fc00000u32)],1,1)
+    assert (try SkyMap.from_pfm(bad)).is_err()
+    for header in ["PF\n18446744073709551615 2\n1.0\n","PF\n1 1\n0.0\n","PFa\n1 1\n-1.0\n"] {
+        let buf = Vec.new<u8>()
+        buf.push_str(header)
+        buf.push_bytes([0u8,0,0,0,0,0,0,0,0,0,0,0])
+        assert (try SkyMap.from_pfm(buf)).is_err()
+    }
+}
+
+test "Radiance RGBE respects axis order and signs, rejects invalid encodings and truncated runs" {
+    let raw = Vec.new<u8>()
+    raw.push_str("#?RADIANCE\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n-X 2 +Y 2\r\n")
+    for red in [64u8,96,128,160] { raw.push_bytes([red,0,0,129]) }
+    let .Ok(image) = try SkyMap.from_hdr(raw) else { assert false; return }
+    assert image.pixels[0].x > 1.25 && image.pixels[3].x < 0.51
+    let enc = Vec.new<u8>()
+    enc.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n")
+    enc.push_bytes([2u8,2,0,8,136,64,136,0,136,0,136,129])
+    let .Ok(decoded) = try SkyMap.from_hdr(enc) else { assert false; return }
+    assert decoded.pixels[7].x > 0.5 && decoded.pixels[7].x < 0.51
+    for end in 0..enc.len() { assert (try SkyMap.from_hdr(enc[0..end])).is_err() }
+    enc[enc.len()-2] = 0
+    assert (try SkyMap.from_hdr(enc)).is_err()
+    for line in ["FORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1","FORMAT=32-bit_rle_rgbe\n\n-Y 1 +Y 1"] {
+        let buf = Vec.new<u8>()
+        buf.push_str("#?RADIANCE\n${line}\n")
+        buf.push_bytes([100u8,0,0,128])
+        assert (try SkyMap.from_hdr(buf)).is_err()
+    }
+}
+
+test "PNG decoder enforces critical chunks, contiguous data and a terminal empty IEND" {
+    let bytes = Image.black(1,1,3).png()
+    for tag in ["ABCD","IHDR","IEND"] {
+        let altered = Vec.new<u8>()
+        altered.push_bytes(bytes[0..33])
+        chunk(mut altered,tag,b"")
+        altered.push_bytes(bytes[33..])
+        assert (try png_decode(altered)).is_err()
+    }
+    let footer = Vec.new<u8>()
+    footer.push_bytes(bytes[0..bytes.len()-12])
+    chunk(mut footer,"IEND",b"unexpected")
+    assert (try png_decode(footer)).is_err()
+    let split = Vec.new<u8>()
+    split.push_bytes(bytes[0..bytes.len()-12])
+    chunk(mut split,"tEXt",b"note")
+    chunk(mut split,"IDAT",b"")
+    chunk(mut split,"IEND",b"")
+    assert (try png_decode(split)).is_err()
+    bytes.push(0)
+    assert (try png_decode(bytes)).is_err()
+}
+
+test "checked optics reject non-finite camera, materials and mismatched buffers before rendering" {
+    let inf = std.f32.from_bits(0x7f800000u32)
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    assert (try Lens.from_look_at(ZERO,ONE,v3(1.0,0.0,0.0),20.0,inf,0.0)).is_err()
+    for ex in [Exposure { focus:inf },Exposure { gain:inf },Exposure { shutter:nan },
+               Exposure { width:0xffff_ffff_ffff_ffffu64,height:2 }] {
+        assert (try ex.validate()).is_err()
+    }
+    let view = View { volume:unit_sphere(),scene:packet_scene(),liquid:Liquid.water() }
+    let ex = Exposure { width:2,height:2,samples:1 }
+    view.liquid.extinction.x = nan
+    assert (try view.expose_serial_checked(ex)).is_err()
+    view.liquid = Liquid.water()
+    view.transport.scatter_distance = inf
+    assert (try view.validate()).is_err()
+    view.transport = Transport {}
+    view.scene.projection.width = 2
+    view.scene.projection.height = 2
+    assert (try view.validate()).is_err()
+    view.scene = packet_scene()
+    view.scene.objects.push(block(deluge.bounds(0.0,0.0,0.0,1.0,1.0,1.0),ONE))
+    view.scene.objects[0].transmission = 1.1
+    assert (try view.validate()).is_err()
+    view.scene.objects[0].transmission = 0.0
+    view.scene.build_bvh()
+    view.scene.objects.clear()
+    assert (try view.validate()).is_err()
+}
+
+test "filmic fits remain finite and bounded on extreme finite highlights" {
+    for mode in [ToneMap.Aces,ToneMap.AgX,ToneMap.Reinhard,ToneMap.Clamp] {
+        let c = tonemap_rgb(ONE.scale(1.0e30),mode)
+        assert std.f32.is_finite(c.x+c.y+c.z) && c.min() > 0.95 && c.max() <= 1.0
+    }
+}

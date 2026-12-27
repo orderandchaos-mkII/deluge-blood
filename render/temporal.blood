@@ -1,0 +1,146 @@
+// Optional temporal accumulation before variance-guided spatial filtering.
+// See Schied et al., HPG 2017, doi:10.1145/3105762.3105770.
+namespace optics
+
+/// Offset in pixels from a current pixel centre to its previous position.
+/// Positive y points down. Supply the predicted old hit distance for a moving
+/// camera or subject. Zero uses today's distance. Negative invalidates history.
+@derive(Copy)
+pub struct MotionVector {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub previous_depth: f32 = 0.0
+}
+
+@derive(Copy, std.Json)
+pub struct SvgfOptions {
+    pub max_frames: u64 = 16
+    pub depth_tolerance: f32 = 0.025
+    pub passes: u64 = 2
+    pub sigma_color: f32 = 2.25
+    pub sigma_normal: f32 = 32.0
+    pub sigma_depth: f32 = 0.20
+}
+
+/// One history per camera. Uses the pre-wavelet image to avoid repeatedly
+/// blurring detail. Call reset on a cut or a change of gain or lighting.
+pub struct SvgfHistory {
+    priv frame: Option<AovBuffers> = .None
+    priv age: Vec<u64> = []
+    priv spread: Vec<f32> = []
+}
+
+pub fn SvgfHistory.reset(mut history: SvgfHistory) {
+    history = SvgfHistory {}
+}
+
+@derive(Copy)
+priv struct Reprojected {
+    color: V3 = ZERO
+    variance: f32 = 0.0
+    spread: f32 = 0.0
+    frames: u64 = 0
+}
+
+@inline(always)
+priv fn compatible(a: AovBuffers,i: u64,b: AovBuffers,j: u64,depth: f32,tolerance: f32) -> bool {
+    if std.f32.abs(b.depth[j]-depth) > tolerance || !same_surface(read_rgb(a.normal,i),read_rgb(b.normal,j)) {
+        return false
+    }
+    let delta = read_rgb(a.albedo,i).sub(read_rgb(b.albedo,j))
+    delta.dot(delta) <= 0.04
+}
+
+// Interpolate only valid taps, then renormalize. Nearby history samples
+// are correlated, so interpolation itself does not increase the sample count.
+priv fn reproject(a: AovBuffers,i: u64,old: AovBuffers,history: SvgfHistory,
+                  flow: MotionVector,tolerance: f32) -> Reprojected {
+    let x = (i%a.width).to_f32()+flow.x
+    let y = (i/a.width).to_f32()+flow.y
+    if !(x > -1.0 && y > -1.0 && x < a.width.to_f32() && y < a.height.to_f32() &&
+        flow.previous_depth >= 0.0 && std.f32.is_finite(flow.previous_depth)) { return Reprojected {} }
+    let z = if flow.previous_depth == 0.0 { a.depth[i] } else { flow.previous_depth }
+    let x0 = std.f32.floor(x).to_i64()
+    let y0 = std.f32.floor(y).to_i64()
+    let sum = 0.0f32
+    let out = Reprojected {}
+    for v in y0..y0+2 {
+        if v < 0 || v >= a.height.to_i64() { continue }
+        for u in x0..x0+2 {
+            if u < 0 || u >= a.width.to_i64() { continue }
+            let w = (1.0-std.f32.abs(x-u.to_f32()))*(1.0-std.f32.abs(y-v.to_f32()))
+            if w <= 0.0 { continue }
+            let j = v.to_u64()*a.width+u.to_u64()
+            if !compatible(a,i,old,j,z,tolerance) { continue }
+            sum += w
+            out.color = out.color.mad(read_rgb(old.beauty,j),w)
+            out.spread += history.spread[j]*w
+            out.variance += old.variance[j]*w
+            out.frames = if out.frames == 0 { history.age[j] } else { std.num.min(out.frames,history.age[j]) }
+        }
+    }
+    if sum < 0.25 { return Reprojected {} }
+    out.color = out.color.scale(1.0/sum)
+    out.spread /= sum
+    out.variance /= sum
+    out
+}
+
+priv fn clamp_history(a: AovBuffers,i: u64,old: V3,variance: f32,tolerance: f32) -> V3 {
+    let x = i%a.width
+    let y = i/a.width
+    let lo = read_rgb(a.beauty,i)
+    let hi = lo
+    for v in std.num.max(y,1u64)-1..std.num.min(y+2,a.height) {
+        for u in std.num.max(x,1u64)-1..std.num.min(x+2,a.width) {
+            let j = v*a.width+u
+            if !compatible(a,i,a,j,a.depth[i],tolerance) { continue }
+            let c = read_rgb(a.beauty,j)
+            lo = box_union_lo(lo,c)
+            hi = box_union_hi(hi,c)
+        }
+    }
+    let k = 1.5*std.f32.sqrt(std.num.max(0.0f32,variance))
+    v3(deluge.cap(old.x,lo.x-k,hi.x+k),deluge.cap(old.y,lo.y-k,hi.y+k),deluge.cap(old.z,lo.z-k,hi.z+k))
+}
+
+/// Combine the current frame with compatible history, then filter spatially.
+/// Motion may be empty for a locked camera with static geometry. A resize
+/// discards history. Zero spatial passes exposes the temporal result alone.
+pub fn SvgfHistory.resolve(mut history: SvgfHistory,move frame: AovBuffers,
+                           motion: [MotionVector],options: SvgfOptions) -> Vec<f32> {
+    let n = frame.width*frame.height
+    assert n > 0 && frame.beauty.len() == 3*n && frame.normal.len() == 3*n && frame.albedo.len() == 3*n
+    assert frame.depth.len() == n && frame.variance.len() == n && (motion.is_empty() || motion.len() == n)
+    assert options.max_frames > 0 && options.depth_tolerance >= 0.0
+    let age = Vec.filled<u64>(n,1)
+    let spread = Vec.filled<f32>(n,0.0)
+    let variance = estimate_variance(frame,options.depth_tolerance)
+    if history.frame is .Some(old) && old.width == frame.width && old.height == frame.height && options.max_frames > 1 {
+        let accumulated = frame.beauty.clone()
+        for i in 0..n {
+            let flow = if motion.is_empty() { MotionVector {} } else { motion[i] }
+            let prev = reproject(frame,i,old,history,flow,options.depth_tolerance)
+            if prev.frames == 0 { continue }
+            let now = read_rgb(frame.beauty,i)
+            let before = clamp_history(frame,i,prev.color,variance[i],options.depth_tolerance)
+            age[i] = std.num.min(options.max_frames,prev.frames+1)
+            let alpha = 1.0/age[i].to_f32()
+            let keep = 1.0-alpha
+            write_rgb(mut accumulated,i,before.mix(now,alpha))
+            // Weighted Welford update of the temporal luminance spread.
+            // Keep the larger of that estimate and propagated sampling noise.
+            let delta = luma(now)-luma(before)
+            spread[i] = keep*(prev.spread+alpha*delta*delta)
+            let propagated = keep*keep*prev.variance+alpha*alpha*variance[i]
+            variance[i] = std.num.max(propagated,spread[i]/(age[i]-1).to_f32())
+        }
+        frame.beauty = accumulated
+    }
+    frame.variance = variance
+    let out = denoise_atrous_svgf(frame,options.passes,options.sigma_color,options.sigma_normal,options.sigma_depth)
+    history.age = age
+    history.spread = spread
+    history.frame = .Some(frame)
+    out
+}

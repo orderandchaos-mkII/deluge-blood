@@ -79,6 +79,7 @@ pub fn transmittance(sigma: V3, distance: f32) -> V3 {
 /// Unpolarized Fresnel reflectance. eta is the incident IOR divided by the
 /// transmitted IOR. A negative transmitted cosine denotes total reflection.
 pub fn fresnel(cos_i: f32,eta: f32) -> (f32,f32) {
+    if eta == 1.0 { return (0.0f32,cos_i) }
     let cosine2 = 1.0-eta*eta*(1.0-cos_i*cos_i)
     if cosine2 <= 0.0 { return (1.0,-1.0) }
     let ct = std.f32.sqrt(cosine2)
@@ -106,7 +107,8 @@ priv fn glossy(n: V3,d: V3,roughness: f32,mut state: u64) -> V3 {
     let across = tangent.cross(n)
     let (sa,ca) = std.f32.sin_cos(angle)
     let perturbed = n.mad(tangent,width*ca).mad(across,width*sa).unit()
-    if perturbed.dot(d) > -0.001 { return n }
+    let incidence = perturbed.dot(d)
+    if incidence > -0.001 || d.mad(perturbed,-2.0*incidence).dot(n) <= 0.0 { return n }
     perturbed
 }
 
@@ -130,6 +132,32 @@ priv fn radiance<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, mut
 /// radiance from the surrounding geometry and lights. Terminate when its
 /// upper bound is below the display precision or the interface budget ends.
 priv fn radiance_with_foam<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, fi: FoamIndex, mut state: u64, shader: T) -> V3 {
+    trace_path(viewer,primary,bead,fi,mut state,shader,.None)
+}
+
+priv struct FirstHit {
+    background: Background
+    liquid: Option<Crossing>
+}
+
+// The secondary branch is a bounded visibility estimate. A pane tints
+// the light behind it. Its material colour is never a light source.
+priv fn reflected_background<T: Texture>(scene: Environment, start: Ray, shader: T) -> (V3,f32) {
+    let r = start
+    let tint = ONE
+    let travel = 0.0f32
+    for _ in 0..8u64 {
+        let bg = scene.look_with(r,false,shader)
+        travel += bg.t
+        if bg.transmission == 0.0 { return (tint.hadamard(bg.color),travel) }
+        tint = tint.hadamard(bg.color).scale(bg.transmission)
+        r = ray(r.at(bg.t),r.direction)
+    }
+    (ZERO,travel)
+}
+
+priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, fi: FoamIndex,
+                              mut state: u64, shader: T, initial: Option<FirstHit>) -> V3 {
     let surf = viewer.volume
     let fluid = viewer.liquid
     let scene = viewer.scene
@@ -139,54 +167,72 @@ priv fn radiance_with_foam<T: Texture>(viewer: View, primary: Ray, bead: Option<
     let throughput = ONE
     let epsilon = 0.0017*surf.field.dx
     let inside = surf.value(primary.origin) >= surf.field.iso
+    let limit = scene.far_clip
     for bounce in 0..settings.interfaces {
-        let bg = scene.look_with(r,bounce == 0,shader)
-        let hit = surf.intersect(r,epsilon,bg.t)
+        let (bg,hit) = if bounce == 0 && initial is .Some(first) {
+            (first.background,first.liquid)
+        } else {
+            let bg = scene.look_with(r,bounce == 0,shader)
+            (bg,surf.intersect(r,epsilon,std.num.min(limit,bg.t)))
+        }
+        limit = scene.far_clip
+        // A ray headed out through the back face of closed glass is
+        // propagating in glass, even if a liquid field overlaps the wall.
+        let in_glass = bg.transmission > 0.0 && bg.normal.dot(r.direction) > 0.0
+        if in_glass {
+            inside = false
+            hit = .None
+        }
         let distance = if hit is .Some(q) { q.t } else { bg.t }
-        if fi.nx > 0 && distance > epsilon {
-            let (f_col, f_tr) = trace_foam(fi, viewer.foam, r, epsilon, distance, viewer.foam_color, viewer.light, scene.sky)
-            if f_tr < 0.9999 {
-                light = light.add(throughput.hadamard(f_col))
-                throughput = throughput.scale(f_tr)
-                if throughput.max() < settings.cutoff { return light }
-            }
-        }
-        if bounce == 0 && !inside {
-            if bead is .Some(drop) {
-                if drop.t < distance {
-                    // Analytic refraction through a sphere. The internal
-                    // chord length is exactly twice r times cos(theta_t).
-                    let a = r.at(drop.t)
-                    let n = a.sub(drop.center).unit()
-                    let incident = r.direction
-                    let ci = saturate(-n.dot(incident))
-                    let eta = 1.0/fluid.ior
-                    let (spec,ct) = fresnel(ci,eta)
-                    let mirror = ray(a,incident.mad(n,2.0*ci))
-                    let highlight = scene.look_with(mirror,false,shader).color
-                    if ct < 0.0 { return highlight }
-                    let inner = incident.scale(eta).mad(n,eta*ci-ct).unit()
-                    let chord = 2.0*drop.radius*ct
-                    let b = a.mad(inner,chord)
-                    let m = drop.center.sub(b).unit()
-                    let outer = inner.scale(fluid.ior).mad(m,fluid.ior*ct-ci).unit()
-                    let tint = transmittance(fluid.extinction,chord)
-                    let scatter = ONE.sub(tint).hadamard(fluid.return_color)
-                    light = highlight.scale(spec).mad(scatter,1.0-spec)
-                    throughput = tint.hadamard(fluid.haze).scale((1.0-spec)*(1.0-spec))
-                    r = ray(b,outer)
-                    continue
-                }
-            }
-        }
         if hit is .Some(crossing) { inside = !crossing.entering }
-        if inside {
-            let weight = transmittance(fluid.extinction,distance)
-            let point = r.at(std.num.min(0.43f32*distance,settings.scatter_distance))
-            let scatter = fluid.return_color.hadamard(ONE.sub(weight)).scale(illumination(viewer.light,point))
+        let bead_first = bounce == 0 && !inside && !in_glass && bead is .Some(candidate) && candidate.t < distance
+        if bead_first && bead is .Some(drop) { distance = drop.t }
+        if !in_glass && (inside || fi.nx > 0) {
+            let sigma = if inside { fluid.extinction } else { ZERO }
+            let source = if inside {
+                let point = r.at(std.num.min(0.43f32*distance,settings.scatter_distance))
+                fluid.return_color.scale(illumination(viewer.light,point))
+            } else { ZERO }
+            let weight = if inside { transmittance(sigma,distance) } else { ONE }
+            let correction = ZERO
+            if fi.nx > 0 && distance > 0.0 {
+                let (fc,ft) = trace_foam(fi,viewer.foam,r,0.0,distance,viewer.foam_color,viewer.light,scene.sky,sigma,source)
+                weight = weight.scale(ft)
+                correction = fc
+            }
+            let scatter = source.hadamard(ONE.sub(weight)).add(correction)
             light = light.add(throughput.hadamard(scatter))
             throughput = throughput.hadamard(weight)
             if throughput.max() < settings.cutoff { return light }
+        }
+        if bead_first && bead is .Some(drop) {
+            // Analytic refraction through a sphere. The internal
+            // chord length is exactly twice r times cos(theta_t).
+            let a = r.at(drop.t)
+            let n = a.sub(drop.center).unit()
+            let incident = r.direction
+            let ci = saturate(-n.dot(incident))
+            let eta = 1.0/fluid.ior
+            let (spec,ct) = fresnel(ci,eta)
+            let mirror = ray(a,incident.mad(n,2.0*ci))
+            let (highlight,_) = reflected_background(scene,mirror,shader)
+            if ct < 0.0 { return light.add(throughput.hadamard(highlight)) }
+            let inner = incident.scale(eta).mad(n,eta*ci-ct).unit()
+            let chord = 2.0*drop.radius*ct
+            let b = a.mad(inner,chord)
+            let m = drop.center.sub(b).unit()
+            let outer = inner.scale(fluid.ior).mad(m,fluid.ior*ct-ci).unit()
+            let tint = transmittance(fluid.extinction,chord)
+            let scatter = ONE.sub(tint).hadamard(fluid.return_color)
+            light = light.add(throughput.hadamard(highlight.scale(spec).mad(scatter,1.0-spec)))
+            throughput = throughput.hadamard(tint).hadamard(fluid.haze).scale(1.0-spec)
+            if spec > 0.0 {
+                let (back,_) = reflected_background(scene,ray(b,inner.mad(m,2.0*ct)),shader)
+                light = light.mad(throughput.hadamard(scatter.add(tint.hadamard(back))),spec)
+            }
+            throughput = throughput.scale(1.0-spec)
+            r = ray(b,outer)
+            continue
         }
         let .Some(h) = hit else {
             if bg.id > 0 && bg.transmission > 0.0 {
@@ -197,43 +243,50 @@ priv fn radiance_with_foam<T: Texture>(viewer: View, primary: Ray, bead: Option<
                 let entering = gn.dot(gd) < 0.0
                 if !entering { gn = gn.scale(-1.0) }
                 let ci = saturate(-gn.dot(gd))
-                let eta = if entering { 1.0 / bg.ior } else { bg.ior }
+                let to_liquid = !entering && surf.value(gp.mad(gn,-epsilon)) >= surf.field.iso
+                let from = if inside { fluid.ior } else { 1.0f32 }
+                let to = if to_liquid { fluid.ior } else { 1.0f32 }
+                let eta = if entering { from / bg.ior } else { bg.ior / to }
                 let (spec, ct) = fresnel(ci, eta)
                 let refl_dir = gd.mad(gn, 2.0 * ci).unit()
                 if ct < 0.0 {
-                    r = ray(gp.mad(gn, 0.0005), refl_dir)
-                    throughput = throughput.hadamard(bg.color)
-                    if throughput.max() < settings.cutoff { return light }
+                    r = ray(gp,refl_dir)
                     continue
                 }
-                let refl_col = scene.look_with(ray(gp.mad(gn, 0.0005), refl_dir), false, shader).color
-                light = light.add(throughput.hadamard(refl_col.scale(spec)))
+                if spec > 0.0 {
+                    let (refl_col,_) = reflected_background(scene,ray(gp,refl_dir),shader)
+                    light = light.mad(throughput.hadamard(refl_col),spec)
+                }
                 let refr_dir = gd.scale(eta).mad(gn, eta * ci - ct).unit()
                 throughput = throughput.hadamard(bg.color).scale((1.0 - spec) * bg.transmission)
                 if throughput.max() < settings.cutoff { return light }
-                r = ray(gp.mad(gn, -0.0005), refr_dir)
+                inside = to_liquid
+                r = ray(gp,refr_dir)
                 continue
             }
             let color = bg.color
-            if bg.id > 0 && !viewer.caustics.energy.is_empty() {
+            if bg.id > 0 && bg.normal.z > 0.99 && !viewer.caustics.energy.is_empty() {
                 let point = r.at(bg.t)
                 let caus = viewer.caustics.sample(point)
                 if caus.max() > 0.0 {
                     color = color.add(bg.color.hadamard(caus))
                 }
             }
-            if bounce == 0 && bg.id > 0 && viewer.light.nx > 0 {
+            if bg.id > 0 && viewer.light.nx > 0 {
                 let point = r.at(bg.t)
                 let t = illumination(viewer.light,point)
                 let s = viewer.light.lights
                 let visibility = t/std.num.max(0.00001f32,s.ambient+s.top+s.rear)
                 color = color.scale(settings.shadow_floor+(1.0-settings.shadow_floor)*visibility)
             }
-            if bounce == 0 && bg.reflectivity > 0.0 && settings.receiver_distance > 0.0 {
-                let point = r.at(bg.t)
-                let refl = ray(point,r.direction.mad(bg.normal,-2.0*r.direction.dot(bg.normal)))
-                let occluded = surf.intersect(refl,epsilon,settings.receiver_distance)
-                if occluded.is_some() { color = color.mix(fluid.return_color,bg.reflectivity) }
+            if bg.reflectivity > 0.0 {
+                light = light.mad(throughput.hadamard(color),1.0-bg.reflectivity)
+                throughput = throughput.scale(bg.reflectivity)
+                if throughput.max() < settings.cutoff { return light }
+                let reflected = r.direction.mad(bg.normal,-2.0*r.direction.dot(bg.normal)).unit()
+                r = ray(r.at(bg.t),reflected)
+                if !inside { limit = settings.receiver_distance }
+                continue
             }
             return light.add(throughput.hadamard(color))
         }
@@ -251,11 +304,18 @@ priv fn radiance_with_foam<T: Texture>(viewer: View, primary: Ray, bead: Option<
             r = ray(p,mirror)
             continue
         }
-        if !inside {
-            let ray_out = ray(p,mirror)
-            let reflected = scene.look_with(ray_out,false,shader)
-            let returning = reflected.color
-            if bounce == 0 && settings.reflection_distance > 0.0 && surf.intersect(ray_out,epsilon,std.num.min(settings.reflection_distance,reflected.t)).is_some() {
+        if spec > 0.0 {
+            let ray_out = ray(p,mirror.unit())
+            let (returning,travel) = reflected_background(scene,ray_out,shader)
+            if inside {
+                // Include the reflected part of the exit interface. Estimate
+                // its in-medium return along the next internal chord.
+                let next = surf.intersect(ray_out,epsilon,travel)
+                let len = if next is .Some(boundary) { boundary.t } else { travel }
+                let weight = transmittance(fluid.extinction,len)
+                let source = fluid.return_color.scale(illumination(viewer.light,p))
+                returning = returning.hadamard(weight).add(source.hadamard(ONE.sub(weight)))
+            } else if bounce == 0 && settings.reflection_distance > 0.0 && surf.intersect(ray_out,epsilon,std.num.min(settings.reflection_distance,travel)).is_some() {
                 returning = returning.mix(fluid.return_color,settings.reflection_occlusion)
             }
             light = light.mad(throughput.hadamard(returning),spec)
@@ -267,5 +327,5 @@ priv fn radiance_with_foam<T: Texture>(viewer: View, primary: Ray, bead: Option<
         inside = !inside
         if throughput.max() < settings.cutoff { return light }
     }
-    light.add(throughput.hadamard(fluid.return_color))
+    if inside { light.add(throughput.hadamard(fluid.return_color)) } else { light }
 }

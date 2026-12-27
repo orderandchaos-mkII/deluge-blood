@@ -52,7 +52,13 @@ priv fn splat_photon(mut grid: [V3], w: u64, h: u64, u: f32, v: f32, radius: f32
             wsum += wx * wy
         }
     }
-    if wsum <= 1.0e-8 { return }
+    if wsum <= 1.0e-8 {
+        // A half-texel tent landing exactly between centres has zero
+        // sampled support. Preserve its energy in the containing texel.
+        let cell = v.to_u64()*w+u.to_u64()
+        grid[cell] = grid[cell].add(flux)
+        return
+    }
     let inv_w = 1.0 / wsum
     for py in y0..=y1 {
         let dy = (py.to_f32() + 0.5 - v) / r
@@ -69,72 +75,30 @@ priv fn splat_photon(mut grid: [V3], w: u64, h: u64, u: f32, v: f32, radius: f32
     }
 }
 
-priv fn trace_photon_range(vol: Volume, liquid: Liquid, opt: CausticSettings, start: u64, end: u64, total: u64,
-                           w: u64, h: u64, lo_x: f32, lo_y: f32, inv_dx: f32, inv_dy: f32,
-                           u_axis: V3, v_axis: V3, center: V3, span_u: f32, span_v: f32,
-                           photon_dir: V3, flux_scale: V3) -> Vec<V3> {
-    let grid = Vec.filled<V3>(w * h, ZERO)
-    let eps = 0.002 * vol.field.dx
-    let far = 4.0 * (span_u + span_v + (vol.hi.z - vol.lo.z) + 1.0)
-    let side = std.f32.ceil(std.f32.sqrt(total.to_f32())).to_u64()
-    if side == 0 { return grid }
-    let inv_side = 1.0 / side.to_f32()
-    for p_idx in start..end {
-        let st = deluge.advance(1 + opt.seed + p_idx * 4099)
-        let gx = p_idx % side
-        let gy = p_idx / side
-        let su = (gx.to_f32() + random(mut st)) * inv_side - 0.5
-        let sv = (gy.to_f32() + random(mut st)) * inv_side - 0.5
-        let orig = center.mad(u_axis, su * span_u).mad(v_axis, sv * span_v).mad(photon_dir, -0.5 * far)
-        let r = ray(orig, photon_dir)
-        let throughput = flux_scale
-        let inside = false
-        let refracted = false
-        for _ in 0..6u64 {
-            let hit = vol.intersect(r, eps, far)
-            let .Some(hit_c) = hit else { break }
-            if inside {
-                throughput = throughput.hadamard(transmittance(liquid.extinction, hit_c.t))
-                if throughput.max() < 1.0e-4 { break }
-            }
-            let pos = r.at(hit_c.t)
-            let d = r.direction
-            let n = hit_c.normal
-            if n.dot(d) > 0.0 { n = n.scale(-1.0) }
-            if n.dot(n) < 0.5 { break }
-            let ci = saturate(-n.dot(d))
-            let eta = if inside { liquid.ior } else { 1.0 / liquid.ior }
-            let (spec, ct) = fresnel(ci, eta)
-            if ct < 0.0 {
-                // Total internal reflection continues inside liquid.
-                r = ray(pos, d.mad(n, 2.0 * ci).unit())
-                continue
-            }
-            throughput = throughput.scale(1.0 - spec)
-            if !inside { throughput = throughput.hadamard(liquid.haze) }
-            let next_dir = d.scale(eta).mad(n, eta * ci - ct).unit()
-            r = ray(pos, next_dir)
-            inside = !inside
-            refracted = true
-            if throughput.max() < 1.0e-4 { break }
-        }
-        if !refracted || r.direction.z >= -1.0e-4 { continue }
-        let t_plane = (opt.receiver_z - r.origin.z) / r.direction.z
-        if t_plane <= 0.0 { continue }
-        if inside {
-            throughput = throughput.hadamard(transmittance(liquid.extinction, t_plane))
-        }
-        let hit_p = r.at(t_plane)
-        let tu = (hit_p.x - lo_x) * inv_dx
-        let tv = (hit_p.y - lo_y) * inv_dy
-        if tu >= 0.0 && tu < w.to_f32() && tv >= 0.0 && tv < h.to_f32() {
-            splat_photon(mut grid, w, h, tu, tv, opt.splat_radius, throughput)
-        }
-    }
-    grid
+priv struct PhotonFrame {
+    w: u64
+    h: u64
+    lo_x: f32
+    lo_y: f32
+    inv_dx: f32
+    inv_dy: f32
+    center: V3
+    u: V3
+    v: V3
+    direction: V3
+    flux: V3
+    distance: f32
+    rows: u64
 }
 
-priv fn setup_caustic_frame(vol: Volume, opt: CausticSettings) -> (u64, u64, f32, f32, f32, f32, V3, V3, V3, f32, f32, V3, V3) {
+@derive(Copy)
+priv struct PhotonHit {
+    u: f32 = -1.0
+    v: f32 = -1.0
+    flux: V3 = ZERO
+}
+
+priv fn setup_caustic_frame(vol: Volume, opt: CausticSettings) -> PhotonFrame {
     let ldir = opt.light_dir.unit()
     let photon_dir = ldir.scale(-1.0)
     let helper = if std.f32.abs(photon_dir.z) > 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
@@ -155,48 +119,118 @@ priv fn setup_caustic_frame(vol: Volume, opt: CausticSettings) -> (u64, u64, f32
     let h = std.num.max(16u64, std.f32.ceil(ext_y / dx).to_u64())
     let inv_dx = w.to_f32() / ext_x
     let inv_dy = h.to_f32() / ext_y
-    let span_u = 2.2 * radius
-    let span_v = 2.2 * radius
+    // Orthogonal projection of the volume bounds onto the emitter plane.
+    let span_u = std.f32.abs(u_axis.x)*diag.x+std.f32.abs(u_axis.y)*diag.y+std.f32.abs(u_axis.z)*diag.z
+    let span_v = std.f32.abs(v_axis.x)*diag.x+std.f32.abs(v_axis.y)*diag.y+std.f32.abs(v_axis.z)*diag.z
     let texel_area = (ext_x / w.to_f32()) * (ext_y / h.to_f32())
-    let emit_area = span_u * span_v
-    let per_photon = (emit_area / std.num.max(1.0f32, opt.photons.to_f32() * texel_area)) * opt.intensity
-    let flux_scale = opt.light_color.scale(per_photon)
-    (w, h, lo_x, lo_y, inv_dx, inv_dy, u_axis, v_axis, center, span_u, span_v, photon_dir, flux_scale)
+    let per_photon = (span_u*span_v)/(opt.photons.to_f32()*texel_area)
+    let rows = std.num.max(1u64,std.f64.sqrt(opt.photons.to_f64()).to_u64())
+    PhotonFrame { w,h,lo_x,lo_y,inv_dx,inv_dy,center,rows,
+        u:u_axis.scale(span_u),v:v_axis.scale(span_v),direction:photon_dir,
+        flux:opt.light_color.scale(per_photon*opt.intensity),distance:2.0*radius }
+}
+
+@overflow(wrap)
+priv fn trace_photon(vol: Volume, liquid: Liquid, opt: CausticSettings, frame: PhotonFrame, index: u64) -> PhotonHit {
+    // Rows may contain different column counts. Scale their height to
+    // keep all strata equal-area, including for non-square sample counts.
+    let columns = opt.photons/frame.rows
+    let extra = opt.photons%frame.rows
+    let split = extra*(columns+1)
+    let count = if index < split { columns+1 } else { columns }
+    let col = if index < split { index%count } else { (index-split)%count }
+    let start = index-col
+    let st = deluge.advance(1+(opt.seed+index*4099)%2147483646)
+    let u = (col.to_f32()+random(mut st))/count.to_f32()-0.5
+    let v = (start.to_f32()+random(mut st)*count.to_f32())/opt.photons.to_f32()-0.5
+    let origin = frame.center.mad(frame.u,u).mad(frame.v,v).mad(frame.direction,-frame.distance)
+    let r = ray(origin,frame.direction)
+    let eps = 0.0017*vol.field.dx
+    let inside = false
+    let refracted = false
+    let throughput = ONE
+    for _ in 0..12u64 {
+        let down = r.direction.z < -1.0e-7
+        let plane = if down { (opt.receiver_z-r.origin.z)/r.direction.z } else { 1.0e30f32 }
+        if plane <= 0.0 { return PhotonHit {} }
+        let hit = vol.intersect(r,eps,std.num.min(plane,3.0*frame.distance))
+        let .Some(h) = hit else {
+            if !refracted || !down { return PhotonHit {} }
+            if inside { throughput = throughput.hadamard(transmittance(liquid.extinction,plane)) }
+            let point = r.at(plane)
+            let tu = (point.x-frame.lo_x)*frame.inv_dx
+            let tv = (point.y-frame.lo_y)*frame.inv_dy
+            if tu < 0.0 || tu >= frame.w.to_f32() || tv < 0.0 || tv >= frame.h.to_f32() { return PhotonHit {} }
+            return PhotonHit { u:tu,v:tv,flux:throughput.hadamard(frame.flux) }
+        }
+        if inside { throughput = throughput.hadamard(transmittance(liquid.extinction,h.t)) }
+        let pos = r.at(h.t)
+        let d = r.direction
+        let n = h.normal
+        if n.dot(d) > 0.0 { n = n.scale(-1.0) }
+        if n.dot(n) < 0.5 { return PhotonHit {} }
+        let ci = saturate(-n.dot(d))
+        let eta = if inside { liquid.ior } else { 1.0/liquid.ior }
+        let (spec,ct) = fresnel(ci,eta)
+        if ct < 0.0 {
+            r = ray(pos,d.mad(n,2.0*ci).unit())
+            continue
+        }
+        throughput = throughput.scale(1.0-spec)
+        if !inside { throughput = throughput.hadamard(liquid.haze) }
+        r = ray(pos,d.scale(eta).mad(n,eta*ci-ct).unit())
+        inside = !inside
+        refracted = true
+        if throughput.max() < 1.0e-7 { return PhotonHit {} }
+    }
+    // The interface budget was exhausted before reaching a receiver.
+    PhotonHit {}
+}
+
+priv fn new_caustic_map(f: PhotonFrame, opt: CausticSettings) -> CausticMap {
+    CausticMap { width:f.w,height:f.h,lo_x:f.lo_x,lo_y:f.lo_y,inv_dx:f.inv_dx,inv_dy:f.inv_dy,
+        receiver_z:opt.receiver_z,z_tolerance:opt.z_tolerance,energy:Vec.filled<V3>(f.w*f.h,ZERO) }
+}
+
+priv fn caustics_enabled(opt: CausticSettings) -> bool {
+    opt.photons > 0 && opt.intensity > 0.0 && opt.light_dir.unit().z > 0.02
 }
 
 /// Trace refractive floor caustics serially.
 pub fn CausticMap.trace(vol: Volume, liquid: Liquid, opt: CausticSettings) -> CausticMap {
-    if opt.photons == 0 || opt.intensity <= 0.0 || opt.light_dir.z <= 0.02 { return CausticMap {} }
-    let (w, h, lo_x, lo_y, inv_dx, inv_dy, u_axis, v_axis, center, span_u, span_v, photon_dir, flux_scale) = setup_caustic_frame(vol, opt)
-    let energy = trace_photon_range(vol, liquid, opt, 0, opt.photons, opt.photons,
-                                    w, h, lo_x, lo_y, inv_dx, inv_dy, u_axis, v_axis, center, span_u, span_v, photon_dir, flux_scale)
-    CausticMap { width: w, height: h, lo_x, lo_y, inv_dx, inv_dy, receiver_z: opt.receiver_z, z_tolerance: opt.z_tolerance, energy }
+    if !caustics_enabled(opt) { return CausticMap {} }
+    let f = setup_caustic_frame(vol,opt)
+    let m = new_caustic_map(f,opt)
+    for i in 0..opt.photons {
+        let p = trace_photon(vol,liquid,opt,f,i)
+        if p.u >= 0.0 { splat_photon(mut m.energy,f.w,f.h,p.u,p.v,opt.splat_radius,p.flux) }
+    }
+    m
 }
 
-/// Trace refractive floor caustics in parallel across deterministic photon batches.
+/// Trace independent rays in bounded batches and splat in photon order.
+/// The result is bit-identical across worker counts. Only one receiver grid
+/// and at most 65,536 pending hits are held, even at maximum resolution.
 pub fn CausticMap.trace_parallel(vol: Volume, liquid: Liquid, opt: CausticSettings) -> CausticMap needs { std.tasks.Tasks } {
-    if opt.photons == 0 || opt.intensity <= 0.0 || opt.light_dir.z <= 0.02 { return CausticMap {} }
-    if opt.photons < 4096 || std.tasks.Tasks.width() < 2 {
-        return CausticMap.trace(vol, liquid, opt)
+    if opt.photons < 4096 || std.tasks.Tasks.width() < 2 { return CausticMap.trace(vol,liquid,opt) }
+    if !caustics_enabled(opt) { return CausticMap {} }
+    let f = setup_caustic_frame(vol,opt)
+    let m = new_caustic_map(f,opt)
+    let hits = Vec.filled<PhotonHit>(std.num.min(65536u64,opt.photons),PhotonHit {})
+    let first = 0u64
+    while first < opt.photons {
+        let base = first
+        let count = std.num.min(hits.len(),opt.photons-base)
+        std.tasks.par_for_chunks_mut(mut hits.slice_mut(0,count),256) { chunk,mut dst =>
+            for i in 0..dst.len() { dst[i] = trace_photon(vol,liquid,opt,f,base+256*chunk+i) }
+        }
+        for i in 0..count {
+            let p = hits[i]
+            if p.u >= 0.0 { splat_photon(mut m.energy,f.w,f.h,p.u,p.v,opt.splat_radius,p.flux) }
+        }
+        first += count
     }
-    let (w, h, lo_x, lo_y, inv_dx, inv_dy, u_axis, v_axis, center, span_u, span_v, photon_dir, flux_scale) = setup_caustic_frame(vol, opt)
-    let workers = std.num.min(std.tasks.Tasks.width() * 2, 32u64)
-    let chunks = Vec.with_capacity<(u64, u64)>(workers)
-    for k in 0..workers {
-        let s = (k * opt.photons) / workers
-        let e = ((k + 1) * opt.photons) / workers
-        if e > s { chunks.push((s, e)) }
-    }
-    let partials = std.tasks.par_map_dynamic(chunks, 1) { rng =>
-        let (s, e) = rng
-        trace_photon_range(vol, liquid, opt, s, e, opt.photons,
-                           w, h, lo_x, lo_y, inv_dx, inv_dy, u_axis, v_axis, center, span_u, span_v, photon_dir, flux_scale)
-    }
-    let energy = Vec.filled<V3>(w * h, ZERO)
-    for part in partials {
-        for i in 0..energy.len() { energy[i] = energy[i].add(part[i]) }
-    }
-    CausticMap { width: w, height: h, lo_x, lo_y, inv_dx, inv_dy, receiver_z: opt.receiver_z, z_tolerance: opt.z_tolerance, energy }
+    m
 }
 
 /// Bilinearly sample caustic irradiance at world-space point `pos`.
@@ -206,7 +240,7 @@ pub fn CausticMap.sample(map: CausticMap, pos: V3) -> V3 {
     if std.f32.abs(pos.z - map.receiver_z) > map.z_tolerance { return ZERO }
     let fx = (pos.x - map.lo_x) * map.inv_dx - 0.5
     let fy = (pos.y - map.lo_y) * map.inv_dy - 0.5
-    if fx < -0.5 || fy < -0.5 || fx >= map.width.to_f32() || fy >= map.height.to_f32() { return ZERO }
+    if fx < -0.5 || fy < -0.5 || fx >= map.width.to_f32()-0.5 || fy >= map.height.to_f32()-0.5 { return ZERO }
     let x = deluge.cap(fx, 0.0, (map.width - 1).to_f32())
     let y = deluge.cap(fy, 0.0, (map.height - 1).to_f32())
     let x0 = x.to_u64()

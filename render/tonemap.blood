@@ -11,11 +11,12 @@ pub enum ToneMap {
 
 @inline(always)
 priv fn aces_channel(x: f32) -> f32 {
-    let v = std.num.max(x, 0.0f32)
+    // Narkowicz's channel fit is already saturated above eight.
+    let v = deluge.cap(x,0.0,8.0)
     saturate((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14))
 }
 
-// AgX log2-inset + 6th-order sigmoid contrast approximation (Troy Sobotka / Blender).
+// AgX-inspired approximation with the sixth-order fit by Benjamin Wrensch.
 @inline(always)
 priv fn agx_contrast(x: f32) -> f32 {
     let x2 = x * x
@@ -103,7 +104,7 @@ pub fn develop_with_parallel(linear: [f32], width: u64, height: u64, mode: ToneM
     Image { width, height, channels: 3, pixels }
 }
 
-/// 16-bit-per-channel image for wide-gamut / grading output.
+/// 16-bit-per-channel sRGB image for high-precision display output.
 pub struct Image16 {
     pub width: u64
     pub height: u64

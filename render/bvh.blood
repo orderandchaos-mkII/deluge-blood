@@ -1,4 +1,4 @@
-// Flat median-split BVH for O(log N) ray intersection against scene boxes.
+// Flat centroid-split BVH over scene boxes, with depth-bounded construction.
 // Traversal uses a fixed-size stack with zero heap allocations per ray.
 namespace optics
 
@@ -28,7 +28,28 @@ priv fn box_union_hi(a: V3, b: V3) -> V3 {
     v3(std.num.max(a.x, b.x), std.num.max(a.y, b.y), std.num.max(a.z, b.z))
 }
 
-priv fn build_node(mut bvh: Bvh, objects: [Object], start: u64, end: u64) -> u32 {
+// Reserve the final 32 levels for balanced splits. Even a pathological
+// distribution of 32-bit primitive IDs must fit the traversal stack.
+priv fn bounded_split(start: u64, mid: u64, end: u64, depth: u64) -> u64 {
+    if depth >= 28 || mid == start || mid == end { start+(end-start)/2 } else { mid }
+}
+
+@inline(always)
+priv fn box_distance(obj: Object, a: f32, b: f32) -> f32 {
+    if a > b { return -1.0 }
+    if a > 0.00001 { return a }
+    if obj.transmission > 0.0 && b > 0.00001 { return b }
+    -1.0
+}
+
+// Equal-distance hits use declaration order across all traversal paths.
+// The incoming clipping limit itself is excluded.
+@inline(always)
+priv fn nearer(t: f32, id: u64, best_t: f32, best_id: u64) -> bool {
+    t > 0.00001 && (t < best_t || (t == best_t && id < best_id))
+}
+
+priv fn build_node(mut bvh: Bvh, objects: [Object], start: u64, end: u64, depth: u64) -> u32 {
     let lo = v3(1.0e30, 1.0e30, 1.0e30)
     let hi = v3(-1.0e30, -1.0e30, -1.0e30)
     let clo = lo
@@ -63,12 +84,10 @@ priv fn build_node(mut bvh: Bvh, objects: [Object], start: u64, end: u64) -> u32
             mid += 1
         }
     }
-    if mid == start || mid == end {
-        mid = start + count / 2
-    }
+    mid = bounded_split(start,mid,end,depth)
     bvh.nodes.push(BvhNode { lo, hi, first: 0u32, count: 0u32 })
-    let _ = build_node(mut bvh, objects, start, mid)
-    let right = build_node(mut bvh, objects, mid, end)
+    let _ = build_node(mut bvh, objects, start, mid,depth+1)
+    let right = build_node(mut bvh, objects, mid, end,depth+1)
     bvh.nodes[idx.to_u64()].first = right
     idx
 }
@@ -79,7 +98,7 @@ pub fn Bvh.build(objects: [Object]) -> Bvh {
     bvh.order = Vec.with_capacity<u32>(objects.len())
     for i in 0..objects.len() { bvh.order.push(i.to_u32()) }
     bvh.nodes = Vec.with_capacity<BvhNode>(2 * objects.len())
-    let _ = build_node(mut bvh, objects, 0, objects.len())
+    let _ = build_node(mut bvh, objects, 0, objects.len(),0)
     bvh
 }
 
@@ -87,6 +106,7 @@ pub fn Bvh.build(objects: [Object]) -> Bvh {
 @overflow(wrap)
 pub fn Bvh.intersect(bvh: Bvh, objects: [Object], r: Ray, limit: f32) -> (u64, f32) {
     if bvh.nodes.is_empty() { return (0u64, limit) }
+    assert bvh.order.len() == objects.len()
     let stack: [u32; 64] = [0u32; 64]
     let sp = 1u64
     let best_t = limit
@@ -96,15 +116,15 @@ pub fn Bvh.intersect(bvh: Bvh, objects: [Object], r: Ray, limit: f32) -> (u64, f
         let ni = stack[sp].to_u64()
         let node = bvh.nodes[ni]
         let (a, b) = r.interval(node.lo, node.hi)
-        if b < 0.00001 || a >= best_t || a > b { continue }
+        if b < 0.00001 || a > best_t || a > b { continue }
         if node.count > 0 {
             let start = node.first.to_u64()
             for k in start..start + node.count.to_u64() {
                 let oi = bvh.order[k].to_u64()
                 let obj = objects[oi]
                 let (t0, t1) = r.interval(obj.lo, obj.hi)
-                let hit_t = if t0 > 0.00001 { t0 } else if obj.transmission > 0.0 && t1 > 0.00001 { t1 } else { -1.0f32 }
-                if hit_t > 0.00001 && hit_t < best_t && t0 <= t1 {
+                let hit_t = box_distance(obj,t0,t1)
+                if nearer(hit_t,oi+1,best_t,best_id) {
                     best_t = hit_t
                     best_id = oi + 1
                 }
@@ -116,18 +136,18 @@ pub fn Bvh.intersect(bvh: Bvh, objects: [Object], r: Ray, limit: f32) -> (u64, f
             let rnode = bvh.nodes[right.to_u64()]
             let (la, lb) = r.interval(lnode.lo, lnode.hi)
             let (ra, rb) = r.interval(rnode.lo, rnode.hi)
-            let hit_l = lb >= 0.00001 && la < best_t && la <= lb
-            let hit_r = rb >= 0.00001 && ra < best_t && ra <= rb
+            let hit_l = lb >= 0.00001 && la <= best_t && la <= lb
+            let hit_r = rb >= 0.00001 && ra <= best_t && ra <= rb
             if hit_l && hit_r {
                 if la <= ra {
-                    if sp + 2 <= 64 { stack[sp] = right; stack[sp + 1] = left; sp += 2 }
+                    stack[sp] = right; stack[sp + 1] = left; sp += 2
                 } else {
-                    if sp + 2 <= 64 { stack[sp] = left; stack[sp + 1] = right; sp += 2 }
+                    stack[sp] = left; stack[sp + 1] = right; sp += 2
                 }
             } else if hit_l {
-                if sp < 64 { stack[sp] = left; sp += 1 }
+                stack[sp] = left; sp += 1
             } else if hit_r {
-                if sp < 64 { stack[sp] = right; sp += 1 }
+                stack[sp] = right; sp += 1
             }
         }
     }

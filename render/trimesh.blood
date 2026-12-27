@@ -42,7 +42,7 @@ priv fn tri_bounds(pos: [f32], idx: [u32], t: u64) -> (V3, V3) {
     (lo, hi)
 }
 
-priv fn build_tri_node(mut tm: TriMesh, start: u64, end: u64) -> u32 {
+priv fn build_tri_node(mut tm: TriMesh, start: u64, end: u64, depth: u64) -> u32 {
     let lo = v3(1.0e30, 1.0e30, 1.0e30)
     let hi = v3(-1.0e30, -1.0e30, -1.0e30)
     let clo = lo
@@ -77,16 +77,26 @@ priv fn build_tri_node(mut tm: TriMesh, start: u64, end: u64) -> u32 {
             mid += 1
         }
     }
-    if mid == start || mid == end { mid = start + count / 2 }
+    mid = bounded_split(start,mid,end,depth)
     tm.nodes.push(TriNode { lo, hi, first: 0u32, count: 0u32 })
-    let _ = build_tri_node(mut tm, start, mid)
-    let right = build_tri_node(mut tm, mid, end)
+    let _ = build_tri_node(mut tm, start, mid,depth+1)
+    let right = build_tri_node(mut tm, mid, end,depth+1)
     tm.nodes[idx.to_u64()].first = right
     idx
 }
 
 /// Build a BVH-accelerated `TriMesh` from a `deluge.Mesh` (e.g. `parse_obj` or `extract_mesh`).
 pub fn TriMesh.from_mesh(m: deluge.Mesh, color: V3) -> TriMesh {
+    assert (try m.validate()).is_ok()
+    build_tri_mesh(m,color)
+}
+
+pub fn TriMesh.from_mesh_checked(m: deluge.Mesh, color: V3) -> TriMesh fails { deluge.Error } {
+    m.validate()?
+    build_tri_mesh(m,color)
+}
+
+priv fn build_tri_mesh(m: deluge.Mesh, color: V3) -> TriMesh {
     let tm = TriMesh {
         positions: m.positions.clone(),
         normals: m.normals.clone(),
@@ -98,11 +108,56 @@ pub fn TriMesh.from_mesh(m: deluge.Mesh, color: V3) -> TriMesh {
     tm.order = Vec.with_capacity<u32>(nt)
     for i in 0..nt { tm.order.push(i.to_u32()) }
     tm.nodes = Vec.with_capacity<TriNode>(2 * nt)
-    let _ = build_tri_node(mut tm, 0, nt)
+    let _ = build_tri_node(mut tm, 0, nt,0)
     tm
 }
 
-/// Zero-alloc BVH ray-triangle intersection (Möller–Trumbore) with smooth normal shading.
+// Woop, Benthin and Wald (2013). Project along the dominant direction
+// of the ray, so adjacent triangles evaluate a shared edge with the same
+// two products in reverse order. Use f64 for the edge tests at all scales.
+priv struct ShearRay {
+    x: u64
+    y: u64
+    z: u64
+    sx: f64
+    sy: f64
+    sz: f64
+    origin: [f64;3]
+}
+
+priv fn shear_ray(r: Ray) -> ShearRay {
+    let d = [r.direction.x.to_f64(),r.direction.y.to_f64(),r.direction.z.to_f64()]
+    let z = 0u64
+    if std.f64.abs(d[1]) > std.f64.abs(d[z]) { z = 1 }
+    if std.f64.abs(d[2]) > std.f64.abs(d[z]) { z = 2 }
+    let x = (z+1)%3
+    let y = (z+2)%3
+    let scale = if d[z] == 0.0 { 0.0f64 } else { 1.0/d[z] }
+    ShearRay { x,y,z,sx:d[x]*scale,sy:d[y]*scale,sz:scale,
+               origin:[r.origin.x.to_f64(),r.origin.y.to_f64(),r.origin.z.to_f64()] }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shear_vertex(r: ShearRay, p: [f32], i: u64) -> [f64;3] {
+    let z = p[i+r.z].to_f64()-r.origin[r.z]
+    [p[i+r.x].to_f64()-r.origin[r.x]-r.sx*z,
+     p[i+r.y].to_f64()-r.origin[r.y]-r.sy*z,z*r.sz]
+}
+
+priv fn face_normal(pos: [f32], a: u64, b: u64, c: u64) -> V3 {
+    let n = [0.0f64;3]
+    for k in 0..3u64 {
+        let x = (k+1)%3; let y = (k+2)%3
+        let u = pos[a+x].to_f64(); let v = pos[a+y].to_f64()
+        n[k] = (pos[b+x].to_f64()-u)*(pos[c+y].to_f64()-v)-(pos[b+y].to_f64()-v)*(pos[c+x].to_f64()-u)
+    }
+    let len = std.f64.sqrt(n[0]*n[0]+n[1]*n[1]+n[2]*n[2])
+    if len == 0.0 { return ZERO }
+    v3((n[0]/len).to_f32(),(n[1]/len).to_f32(),(n[2]/len).to_f32())
+}
+
+/// Zero-allocation BVH ray-triangle traversal with smooth normal shading.
 @overflow(wrap)
 pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
     let result = Background { t: limit }
@@ -111,7 +166,8 @@ pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
     let sp = 1u64
     let best_t = limit
     let best_n = ZERO
-    let hit_any = false
+    let best_id = 0u64
+    let sr = shear_ray(r)
     let pos = tm.positions.view_of()
     let norm = tm.normals.view_of()
     let idx = tm.indices.view_of()
@@ -120,7 +176,7 @@ pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
         let ni = stack[sp].to_u64()
         let node = tm.nodes[ni]
         let (a, b) = r.interval(node.lo, node.hi)
-        if b < 0.00001 || a >= best_t || a > b { continue }
+        if b < 0.00001 || a > best_t || a > b { continue }
         if node.count > 0 {
             let start = node.first.to_u64()
             for k in start..start + node.count.to_u64() {
@@ -128,32 +184,33 @@ pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
                 let i0 = idx[3 * ti].to_u64() * 3
                 let i1 = idx[3 * ti + 1].to_u64() * 3
                 let i2 = idx[3 * ti + 2].to_u64() * 3
-                let v0 = v3(pos[i0], pos[i0 + 1], pos[i0 + 2])
-                let e1 = v3(pos[i1] - v0.x, pos[i1 + 1] - v0.y, pos[i1 + 2] - v0.z)
-                let e2 = v3(pos[i2] - v0.x, pos[i2 + 1] - v0.y, pos[i2 + 2] - v0.z)
-                let pvec = r.direction.cross(e2)
-                let det = e1.dot(pvec)
-                if std.f32.abs(det) < 1.0e-8 { continue }
-                let inv = 1.0 / det
-                let tvec = r.origin.sub(v0)
-                let u = tvec.dot(pvec) * inv
-                if u < 0.0 || u > 1.0 { continue }
-                let qvec = tvec.cross(e1)
-                let v = r.direction.dot(qvec) * inv
-                if v < 0.0 || u + v > 1.0 { continue }
-                let dist = e2.dot(qvec) * inv
-                if dist > 0.00005 && dist < best_t {
-                    best_t = dist
-                    hit_any = true
-                    let w = 1.0 - u - v
-                    if i2 + 2 < norm.len() {
-                        best_n = v3(
-                            w * norm[i0] + u * norm[i1] + v * norm[i2],
-                            w * norm[i0 + 1] + u * norm[i1 + 1] + v * norm[i2 + 1],
-                            w * norm[i0 + 2] + u * norm[i1 + 2] + v * norm[i2 + 2],
-                        ).unit()
-                    } else {
-                        best_n = e1.cross(e2).unit()
+                let v0 = shear_vertex(sr,pos,i0)
+                let v1 = shear_vertex(sr,pos,i1)
+                let v2 = shear_vertex(sr,pos,i2)
+                let e0 = v1[0]*v2[1]-v1[1]*v2[0]
+                let e1 = v2[0]*v0[1]-v2[1]*v0[0]
+                let e2 = v0[0]*v1[1]-v0[1]*v1[0]
+                if (e0 < 0.0 || e1 < 0.0 || e2 < 0.0) && (e0 > 0.0 || e1 > 0.0 || e2 > 0.0) { continue }
+                let det = e0+e1+e2
+                if det == 0.0 { continue }
+                let dist = ((e0*v0[2]+e1*v1[2]+e2*v2[2])/det).to_f32()
+                if !nearer(dist,ti+1,best_t,best_id) { continue }
+                best_t = dist
+                best_id = ti+1
+                best_n = face_normal(pos,i0,i1,i2)
+                if norm.len() == pos.len() {
+                    let w = (e0/det).to_f32()
+                    let u = (e1/det).to_f32()
+                    let v = (e2/det).to_f32()
+                    let shading = v3(
+                        w*norm[i0]+u*norm[i1]+v*norm[i2],
+                        w*norm[i0+1]+u*norm[i1+1]+v*norm[i2+1],
+                        w*norm[i0+2]+u*norm[i1+2]+v*norm[i2+2],
+                    ).unit()
+                    // Smooth normals cannot change which side of a dielectric
+                    // was hit, even at a grazing angle or a normal seam.
+                    if shading.dot(best_n) > 0.0 && shading.dot(r.direction)*best_n.dot(r.direction) > 0.0 {
+                        best_n = shading
                     }
                 }
             }
@@ -164,23 +221,23 @@ pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
             let rnode = tm.nodes[right.to_u64()]
             let (la, lb) = r.interval(lnode.lo, lnode.hi)
             let (ra, rb) = r.interval(rnode.lo, rnode.hi)
-            let hit_l = lb >= 0.00001 && la < best_t && la <= lb
-            let hit_r = rb >= 0.00001 && ra < best_t && ra <= rb
+            let hit_l = lb >= 0.00001 && la <= best_t && la <= lb
+            let hit_r = rb >= 0.00001 && ra <= best_t && ra <= rb
             if hit_l && hit_r {
                 if la <= ra {
-                    if sp + 2 <= 64 { stack[sp] = right; stack[sp + 1] = left; sp += 2 }
+                    stack[sp] = right; stack[sp + 1] = left; sp += 2
                 } else {
-                    if sp + 2 <= 64 { stack[sp] = left; stack[sp + 1] = right; sp += 2 }
+                    stack[sp] = left; stack[sp + 1] = right; sp += 2
                 }
             } else if hit_l {
-                if sp < 64 { stack[sp] = left; sp += 1 }
+                stack[sp] = left; sp += 1
             } else if hit_r {
-                if sp < 64 { stack[sp] = right; sp += 1 }
+                stack[sp] = right; sp += 1
             }
         }
     }
-    if !hit_any { return result }
+    if best_id == 0 { return result }
     let diffuse = tm.ambient + 0.82 * saturate(best_n.dot(tm.key))
     let c = if tm.transmission > 0.0 { tm.color } else { tm.color.scale(diffuse) }
-    Background { t: best_t, id: 1, color: c, reflectivity: tm.reflection, transmission: tm.transmission, ior: tm.ior, normal: best_n }
+    Background { t: best_t, id: 1, color: c, albedo: tm.color, reflectivity: tm.reflection, transmission: tm.transmission, ior: tm.ior, normal: best_n }
 }

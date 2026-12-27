@@ -33,10 +33,16 @@ priv fn extent(d: deluge.Droplet,pr: Projection,ex: Exposure) -> Rectangle {
     let v = std.f32.sqrt(p.vx*p.vx+p.vy*p.vy+p.vz*p.vz)
     let reach = d.radius+v*ex.shutter*0.5
     let zero = Rectangle { left:0,top:0,right:0,bottom:0 }
-    if t <= 0.00001 { return zero }
+    if t+reach <= 0.000001 { return zero }
+    // No finite projection bound exists when the swept sphere spans
+    // the eye plane. The per-sample sphere test still rejects misses.
+    if t <= reach+0.00001 {
+        return Rectangle { left:0, top:0, right:1+(ex.width-1)/TILE, bottom:1+(ex.height-1)/TILE }
+    }
     let (u,w) = project(lens,p.x,p.y,p.z)
     let distance = std.num.max(t-reach,0.00001f32)
-    let defocus = ex.aperture_radius*std.f32.abs(1.0/distance-1.0/ex.focus)
+    let defocus = ex.aperture_radius*std.num.max(std.f32.abs(1.0/distance-1.0/ex.focus),
+        std.f32.abs(1.0/(t+reach)-1.0/ex.focus))
     let sx = ex.width.to_f32()/pr.frame_width
     let sy = ex.height.to_f32()/pr.frame_height
     let rx = lens.focal*(reach*(1.0+std.f32.abs(relative.dot(lens.right))/t)/distance+defocus)

@@ -64,3 +64,70 @@ test "coating affects only the marked part of its wall" {
     assert p.tint(v3(1.0,0.5,0.7),ONE).min() == 1.0
     assert p.tint(v3(0.0,0.5,0.5),ONE).min() == 1.0
 }
+
+priv fn test_foam(x: f32, y: f32) -> deluge.WhitewaterParticle {
+    deluge.WhitewaterParticle { x,y,z:0.0,vx:0.0,vy:0.0,vz:0.0,radius:0.1,life:1.0,max_life:1.0,kind:.Foam }
+}
+
+test "whitewater integrates clipped sphere chords across bins and attenuates submerged bubbles" {
+    // Second centre is just over a cell boundary, the ray is just under it.
+    let particles = [test_foam(0.0,0.0),test_foam(0.92,1.0)]
+    let fi = build_foam_index(particles,1.0)
+    let r = ray(v3(0.89,0.0,0.0),v3(0.0,1.0,0.0))
+    let (light,full) = trace_foam(fi,particles,r,0.0,2.0,ONE,Irradiance {},ONE,ZERO,ZERO)
+    let expected = std.f32.exp(-1.85*std.f32.sqrt(1.0-0.3*0.3))
+    assert std.f32.abs(full-expected) < 0.00001
+    assert std.f32.abs(light.x+full-1.0) < 0.00001
+    let (_,left) = trace_foam(fi,particles,r,0.0,1.0,ONE,Irradiance {},ONE,ZERO,ZERO)
+    let (_,right) = trace_foam(fi,particles,r,1.0,2.0,ONE,Irradiance {},ONE,ZERO,ZERO)
+    assert std.f32.abs(left-right) < 0.00001 && std.f32.abs(full-left*right) < 0.00001
+    let (dim,_) = trace_foam(fi,particles,r,0.0,2.0,ONE,Irradiance {},ONE,ONE.scale(10.0),ZERO)
+    assert dim.max() < 0.001
+}
+
+test "a perfect mirror sees the sky and a clear dielectric conserves uniform radiance" {
+    let scene = packet_scene()
+    let mirror = block(deluge.bounds(4.0,0.0,0.0,1.0,0.2,1.0),ZERO)
+    mirror.reflection = 1.0
+    scene.objects.push(mirror)
+    let view = View { volume:unit_sphere(),scene,liquid:Liquid { ior:1.5,roughness:0.0 } }
+    let state = 15u64
+    let r = ray(v3(4.0,-3.0,0.0),v3(0.0,1.0,0.0))
+    let seen = radiance(view,r,.None,mut state,SolidColour {})
+    assert seen.sub(view.scene.sky).dot(seen.sub(view.scene.sky)) < 1.0e-10
+    let clear = radiance(view,ray(v3(0.0,-3.0,0.0),r.direction),.None,mut state,SolidColour {})
+    assert clear.sub(view.scene.sky).dot(clear.sub(view.scene.sky)) < 1.0e-10
+    let (spec,ct) = fresnel(0.0,1.0)
+    assert spec == 0.0 && ct == 0.0
+}
+
+test "thin transparent panes have two interfaces and cannot illuminate an unlit room" {
+    let scene = packet_scene()
+    let pane = block(deluge.bounds(4.0,0.0,0.0,1.0,0.0001,1.0),ONE)
+    pane.transmission = 0.5
+    pane.ior = 1.0
+    scene.objects.push(pane)
+    let view = View { volume:unit_sphere(),scene,liquid:Liquid.water() }
+    let state = 15u64
+    let r = ray(v3(4.0,-3.0,0.0),v3(0.0,1.0,0.0))
+    let seen = radiance(view,r,.None,mut state,SolidColour {})
+    assert std.f32.abs(seen.x/view.scene.sky.x-0.25) < 0.00001
+    view.scene.sky = ZERO
+    view.scene.objects[0].ior = 1.5
+    let dark = radiance(view,r,.None,mut state,SolidColour {})
+    assert dark.max() == 0.0
+}
+
+test "directional irradiance integrates diagonal cell lengths through corner ties" {
+    let f = deluge.Field { nx:12,ny:12,nz:12,plane:144,x0:0.0,y0:0.0,z0:0.0,dx:0.05,iso:0.45,
+        density:Vec.filled<f32>(1728,1.0),support:[] }
+    for direction in [ONE,ONE.scale(-1.0),v3(-3.0,4.0,0.0),v3(0.0,0.0,1.0)] {
+        let d = direction.unit()
+        let light = Irradiance.from_directions(f,0.0,3.0,[(direction,1.0f32)])
+        let reach = 0.25/std.num.max(d.max(),-d.min())
+        let pos = v3(if d.x > 0.0 { 0.325f32 } else { 0.225f32 },
+                     if d.y > 0.0 { 0.325f32 } else { 0.225f32 },
+                     if d.z > 0.0 { 0.325f32 } else { 0.225f32 })
+        assert std.f32.abs(illumination(light,pos)-std.f32.exp(-3.0*reach)) < 0.00001
+    }
+}
