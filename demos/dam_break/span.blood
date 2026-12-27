@@ -39,52 +39,130 @@ priv fn span_sample(s: deluge.Solver,n: u64) -> SpanSample {
     SpanSample { median:middle.to_f64(),rms:std.f64.sqrt(square/16.0),worst }
 }
 
-priv fn span_study(only: u64) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("mode,cells,markers,tip3,tip411,H1,H2,fall,median3,median411,peak_rms_fraction,peak_box_fraction\n")?
+priv fn span_case(cells: u64,affine: bool,seed: Option<u64>) -> [f64;9] needs { std.tasks.Tasks } {
+    let sim = seeded_column(cells,affine,0.98,true,cells,seed)
+    let count = 16*cells*cells*cells
+    let vol = sim.volume()
+    let tip = Vec.filled<f64>(121,0.0)
+    let median = Vec.filled<f64>(121,0.0)
+    let h = Vec.filled<f64>(121,0.0)
+    let rms = 0.0f64
+    let worst = 0.0f64
+    for frame in 0..121u64 {
+        let end = (frame.to_f64()/40.0)*std.f64.sqrt(BASE.to_f64()/9.81)
+        sample_until(mut sim,end,true)
+        assert sim.particles.len() == count && sim.volume() == vol
+        let m = measure(sim,BASE)
+        let part = span_sample(sim,cells)
+        if frame == 0 { assert part.worst == 0.0 }
+        if frame <= 80 {
+            rms = std.num.max(rms,part.rms)
+            worst = std.num.max(worst,part.worst)
+        }
+        assert part.median <= m.z.to_f64()
+        tip[frame] = m.z.to_f64()
+        median[frame] = part.median
+        h[frame] = m.column.to_f64()
+    }
+    let a = arrival(tip,1.44)
+    let b = arrival(median,1.44)
+    [arrival(tip,3.0)-a,arrival(tip,4.11)-a,h[40],h[80],h[40]-h[80],
+     arrival(median,3.0)-b,arrival(median,4.11)-b,rms,worst]
+}
+
+priv fn within_bands(values: [f64;9]) -> bool {
+    for i in 0..5u64 {
+        if !(std.f64.abs(values[i]/REFERENCE[i]-1.0) <= BANDS[i]) { return false }
+    }
+    true
+}
+
+priv fn span_study(only: u64,ensemble: bool) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let labels = ["tip3","tip411","H1","H2","fall","median3","median411","peak_rms_fraction","peak_box_fraction"]
+    let header = "mode,cells,markers"
+    for label in labels { header.push(","); header.push(label) }
+    if ensemble {
+        header.push(",seed,within_bands")
+        std.sys.Stdio.write_err_bytes("mode,cells,metric,count,min,mean,max,sample_sd\n")?
+    }
+    std.sys.Stdio.write_out("$header\n")?
     for cells in [12u64,24,48] {
         if only != 0 && only != cells { continue }
         for affine in [true,false] {
-            let sim = column(cells,affine,0.98,true,cells)
-            let count = 16*cells*cells*cells
-            let vol = sim.volume()
-            let tip = Vec.filled<f64>(121,0.0)
-            let median = Vec.filled<f64>(121,0.0)
-            let h = Vec.filled<f64>(121,0.0)
-            let rms = 0.0f64
-            let worst = 0.0f64
-            for frame in 0..121u64 {
-                let end = (frame.to_f64()/40.0)*std.f64.sqrt(BASE.to_f64()/9.81)
-                sample_until(mut sim,end,true)
-                assert sim.particles.len() == count && sim.volume() == vol
-                let m = measure(sim,BASE)
-                let part = span_sample(sim,cells)
-                if frame == 0 { assert part.worst == 0.0 }
-                if frame <= 80 {
-                    rms = std.num.max(rms,part.rms)
-                    worst = std.num.max(worst,part.worst)
-                }
-                assert part.median <= m.z.to_f64()
-                tip[frame] = m.z.to_f64()
-                median[frame] = part.median
-                h[frame] = m.column.to_f64()
-            }
-            let a = arrival(tip,1.44)
-            let b = arrival(median,1.44)
-            let primary = [arrival(tip,3.0)-a,arrival(tip,4.11)-a,h[40],h[80],h[40]-h[80]]
             let mode = if affine { "APIC" } else { "FLIP" }
-            let line = "$mode,$cells,$count"
-            for v in primary {
-                line.push(",")
-                line.push(std.text.fmt_f64_fixed(v,6))
+            let count = 16*cells*cells*cells
+            let trials = if ensemble { 8u64 } else { 1u64 }
+            let series = Vec.with_capacity<[f64;9]>(trials)
+            for trial in 0..trials {
+                // Fixed in advance. The first run reproduces Options.water().
+                let seed = 42+104729*trial
+                let values = span_case(cells,affine,if ensemble { .Some(seed) } else { .None })
+                let line = "$mode,$cells,$count"
+                for v in values {
+                    line.push(",")
+                    line.push(std.text.fmt_f64_fixed(v,if ensemble { 10u64 } else { 6u64 }))
+                }
+                let pass = within_bands(values)
+                if ensemble { line.push(",$seed,$pass") }
+                std.sys.Stdio.write_out("$line\n")?
+                // An outlier is part of the sensitivity study. Only the
+                // single preset run is the acceptance gate.
+                if !ensemble { assert pass }
+                series.push(values)
             }
-            for v in [arrival(median,3.0)-b,arrival(median,4.11)-b,rms,worst] {
-                line.push(",")
-                line.push(std.text.fmt_f64_fixed(v,6))
+            if !ensemble { continue }
+            for k in 0..labels.len() {
+                let label = labels[k]
+                let row = "$mode,$cells,$label,$trials"
+                for v in summary_stats(series,k) {
+                    row.push(",")
+                    row.push(std.text.fmt_f64_fixed(v,10))
+                }
+                std.sys.Stdio.write_err_bytes("$row\n")?
             }
-            std.sys.Stdio.write_out("$line\n")?
-            for i in 0..5u64 { assert std.f64.abs(primary[i]/REFERENCE[i]-1.0) <= BANDS[i] }
         }
     }
+}
+
+// Report the observed spread. No assumption of independent experimental
+// samples is made, and the mean is never used as a pass criterion.
+priv fn summary_stats(rows: [[f64;9]],column: u64) -> [f64;4] {
+    assert rows.len() > 1 && column < 9
+    let low = rows[0][column]
+    let high = low
+    let total = 0.0f64
+    for row in rows {
+        let x = row[column]
+        assert std.f64.is_finite(x)
+        total += x
+        low = std.num.min(low,x)
+        high = std.num.max(high,x)
+    }
+    let mean = total/rows.len().to_f64()
+    let square = 0.0f64
+    for row in rows {
+        let d = row[column]-mean
+        square += d*d
+    }
+    [low,mean,high,std.f64.sqrt(square/(rows.len()-1).to_f64())]
+}
+
+test "seed study keeps preset geometry, varies displacements and reports the sample spread" {
+    let preset = column(12,false,0.98,true,12)
+    let first = seeded_column(12,false,0.98,true,12,.Some(42))
+    let next = seeded_column(12,false,0.98,true,12,.Some(104771))
+    let a = preset.particles.view_of()
+    let b = first.particles.view_of()
+    let c = next.particles.view_of()
+    assert a.x == b.x && a.y == b.y && a.z == b.z && b.x != c.x
+    assert first.volume() == next.volume() && first.particles.len() == next.particles.len()
+    let rows = [[2.0f64;9],[1.0f64;9],[3.0f64;9]]
+    let stats = summary_stats(rows,5)
+    assert stats[0] == 1.0 && stats[1] == 2.0 && stats[2] == 3.0 && stats[3] == 1.0
+    let exact = [1.320f64,2.140,0.806,0.500,0.306,0.0,0.0,0.0,0.0]
+    assert within_bands(exact)
+    exact[4] *= 1.051
+    assert !within_bands(exact)
 }
 
 test "square reservoir diagnostics resist one runaway marker and detect a local deficit" {
