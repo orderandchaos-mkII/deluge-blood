@@ -10,13 +10,24 @@ pub struct Coating {
     pub pixels: Vec<u8> = []
 }
 
+// Allow an empty atlas as the dry default. Both encoded dimensions are
+// u32, so the product below always fits even for manually provided maps.
+@inline(always)
+priv fn valid_atlas(c: Coating) -> bool {
+    if !(c.ppm > 0.0) || !std.f32.is_finite(c.ppm) || !std.f32.is_finite(c.base) { return false }
+    if c.width == 0 && c.height == 0 { return c.pixels.is_empty() }
+    c.width >= 2 && c.height >= 2 && c.width <= 4294967295 && c.height <= 4294967295 &&
+        c.width*c.height == c.pixels.len()
+}
+
 /// Bilinear interpolation with world coordinates on the unfolded wall.
 pub fn Coating.sample(c: Coating,u: f32,z: f32) -> f32 {
     let x = u*c.ppm
     let y = (z+c.base)*c.ppm
-    if x < 0.0 || y < 0.0 || x+1.0 >= c.width.to_f32() || y+1.0 >= c.height.to_f32() { return 0.0 }
+    if !(x >= 0.0 && y >= 0.0 && x < c.width.to_f32() && y < c.height.to_f32()) || !valid_atlas(c) { return 0.0 }
     let i = x.to_u64()
     let j = y.to_u64()
+    if i+1 >= c.width || j+1 >= c.height { return 0.0 }
     let dx = x-i.to_f32()
     let dy = y-j.to_f32()
     let p = i+c.width*j
@@ -24,6 +35,13 @@ pub fn Coating.sample(c: Coating,u: f32,z: f32) -> f32 {
     let a = (1.0-dx)*c.pixels[p].to_f32()+dx*c.pixels[p+1].to_f32()
     let b = (1.0-dx)*c.pixels[q].to_f32()+dx*c.pixels[q+1].to_f32()
     ((1.0-dy)*a+dy*b)/255.0
+}
+
+priv fn valid_spray_drop(d: Droplet) -> bool {
+    let p = d.body
+    d.radius > 0.0 && std.f32.is_finite(d.radius) &&
+        std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z) &&
+        std.f32.is_finite(p.vx) && std.f32.is_finite(p.vy) && std.f32.is_finite(p.vz)
 }
 
 pub struct WetFrame {
@@ -104,17 +122,17 @@ pub fn unpack_wet(data: [u8]) -> WetFrame fails { std.Malformed } {
     let base = scalar(data,28)
     let n = load32(data,32).to_u64()
     if n*36+36 >= end || width*height > 134217728 || width < 2 || height < 2 ||
-       ppm <= 0.0 || h <= 0.0 || !std.f32.is_finite(time+h+base+ppm) { fail std.Malformed { at:8 } }
+       ppm <= 0.0 || h <= 0.0 || !std.f32.is_finite(time) || !std.f32.is_finite(h) ||
+       !std.f32.is_finite(base) || !std.f32.is_finite(ppm) { fail std.Malformed { at:8 } }
     let drops = Vec.with_capacity<Droplet>(n)
     for i in 0..n {
         let p = 36+36*i
         let body = Particle { x:scalar(data,p),y:scalar(data,p+4),z:scalar(data,p+8),
             vx:scalar(data,p+12),vy:scalar(data,p+16),vz:scalar(data,p+20) }
         let radius = scalar(data,p+24)
-        if !(radius > 0.0) || !std.f32.is_finite(radius+body.x+body.y+body.z+body.vx+body.vy+body.vz) {
-            fail std.Malformed { at:p }
-        }
-        drops.push(Droplet { body,radius,id:std.bytes.load_u64_le(data,p+28) })
+        let drop = Droplet { body,radius,id:std.bytes.load_u64_le(data,p+28) }
+        if !valid_spray_drop(drop) { fail std.Malformed { at:p } }
+        drops.push(drop)
     }
     let start = 36+n*36
     let total = width*height

@@ -47,3 +47,72 @@ test "fractional wall density respects both limits and rejects an atlas change" 
     let invalid = try a.blend(b,0.5)
     assert invalid.is_err()
 }
+
+test "cache interpolation returns exact endpoints at an origin crossing" {
+    let a = Frame { h:0.02,number:3,time:0.1,xyz:[0.75,0.4,0.3,-0.75,0.6,0.1] }
+    let b = Frame { h:0.02,number:4,time:0.2,xyz:[-0.00000001,0.8,0.7,0.00000001,0.3,0.2,0.1,0.3,0.9] }
+    let end = sample_frame(a,b,1.0,.Y(0.0))?
+    assert end.number == b.number && end.time == b.time && end.xyz.len() == b.xyz.len()
+    for i in 0..b.xyz.len() { assert end.xyz[i] == b.xyz[i] }
+    let src = [falling(1,0.7),falling(3,0.6)]
+    let dst = [falling(1,0.00000001),falling(2,0.5)]
+    let drops = sample_spray(src,dst,0.1,1.0)?
+    assert drops.len() == 2 && drops[0].body.y == dst[0].body.y
+    assert drops[1].id == 2 && drops[1].radius == dst[1].radius
+}
+
+test "cache interpolation rejects unusable time, spacing, births and spray" {
+    let inf = std.f32.from_bits(0x7f800000)
+    let nan = std.f32.from_bits(0x7fc00000)
+    let a = Frame { h:0.02,number:6,time:1.0,xyz:[] }
+    let b = Frame { h:0.02,number:7,time:1.1,xyz:[0.3,0.5,0.2] }
+    assert (try sample_frame(a,b,0.75,.X(nan))).is_err()
+    b.time = inf
+    assert (try sample_frame(a,b,0.75,.Recorded)).is_err()
+    b.time = 1.1
+    a.h = 0.0
+    b.h = 0.0
+    assert (try sample_frame(a,b,0.75,.Recorded)).is_err()
+    let drop = falling(1,0.4)
+    assert (try sample_spray([drop],[],inf,0.4)).is_err()
+    drop.radius = -0.01
+    assert (try sample_spray([drop],[],0.2,0.4)).is_err()
+    drop.radius = 0.01
+    drop.body.vy = inf
+    assert (try sample_spray([],[drop],0.2,0.4)).is_err()
+}
+
+test "cache interpolation keeps finite extreme coordinates and rejects overflow on drift" {
+    let extreme = std.f32.from_bits(0x7f7fffff)
+    let a = Frame { h:0.1,number:5,time:0.5,xyz:[extreme,0.2,0.1,0.2,0.1,extreme] }
+    let b = Frame { h:0.1,number:6,time:1.0,xyz:[-extreme,0.3,0.2,0.3,0.2,-extreme] }
+    let c = sample_frame(a,b,0.5,.Recorded)?
+    assert c.xyz[0] == 0.0 && c.xyz[5] == 0.0
+    b.xyz[4] = std.f32.from_bits(0x7fc00000)
+    assert (try sample_frame(a,b,0.5,.Recorded)).is_err()
+    let d = falling(7,extreme)
+    d.body.vy = extreme
+    assert (try sample_spray([d],[],1.0,0.75)).is_err()
+}
+
+test "coating interpolation validates atlas dimensions and the empty default" {
+    let dry = Coating {}
+    dry.blend(Coating {},0.5)?
+    assert dry.sample(0.0,0.0) == 0.0
+    let small = Coating { width:2,height:2,pixels:[0,1,2] }
+    let other = Coating { width:2,height:2,pixels:[255,3,4] }
+    assert (try small.blend(other,0.5)).is_err()
+    assert small.pixels[0] == 0 && small.sample(0.25,0.25) == 0.0
+    small.pixels.push(3)
+    other.pixels.push(5)
+    assert small.sample(std.f32.from_bits(0x7fc00000),0.25) == 0.0
+    small.ppm = 0.0
+    other.ppm = 0.0
+    assert (try small.blend(other,0.25)).is_err()
+    small.width = 18446744073709551615
+    other.width = small.width
+    small.ppm = 1.0
+    other.ppm = 1.0
+    assert (try small.blend(other,0.25)).is_err()
+    assert small.sample(0.0,0.0) == 0.0
+}
