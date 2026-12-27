@@ -53,7 +53,7 @@ pub const MIN_COVER: f32 = 0.012
 
 /// Locate the first coherent strike. Testing an area instead of a single
 /// extremal marker excludes disconnected beads and the low floor wave.
-pub fn calibrate(folder: str,frames: u64,k: f32) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+pub fn measure_cue(folder: str,frames: u64,k: f32) -> f32 needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
     if frames < 2 || frames > 216 || !(k >= 1.0 && k <= 8.0) { fail std.Malformed { at:2 } }
     let previous = read_frame(folder,1)?
     let cue = 0.0f32
@@ -77,6 +77,22 @@ pub fn calibrate(folder: str,frames: u64,k: f32) needs { std.sys.Fs,std.sys.Stdi
         previous = now
     }
     std.sys.Fs.write_atomic("$folder/guard.csv",report)?
+    cue
+}
+
+// A coarse simulation can reach the guard later. Keep at least the original
+// 176 states, include both interpolation endpoints and bound disk use.
+pub fn capture_length(cue: f32) -> u64 {
+    if cue == 0.0 { return 216 }
+    let last = std.f32.ceil(sample_position(LENGTH-1,cue)).to_u64()
+    std.num.clamp(last,176u64,216u64)
+}
+
+pub fn calibrate(folder: str,frames: u64,k: f32) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    write_cue(folder,frames,measure_cue(folder,frames,k)?)?
+}
+
+pub fn write_cue(folder: str,frames: u64,cue: f32) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
     if cue == 0.0 || sample_position(LENGTH-1,cue) > frames.to_f32() {
         std.sys.Stdio.write_out("The take needs more simulated states to include the lens impact and the tail.\n")?
         fail std.Malformed { at:frames }

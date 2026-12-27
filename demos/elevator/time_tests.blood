@@ -13,6 +13,20 @@ test "screen timing samples the measured hit at exactly 21 seconds in a 24-secon
     }
 }
 
+test "screen timing keeps enough states for the full tail at coarse resolutions" {
+    assert capture_length(134.6919) == 176
+    assert capture_length(158.68506) == 183
+    assert capture_length(159.23877) == 184
+    assert capture_length(166.58789) == 192
+    assert capture_length(0.0) == 216
+    assert capture_length(210.0) == 216
+    for hit in 154u64..188u64 {
+        let last = sample_position(LENGTH-1,hit.to_f32())
+        let count = capture_length(hit.to_f32()).to_f32()
+        assert last <= count && last > count-1.0
+    }
+}
+
 test "the lens gate ignores the floor and picks up a sheet flush against the shield" {
     let frame = deluge.Frame { h:0.03,time:0.7,number:1,xyz:[] }
     for j in 0..14u64 {

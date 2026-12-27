@@ -22,7 +22,7 @@ pub fn read_angle(folder: str,index: u64) -> f32 needs { std.sys.Fs } fails { st
     angle
 }
 
-priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+priv fn bake(dest: str, mm: u64, frames: u64, detail: f32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
     if mm < 12 || mm > 120 || frames == 0 || frames > 216 { fail std.Malformed { at:2 } }
     std.sys.Fs.make_dir_all(dest)?
     let g = domain(mm.to_f32()/1000.0)
@@ -45,6 +45,8 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
     let total = std.time.Timer.start()
     let report = Vec.new<u8>()
     report.push_str("frame,time_s,markers,volume_m3,water_cells,substeps,speed_m_s,cg_max,final_rms_max,frame_ms,chair_rad,chair_rad_s,angular_impulse_Nms\n")
+    let stop = frames
+    let cue = 0.0f32
     for frame in 1..=frames {
         let start = std.time.Timer.start()
         let momentum = 0.0f32
@@ -85,6 +87,15 @@ priv fn bake(dest: str, mm: u64, frames: u64) needs { std.tasks.Tasks, std.sys.F
         report.push_str(line)
         std.sys.Stdio.write_out(line)?
         std.sys.Fs.write_atomic("$dest/measurements.csv",report)?
+        if detail > 0.0 && frame == 176 {
+            cue = measure_cue(dest,frame,detail)?
+            stop = capture_length(cue)
+        }
+        if frame == stop { break }
+    }
+    if detail > 0.0 {
+        if cue == 0.0 { cue = measure_cue(dest,stop,detail)? }
+        write_cue(dest,stop,cue)?
     }
     std.sys.Stdio.write_out("Finished ${sim.tick} substeps in ${total.elapsed_ms()} ms\n")?
 }
@@ -109,12 +120,18 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fa
     }
     if a.len() == 4 && a[0] == "coat" {
         coat(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?)?
+    } else if a.len() == 4 && a[0] == "capture" {
+        let k = std.num.parse_f32(a[3])?
+        if !(k >= 1.0 && k <= 8.0) { fail std.Malformed { at:3 } }
+        provide { std.tasks.PoolTasks } {
+            bake(a[1],std.num.parse_u64(a[2])?,216,k)?
+        }
     } else if a.len() == 4 && a[0] == "simulate" {
         provide { std.tasks.PoolTasks } {
-            bake(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?)?
+            bake(a[1],std.num.parse_u64(a[2])?,std.num.parse_u64(a[3])?,0.0)?
         }
     } else {
-        std.sys.Stdio.write_out("Deluge  /  elevator\nsimulate DIRECTORY CELL_MM FRAMES\ncoat DIRECTORY FRAMES PIXELS_PER_METRE\ncue DIRECTORY FRAMES VOXELS\nlook|walls DIRECTORY SAMPLE OUT.png WIDTH SAMPLES VOXELS\nsequence DIRECTORY OUTPUT BEGIN END WIDTH SAMPLES VOXELS\n")?
+        std.sys.Stdio.write_out("Deluge  /  elevator\ncapture DIRECTORY CELL_MM VOXELS\nsimulate DIRECTORY CELL_MM FRAMES\ncoat DIRECTORY FRAMES PIXELS_PER_METRE\ncue DIRECTORY FRAMES VOXELS\nlook|walls DIRECTORY SAMPLE OUT.png WIDTH SAMPLES VOXELS\nsequence DIRECTORY OUTPUT BEGIN END WIDTH SAMPLES VOXELS\n")?
         if !a.is_empty() { fail std.Malformed { at:0 } }
     }
 }

@@ -53,14 +53,14 @@ if [ ! -s demos/elevator/reference/01.png ]; then
 fi
 tools/blood build elevator.main --opt 3 -o "$bin"
 built=$(date +%s)
-echo 'Simulating 176 samples at 192 Hz'
-"$bin" simulate "$cache" "$cell" 176 > "$take/solve.log"
+echo 'Simulating at 192 Hz and measuring lens contact'
+"$bin" capture "$cache" "$cell" "$detail" > "$take/solve.log" || { tail -2 "$take/solve.log" >&2; exit 1; }
+count=$(awk -F, 'END {print $1}' "$cache/measurements.csv")
 solved=$(date +%s)
-echo "Solve finished in $((solved-built)) s. Depositing spray and measuring contact."
-"$bin" coat "$cache" 176 "$ppm" > "$take/coat.log"
-"$bin" cue "$cache" 176 "$detail"
+echo "Captured $count samples in $((solved-built)) s. Depositing spray."
+"$bin" coat "$cache" "$count" "$ppm" > "$take/coat.log"
 coated=$(date +%s)
-echo "Calibration and deposition finished in $((coated-solved)) s. Tracing at width $width, $samples samples per pixel and 24 fps."
+echo "Deposition finished in $((coated-solved)) s. Tracing at width $width, $samples samples per pixel and 24 fps."
 for first in 36 96 156 216 276 336 396 456 516; do
     last=$((first+60))
     "$bin" sequence "$cache" "$frames" "$first" "$last" "$width" "$samples" "$detail" >> "$take/render.log"
@@ -70,7 +70,7 @@ rendered=$(date +%s)
 demos/elevator/assemble.sh "$take" "$audio"
 cp "$cache/measurements.csv" "$cache/deposition.csv" "$cache/guard.csv" "$cache/timeline.csv" "$cache/cue.txt" "$take/"
 end=$(date +%s)
-printf 'build_s,solve_s,coat_cue_s,render_s,encode_check_s,total_s\n%d,%d,%d,%d,%d,%d\n' \
+printf 'build_s,solve_cue_s,coat_s,render_s,encode_check_s,total_s\n%d,%d,%d,%d,%d,%d\n' \
     "$((built-start))" "$((solved-built))" "$((coated-solved))" "$((rendered-coated))" \
     "$((end-rendered))" "$((end-start))" > "$take/timing.csv"
 echo "Verified ${OUTPUT:-output/Deluge.mp4} in $((end-start)) s. Measurements in $take"
