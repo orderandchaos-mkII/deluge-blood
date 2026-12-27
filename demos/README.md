@@ -139,8 +139,8 @@ To rebuild the README layouts without rendering the scene, extract the [twelve r
 | Start | Study | What to watch |
 | --- | --- | --- |
 | 0:28 | Surface tension | The edge of the rising crown pulls into beads. |
-| 0:32 | Buoyancy | Pressure on the submerged faces lifts the crate and turns it. |
-| 0:36 | Viscosity | The red Carreau fluid thins under shear. The amber Bingham model resists small stresses. |
+| 0:32 | Buoyancy | Uneven pressure across the submerged faces lifts and turns the crate. |
+| 0:36 | Viscosity | The red Carreau fluid thins under shear. The amber model approximates a yield stress with a [capped Bingham law](../API.md#viscosity-and-shear). |
 | 0:40 | Two liquids | Blue has a density of 1,350 kg/m³ and gold 680 kg/m³. Both carry their own pigment. |
 | 0:44 | Whitewater | Spray returns to the surface as foam or plunges below as bubbles. |
 | 0:48 | Caustics | The moving surface focuses light onto the tiled floor. |

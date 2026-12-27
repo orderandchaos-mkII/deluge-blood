@@ -91,3 +91,81 @@ test "shear rate is objective and single registered phase viscosity drives strai
     assert !s.is_multiphase() && s.viscous_stats.iterations > 0
     assert s.viscous_stats.final_rms < s.viscous_stats.initial*0.002
 }
+
+test "rheology validates nonnegative Carreau viscosity at all shear rates" {
+    let bad = Rheology.Carreau { zero_nu:0.01,inf_nu:0.04,lambda:1.0,index:2.0 }
+    // For this choice nu = 0.04 - 0.03 sqrt(1+rate^2), negative at 2/s.
+    let s = spin_field(1.0)
+    s.config.rheology = bad
+    assert (try s.config.validate()) is .Err(Error { kind:.InvalidOptions })
+    assert (try s.step_checked(0.01)) is .Err(Error { kind:.InvalidOptions })
+    assert s.time == 0.0 && s.tick == 0
+    // Reversing the plateaux can give bounded thickening with an index below one.
+    let rising = Rheology.Carreau { zero_nu:0.01,inf_nu:0.04,lambda:1.0,index:0.5 }
+    s.config.rheology = rising
+    s.config.validate()?
+    assert std.f32.abs(rising.effective_nu(0.0,0.0)-0.01) < 0.0000001
+    assert std.f32.abs(rising.effective_nu(0.0,std.f32.sqrt(15.0))-0.025) < 0.0000001
+}
+
+test "rheology constant limits avoid cancellation and zero times overflow" {
+    let power = Rheology.PowerLaw { consistency:0.0,index:100.0,min_nu:0.01,max_nu:0.2 }
+    assert power.effective_nu(1.0,4.0) == 0.01
+    let equal = Rheology.Carreau { zero_nu:0.04,inf_nu:0.04,lambda:1.0,index:100.0 }
+    assert equal.effective_nu(1.0,16.0) == 0.04
+    let flat = Rheology.Carreau { zero_nu:1.0e-10,inf_nu:1.0,lambda:0.0,index:2.0 }
+    assert flat.effective_nu(1.0,16.0) == 1.0e-10
+}
+
+test "rheology gives the expected response and strain weights in shear and rotation" {
+    let power = Rheology.PowerLaw { consistency:0.1,index:0.5,min_nu:0.01,max_nu:0.2 }
+    let gel = Rheology.Carreau { zero_nu:0.5,inf_nu:0.1,lambda:std.f32.sqrt(15.0)*0.5,index:0.5 }
+    let paste = Rheology.Bingham { plastic_nu:0.012,yield_stress:1.25,max_nu:0.32 }
+    assert power.effective_nu(0.0,0.0) == 0.2
+    assert std.f32.abs(power.effective_nu(0.0,4.0)-0.05) < 0.0000001
+    assert power.effective_nu(0.0,400.0) == 0.01
+    assert std.f32.abs(paste.effective_nu(0.0,10.0)-0.1369875) < 0.0000001
+    for sign in [-1.0f32,1.0] {
+        for model in [gel,paste] {
+            let s = spin_field(sign)
+            s.config.rheology = model
+            let g = s.grid
+            let i = g.cell(0.0,0.5,0.5)
+            // dt/h² = 2, density ratio one. At 2/s the Carreau factor is
+            // 16^(-1/4) = 1/2 and the Bingham model is at its upper cap.
+            apply_viscosity_dt(mut s,0.0,2.0*g.h*g.h)
+            let nu = if model is .Bingham { 0.32f32 } else if sign > 0.0 { 0.30f32 } else { 0.50f32 }
+            assert std.f32.abs(s.strain.stress[i]-2.0*nu) < 0.000001
+            for term in s.strain.terms { assert term.weight >= 0.0 && std.f32.is_finite(term.weight) }
+        }
+    }
+}
+
+test "rheology recovers the Newtonian strain solve when viscosity is constant" {
+    let ref = spin_field(1.0)
+    let f = 3*ref.grid.cell(0.125,0.32,0.47)
+    ref.velocity[f] += 1.0
+    let dt = 0.015625f32
+    ref.config.viscosity = 0.125
+    apply_viscosity_dt(mut ref,0.5,dt)
+    assert ref.viscous_stats.iterations > 0 && ref.viscous_stats.final_rms < 0.000001
+    let models: [Rheology;3] = [
+        .PowerLaw { consistency:0.125,index:1.0,min_nu:0.01,max_nu:0.5 },
+        .Carreau { zero_nu:0.125,inf_nu:0.01,lambda:3.0,index:1.0 },
+        .Bingham { plastic_nu:0.125,yield_stress:0.0,max_nu:0.5 }
+    ]
+    for model in models {
+        let s = spin_field(1.0)
+        s.velocity[f] += 1.0
+        // A material law selects coupled strain even with the component
+        // default and a zero uniform coefficient. It supplies its own nu.
+        s.config.viscosity_model = .Component
+        s.config.rheology = model
+        s.config.validate()?
+        apply_viscosity_dt(mut s,0.0,dt)
+        assert s.viscous_stats.iterations > 0
+        for j in 0..s.velocity.len() {
+            assert std.f32.abs(s.velocity[j]-ref.velocity[j]) < 0.000001
+        }
+    }
+}

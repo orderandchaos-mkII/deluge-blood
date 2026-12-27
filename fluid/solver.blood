@@ -7,6 +7,9 @@ namespace deluge
 pub enum Advection { Euler, Midpoint }
 
 /// Constitutive model for the coupled strain viscosity solver.
+/// All viscosities are kinematic (m²/s). Bingham yield_stress is the
+/// physical yield stress divided by density (m²/s²). The finite max_nu
+/// approximates the unyielded region with a highly viscous liquid.
 @derive(Copy, std.Json)
 pub enum Rheology {
     Newtonian
@@ -15,16 +18,25 @@ pub enum Rheology {
     Bingham { plastic_nu: f32, yield_stress: f32, max_nu: f32 }
 }
 
+/// Evaluate a validated law at a nonnegative shear rate in inverse seconds.
+/// Only the Newtonian law uses base_nu. The other laws specify their own scale.
 pub fn Rheology.effective_nu(r: Rheology, base_nu: f32, gamma_dot: f32) -> f32 {
     match r {
         .Newtonian => base_nu,
         .PowerLaw { consistency, index, min_nu, max_nu } => {
+            // Avoid 0 * infinity when the exponent is large.
+            if consistency == 0.0 || min_nu == max_nu { return min_nu }
             let g = std.num.max(gamma_dot, 1.0e-4f32)
             cap(consistency * std.f32.pow(g, index - 1.0), min_nu, max_nu)
         },
         .Carreau { zero_nu, inf_nu, lambda, index } => {
+            if lambda == 0.0 || index == 1.0 || zero_nu == inf_nu { return zero_nu }
             let s = lambda * gamma_dot
-            inf_nu + (zero_nu - inf_nu) * std.f32.pow(1.0 + s * s, 0.5 * (index - 1.0))
+            let factor = std.f32.pow(1.0 + s * s, 0.5 * (index - 1.0))
+            // Interpolate from the smaller viscosity to preserve a tiny
+            // zero-shear value when the high-shear plateau is much larger.
+            if zero_nu < inf_nu { zero_nu + (inf_nu-zero_nu)*(1.0-factor) }
+            else { inf_nu + (zero_nu-inf_nu)*factor }
         },
         .Bingham { plastic_nu, yield_stress, max_nu } => {
             std.num.min(max_nu, plastic_nu + yield_stress / (gamma_dot + 1.0e-3))

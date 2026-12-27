@@ -36,13 +36,13 @@ note() {
 }
 
 note tension 01 'SURFACE TENSION' 'Surface tension pulls the thin rim into beads.'
-note rigid 02 'BUOYANCY' 'Pressure on each face lifts and turns the crate.'
-note rheology 03 'VISCOSITY' 'Red thins under shear. Amber resists small forces.'
+note rigid 02 'BUOYANCY' 'Uneven water pressure lifts and turns the crate.'
+note rheology 03 'VISCOSITY' 'Red thins under shear. Amber has a yield stress.'
 note multiphase 04 'TWO LIQUIDS' 'The blue liquid is nearly twice as dense as the gold.'
-note whitewater 05 'WHITEWATER' 'Spray falls back as foam or dives below as bubbles.'
+note whitewater 05 'WHITEWATER' 'Spray forms foam at the surface and bubbles below.'
 note caustics 06 'CAUSTICS' 'Ripples bend light and focus it onto the tiles.'
-note hdr 07 'DYNAMIC RANGE' 'Compare how four curves handle bright reflections.'
-note aov 08 'DENOISING' 'Depth and surface normals help the filter preserve edges.'
+note hdr 07 'DYNAMIC RANGE' 'Four tone curves map highlights to the screen.'
+note aov 08 'DENOISING' 'Depth and normals help the filter preserve edges.'
 
 for tag in 'Clamp' 'Reinhard' 'ACES fit' 'AgX' 'Normals' 'Depth' 'Raw' 'Filtered' 'Carreau' 'Bingham'; do
     mask "$tag" 300x78 "$(center "$label" "$tag" 43 '(h-text_h)/2')"

@@ -14,6 +14,7 @@ This minor release adds public Blood APIs and keeps the 1.0 entry points, unweig
 - Preserve exact cache endpoints, validate coating layouts and let a final partial group of markers produce spray.
 - Keep particle volume, phase, pigment and APIC state aligned through reseeding and compaction. Use volume for reconstruction and mass for momentum. Preserve contribution order in pooled deposition.
 - Improve variable viscosity, rigid-body pressure forces and rotation. Correct mesh occupancy, simple concave OBJ faces and shared isosurface vertices.
+- Reject Carreau coefficients that lead to negative viscosity. Preserve constant-viscosity limits of the power and Carreau laws and document the density scaling of Bingham yield stress.
 - Validate checkpoint contents before changing live state. Continue to read CKP1 and CKP2. Use the new CKP3 format only for weighted markers.
 
 ### Rendering

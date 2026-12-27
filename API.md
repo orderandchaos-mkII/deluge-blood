@@ -85,6 +85,18 @@ Read `sim.pressure[i]` for `i` in `sim.pressure_cells()`, converting each index 
 
 After an external particle permutation, apply it to each populated `particle_phase`, `particle_color` and `particle_weights` array and call `reset_affine()`. Library insertion and compaction keep the arrays aligned. APIC splitting evaluates the parent velocity field at opposite offsets. Merging averages each gradient by volume and can dissipate kinetic energy.
 
+### Viscosity and shear
+
+[`Rheology.effective_nu(base_nu, gamma_dot)`](fluid/solver.blood) returns kinematic viscosity in m²/s for a nonnegative shear rate in s⁻¹. The Newtonian case returns `base_nu`. Each other law supplies its own viscosity and selects the [coupled strain solver](fluid/strain.blood) even if `viscosity_model` is `.Component`. The solver estimates the rate from the incoming velocity and holds the resulting viscosity fixed for that linear solve.
+
+| Model | Parameter conventions |
+| --- | --- |
+| `.PowerLaw` | Set `consistency` to the uncapped kinematic viscosity at 1 s⁻¹. Rates below 0.0001 s⁻¹ use that floor. The result is clamped between `min_nu` and `max_nu`. |
+| `.Carreau` | `lambda` is a time in seconds. With `index` below one, viscosity moves from `zero_nu` toward `inf_nu`. An index of one or a zero time scale gives constant `zero_nu`. For a positive time scale, `validate()` rejects an index above one with `zero_nu < inf_nu`, which would eventually give negative viscosity. |
+| `.Bingham` | Divide physical yield stress in pascals by density in kg/m³ before setting `yield_stress` (m²/s²). The solver adds `yield_stress / (gamma_dot + 0.001)` to `plastic_nu` and caps the result at `max_nu`. Below yield, the material can still creep. |
+
+For example, 10 Pa at 1,000 kg/m³ gives `yield_stress:0.01`. When several phases use the same Bingham model they share this density-normalized coefficient. See the [constitutive checks](docs/AUDIT.md#viscous-decay) and [strain tests](fluid/strain_tests.blood).
+
 ## Core `optics` API
 
 Use `RenderSettings.new(quality, width, height)` with `.Preview`, `.Standard` or `.Final`. Presets are editable. `Exposure.validate()` checks the pixel count and sampling parameters. `View.validate()` checks projection, liquid and transport parameters. Checked exposure methods propagate `optics.Error`.

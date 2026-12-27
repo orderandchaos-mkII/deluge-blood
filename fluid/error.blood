@@ -211,6 +211,11 @@ pub fn Options.validate(opt: Options) fails { Error } {
                 std.f32.is_finite(zero_nu) && std.f32.is_finite(inf_nu) && std.f32.is_finite(lambda) && std.f32.is_finite(index)) {
                 fail Error { kind:.InvalidOptions, field:"rheology.Carreau", detail:"expected finite nonnegative viscosities and relaxation time, and a positive index" }
             }
+            // A negative coefficient times an unbounded power eventually
+            // makes the viscous matrix indefinite. A zero time scale is constant.
+            if zero_nu < inf_nu && lambda > 0.0 && index > 1.0 {
+                fail Error { kind:.InvalidOptions, field:"rheology.Carreau", detail:"this combination gives negative viscosity at high shear" }
+            }
         },
         .Bingham { plastic_nu,yield_stress,max_nu } => {
             if !(plastic_nu >= 0.0 && yield_stress >= 0.0 && max_nu >= plastic_nu &&

@@ -122,7 +122,7 @@ Run `blood pkg lock` and `blood run --release tank.main` in the new workspace. I
 | `ghost_surface` | `false` | Locate the liquid boundary from deposited marker volume |
 | `viscosity` | `0.0` | Uniform kinematic viscosity in m²/s |
 | `viscosity_model` | `.Component` | Independent velocity diffusion or `.Strain` for a coupled implicit solve |
-| `rheology` | `.Newtonian` | Non-Newtonian constitutive model (`.PowerLaw`, `.Carreau`, `.Bingham`) for `.Strain` |
+| `rheology` | `.Newtonian` | [Power law, Carreau and Bingham](API.md#viscosity-and-shear) automatically select the coupled strain solver |
 | `wall_friction` | `0.0` | Tangential stationary-wall penalty from free slip (0) to a fixed wall (1) during diffusion |
 | `vorticity` | `0.0` | Strength of the optional curl confinement force |
 | `compression` | `0.0` | Strength of the density correction in the pressure solve |
