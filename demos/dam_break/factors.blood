@@ -1,0 +1,83 @@
+// Factorial comparison. Hold density, viscosity, surface tension, tolerance,
+// restitution, transfer and the physical domain fixed within each block.
+namespace dam
+
+priv fn variant(cells: u64,affine: bool,jitter: bool,midpoint: bool,ghost: bool) -> deluge.Solver {
+    let config = control_options()
+    config.transfer = if affine { .Apic } else { .Flip { fraction:0.98 } }
+    if jitter { config.seeding = deluge.Options.water().seeding }
+    if midpoint { config.advection = .Midpoint }
+    config.ghost_surface = ghost
+    configured_column(cells,8,config)
+}
+
+priv fn factor_case(cells: u64,affine: bool,jitter: bool,midpoint: bool,ghost: bool) -> [f64;8] needs { std.tasks.Tasks } {
+    let sim = variant(cells,affine,jitter,midpoint,ghost)
+    let count = 128*cells*cells
+    let initial = sim.volume()
+    let tip = Vec.filled<f64>(121,0.0)
+    let h = Vec.filled<f64>(121,0.0)
+    let mass = 0.0f64
+    let energy = 0.0f64
+    let ticks = 0u64
+    for frame in 0..121u64 {
+        let end = (frame.to_f64()/40.0)*std.f64.sqrt(BASE.to_f64()/9.81)
+        sample_until(mut sim,end,true)
+        assert sim.particles.len() == count && sim.volume() == initial
+        let m = measure(sim,BASE)
+        assert std.f32.is_finite(m.energy) && m.energy > 0.0
+        tip[frame] = m.z.to_f64()
+        h[frame] = m.column.to_f64()
+        if frame == 80 {
+            mass = m.mass_depth.to_f64()
+            energy = m.energy.to_f64()
+            ticks = sim.tick
+        }
+    }
+    let anchor = arrival(tip,1.44)
+    [arrival(tip,3.0)-anchor,arrival(tip,4.11)-anchor,h[40],h[80],h[40]-h[80],mass,energy,ticks.to_f64()]
+}
+
+priv fn factors(cells: u64) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("mode,cells,jitter,midpoint,ghost,tip3,tip411,H1,H2,fall,H_mass2,energy2,steps2\n")?
+    for affine in [true,false] {
+        let mode = if affine { "APIC" } else { "FLIP" }
+        for jitter in [false,true] {
+            for midpoint in [false,true] {
+                for ghost in [false,true] {
+                    let values = factor_case(cells,affine,jitter,midpoint,ghost)
+                    let line = "$mode,$cells,$jitter,$midpoint,$ghost"
+                    for i in 0..7u64 {
+                        line.push(",")
+                        line.push(std.text.fmt_f64_fixed(values[i],10))
+                    }
+                    let ticks = values[7].to_u64()
+                    std.sys.Stdio.write_out("$line,$ticks\n")?
+                }
+            }
+        }
+    }
+}
+
+test "inviscid variants change just the selected numerical choices" {
+    for affine in [false,true] {
+        let original = column(12,affine,0.98,false,8)
+        let base = variant(12,affine,false,false,false)
+        assert base.save_checkpoint() == original.save_checkpoint()
+        let changed = variant(12,affine,true,true,true)
+        let water = column(12,affine,0.98,true,8)
+        let a = changed.particles.view_of()
+        let b = water.particles.view_of()
+        let c = base.particles.view_of()
+        assert a.x == b.x && a.y == b.y && a.z == b.z && a.x != c.x
+        assert base.volume() == changed.volume()
+        assert changed.config.viscosity == 0.0 && changed.config.surface_tension == 0.0
+        assert changed.config.preconditioner is .Mic
+        assert changed.config.advection is .Midpoint && changed.config.ghost_surface
+        assert base.config.advection is .Euler && !base.config.ghost_surface
+        assert changed.config.restitution == original.config.restitution
+        if affine { assert changed.config.transfer is .Apic }
+        else if changed.config.transfer is .Flip { fraction } { assert fraction == 0.98 }
+        else { assert false }
+    }
+}
