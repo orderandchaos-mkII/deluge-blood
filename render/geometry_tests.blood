@@ -101,3 +101,50 @@ test "spray tiles include droplets crossing the camera plane during exposure" {
     let r = ray(pr.lens.eye,pr.lens.forward)
     assert nearest_bead(index,drops,10,8,r,0.01).is_some()
 }
+
+test "a spray footprint exceeding four billion references is binned before u32 prefix sums" {
+    let pr = packet_scene().projection
+    let ex = Exposure { width:12000,height:3000,shutter:0.02 }
+    let p = deluge.Particle { x:0.0,y:-3.1,z:0.0,vy:20.0 }
+    // Each of 18,000 beads initially spans 1,000 by 250 tiles.
+    let drops = Vec.filled<deluge.Droplet>(18000,deluge.Droplet { body:p,radius:0.01,id:1 })
+    let index = SprayIndex {}
+    let rects = Vec.new<Rectangle>()
+    fill_spray_limit(mut index,mut rects,drops,pr,ex,72000)
+    assert index.indices.len() <= 72000 && index.level > 0
+    let r = pr.lens.pinhole(10.5,8.5)
+    let .Some(bead) = nearest_bead(index,drops,6000,1500,r,0.01) else { assert false
+        return }
+    assert std.f32.abs(bead.t-0.09) < 0.000001
+}
+
+test "coarse spray tiles preserve all hits on an odd frame and reset on reuse" {
+    let pr = packet_scene().projection
+    let ex = Exposure { width:83,height:67,shutter:0.04 }
+    let drops = Vec.new<deluge.Droplet>()
+    for i in 0..51u64 {
+        let c = deluge.Particle { x:-1.0+(i%17).to_f32()*0.125,y:-1.0,z:0.65-(i/17).to_f32()*0.65,vx:2.0 }
+        drops.push(deluge.Droplet { body:c,radius:0.099,id:i+1 })
+    }
+    let wide = SprayIndex {}
+    let scratch = Vec.new<Rectangle>()
+    let regular = spray_index(drops,pr,ex)
+    fill_spray_limit(mut wide,mut scratch,drops,pr,ex,52)
+    assert wide.level > 0 && regular.level == 0
+    let hits = 0u64
+    for y in 0..ex.height {
+        for x in 0..ex.width {
+            let r = pr.lens.pinhole((x.to_f32()+0.5)*21.0/83.0,(y.to_f32()+0.5)*17.0/67.0)
+            let a = nearest_bead(regular,drops,x,y,r,0.019)
+            let b = nearest_bead(wide,drops,x,y,r,0.019)
+            assert a.is_some() == b.is_some()
+            if a is .Some(first) && b is .Some(second) {
+                assert first.t == second.t && first.center.x == second.center.x
+                hits += 1
+            }
+        }
+    }
+    assert hits > 400
+    fill_spray(mut wide,mut scratch,drops,pr,ex)
+    assert wide.level == 0 && regular.indices == wide.indices && regular.offsets == wide.offsets
+}

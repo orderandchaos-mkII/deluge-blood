@@ -12,6 +12,9 @@ pub struct Volume {
     priv cslab: u64
     priv lo: V3
     priv hi: V3
+    priv indexed_shape: [u64; 3] = [0,0,0]
+    priv indexed_dx: f32 = 0.0
+    priv indexed_iso: f32 = 0.0
 }
 
 @derive(Copy)
@@ -34,6 +37,59 @@ priv fn mixed(d: [f32], i: u64, nx: u64, slab: u64, iso: f32) -> bool {
     return (d[i+1]>=iso) != s || (d[i+nx]>=iso) != s || (d[i+nx+1]>=iso) != s ||
            (d[i+slab]>=iso) != s || (d[i+slab+1]>=iso) != s ||
            (d[i+slab+nx]>=iso) != s || (d[i+slab+nx+1]>=iso) != s
+}
+
+// Bound the products before multiplying user-supplied strides. Support
+// contains one entry per source marker, not per voxel, and is not sampled.
+priv fn valid_field_layout(f: deluge.Field) -> bool {
+    let count = f.density.len()
+    if f.nx < 2 || f.ny < 2 || f.nz < 2 || f.nx > count/f.ny || f.plane != f.nx*f.ny ||
+       f.plane > count/f.nz || f.plane*f.nz != count { return false }
+    if !(f.dx > 0.0 && std.f32.is_finite(1.0/f.dx) && f.iso > 0.0 && std.f32.is_finite(f.iso)) { return false }
+    let a = v3(f.x0,f.y0,f.z0)
+    let b = a.mad(v3((f.nx-1).to_f32(),(f.ny-1).to_f32(),(f.nz-1).to_f32()),f.dx)
+    finite_rgb(a) && finite_rgb(b) && b.sub(a).min() > 0.0
+}
+
+priv fn valid_volume_index(v: Volume) -> bool {
+    let f = v.field
+    valid_field_layout(f) && f.dx == v.indexed_dx && f.iso == v.indexed_iso &&
+        f.nx == v.indexed_shape[0] && f.ny == v.indexed_shape[1] && f.nz == v.indexed_shape[2] &&
+        f.x0 == v.lo.x && f.y0 == v.lo.y && f.z0 == v.lo.z
+}
+
+priv fn check_field(f: deluge.Field) fails { Error } {
+    if !valid_field_layout(f) {
+        fail Error { kind:.InvalidView,field:"volume.field",detail:"expected valid extents, strides, density length and positive spacing and isovalue" }
+    }
+    for v in f.density {
+        if !std.f32.is_finite(v) {
+            fail Error { kind:.InvalidView,field:"volume.field.density",detail:"all samples must be finite" }
+        }
+    }
+}
+
+/// Validate an external scalar lattice before constructing the hierarchy.
+pub fn Volume.from_field(move field: deluge.Field) -> Volume fails { Error } {
+    check_field(field)?
+    Volume.new(field)
+}
+
+pub fn Volume.from_field_parallel(move field: deluge.Field) -> Volume needs { std.tasks.Tasks } fails { Error } {
+    check_field(field)?
+    Volume.new_parallel(field)
+}
+
+/// Call after changing density samples, the isovalue or the world lattice.
+/// Reuse the existing traversal buffers when their capacity suffices.
+pub fn Volume.rebuild(mut v: Volume) fails { Error } {
+    check_field(v.field)?
+    reindex(mut v)
+}
+
+pub fn Volume.rebuild_parallel(mut v: Volume) needs { std.tasks.Tasks } fails { Error } {
+    check_field(v.field)?
+    reindex_parallel(mut v)
 }
 
 /// A bit per potentially intersected voxel and one byte per 16³ macrocell.
@@ -75,6 +131,9 @@ priv fn reset_index(mut v: Volume) {
     let nz = v.field.nz
     assert nx >= 2 && ny >= 2 && nz >= 2 && v.field.plane == nx*ny
     assert v.field.density.len() == v.field.plane*nz && v.field.dx > 0.0 && v.field.iso > 0.0
+    v.indexed_shape = [nx,ny,nz]
+    v.indexed_dx = v.field.dx
+    v.indexed_iso = v.field.iso
     v.lrow = (nx+2)/4
     v.lslab = v.lrow*((ny+2)/4)
     v.crow = (nx+14)/16

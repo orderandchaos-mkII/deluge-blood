@@ -82,3 +82,53 @@ test "SIMD leaf masks match scalar classification for all tails" {
         }
     }
 }
+
+priv fn ramp_field() -> deluge.Field {
+    let d = Vec.filled<f32>(65*33*33,0.0)
+    for i in 0..d.len() { d[i] = (i%65).to_f32()*0.03125 }
+    deluge.Field { nx:65,ny:33,nz:33,plane:65*33,x0:0.0,y0:0.0,z0:0.0,dx:0.03125,iso:0.45,
+        density:d,support:[] }
+}
+
+test "external fields use checked layouts and reject nonfinite density before indexing" {
+    let inf = std.f32.from_bits(0x7f800000)
+    let nan = std.f32.from_bits(0x7fc00000)
+    for i in 0..8u64 {
+        let f = ramp_field()
+        if i == 0 { f.dx = 0.0 }
+        if i == 1 { f.z0 = inf }
+        if i == 2 { f.ny = 0xffff_ffff_ffff_ffffu64 }
+        if i == 3 { f.plane = 9 }
+        if i == 4 { f.density[223] = nan }
+        if i == 5 { f.iso = inf }
+        if i == 6 { f.dx = 1.0e38 }
+        if i == 7 { f.nx = 1 }
+        assert (try Volume.from_field(f)) is .Err(Error { kind:.InvalidView })
+    }
+}
+
+test "serial and pooled rebuilds find a moved interface and clear former cells" {
+    let v = Volume.from_field(ramp_field())?
+    let r = ray(v3(-1.0,0.5,0.5),v3(1.0,0.0,0.0))
+    let .Some(a) = v.intersect(r,0.0,4.0) else { assert false
+        return }
+    assert std.f32.abs(a.t-1.45) < 0.00001
+    v.field.iso = 1.37
+    assert !valid_volume_index(v)
+    v.rebuild()?
+    let .Some(b) = v.intersect(r,0.0,4.0) else { assert false
+        return }
+    assert valid_volume_index(v) && std.f32.abs(b.t-2.37) < 0.00001
+    provide { std.tasks.PoolTasks } {
+        let f = ramp_field()
+        f.iso = 1.37
+        let other = Volume.from_field_parallel(f)?
+        assert other.leaf == v.leaf && other.coarse == v.coarse
+        for d in mut v.field.density { d = 2.0-d }
+        v.rebuild_parallel()?
+        let .Some(c) = v.intersect(r,0.0,4.0) else { assert false
+            return }
+        assert !c.entering && std.f32.abs(c.t-1.63) < 0.00001
+        assert v.leaf != other.leaf && v.coarse != other.coarse
+    }
+}

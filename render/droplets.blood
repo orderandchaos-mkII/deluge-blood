@@ -14,6 +14,7 @@ priv struct Rectangle {
 
 priv struct SprayIndex {
     row: u64 = 0
+    level: u64 = 0
     offsets: Vec<u32> = []
     indices: Vec<u32> = []
 }
@@ -57,8 +58,8 @@ priv fn extent(d: deluge.Droplet,pr: Projection,ex: Exposure) -> Rectangle {
     if x1 < 0.0 || y1 < 0.0 || x0 >= width || y0 >= height { return zero }
     Rectangle { left:std.num.max(x0,0.0f32).to_u64()/TILE,
         top:std.num.max(y0,0.0f32).to_u64()/TILE,
-        right:1+std.num.min(x1,width-1.0).to_u64()/TILE,
-        bottom:1+std.num.min(y1,height-1.0).to_u64()/TILE }
+        right:1+std.num.min(std.num.min(x1,width).to_u64(),ex.width-1)/TILE,
+        bottom:1+std.num.min(std.num.min(y1,height).to_u64(),ex.height-1)/TILE }
 }
 
 priv fn spray_index(drops: [deluge.Droplet],pr: Projection,ex: Exposure) -> SprayIndex {
@@ -69,17 +70,46 @@ priv fn spray_index(drops: [deluge.Droplet],pr: Projection,ex: Exposure) -> Spra
 }
 
 priv fn fill_spray(mut out: SprayIndex,mut rects: Vec<Rectangle>,drops: [deluge.Droplet],pr: Projection,ex: Exposure) {
+    // At most 64 MiB of references, or one per drop for a larger input.
+    fill_spray_limit(mut out,mut rects,drops,pr,ex,16_777_216)
+}
+
+// Near the lens a single swept bead can cover the entire frame. Count
+// references in 64 bits before constructing the u32 offsets. Combining
+// neighbouring tiles only adds candidates to the exact ray-sphere test.
+priv fn fill_spray_limit(mut out: SprayIndex,mut rects: Vec<Rectangle>,drops: [deluge.Droplet],
+                         pr: Projection,ex: Exposure,max_refs: u64) {
+    out.level = 0
     if drops.is_empty() { out.row = 0; return }
+    assert drops.len() <= 4294967295 && max_refs <= 4294967295
+    let limit = std.num.max(max_refs,drops.len())
     let row = 1+(ex.width-1)/TILE
     let h = 1+(ex.height-1)/TILE
-    out.row = row
-    resize_u32(mut out.offsets,row*h+1)
-    std.slice.fill(mut out.offsets,0u32)
+    let refs = 0u64
     rects.clear()
     rects.reserve(drops.len())
     for drop in drops {
         let r = extent(drop,pr,ex)
+        refs += (r.right-r.left)*(r.bottom-r.top)
         rects.push(r)
+    }
+    while refs > limit {
+        row = (row+1)/2
+        h = (h+1)/2
+        out.level += 1
+        refs = 0
+        for r in mut rects {
+            r.left /= 2
+            r.top /= 2
+            r.right = (r.right+1)/2
+            r.bottom = (r.bottom+1)/2
+            refs += (r.right-r.left)*(r.bottom-r.top)
+        }
+    }
+    out.row = row
+    resize_u32(mut out.offsets,row*h+1)
+    std.slice.fill(mut out.offsets,0u32)
+    for r in rects {
         for y in r.top..r.bottom {
             for x in r.left..r.right { out.offsets[x+y*row] += 1 }
         }
@@ -104,7 +134,7 @@ priv fn fill_spray(mut out: SprayIndex,mut rects: Vec<Rectangle>,drops: [deluge.
 
 priv fn nearest_bead(index: SprayIndex,drops: [deluge.Droplet],x: u64,y: u64,r: Ray,time: f32) -> Option<Bead> {
     if index.row == 0 { return .None }
-    let tile = x/TILE + index.row*(y/TILE)
+    let tile = ((x/TILE) >> index.level) + index.row*((y/TILE) >> index.level)
     let closest = 1.0e10f32
     let hit: Option<Bead> = .None
     for j in index.offsets[tile].to_u64()..index.offsets[tile+1].to_u64() {

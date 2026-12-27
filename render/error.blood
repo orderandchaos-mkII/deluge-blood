@@ -113,7 +113,34 @@ pub fn Exposure.validate(ex: Exposure) fails { Error } {
     }
 }
 
+priv fn valid_receiver(m: CausticMap) -> bool {
+    if !image_shape(m.width,m.height,m.energy.len()) { return false }
+    if m.width == 0 { return true }
+    m.inv_dx > 0.0 && m.inv_dy > 0.0 && m.z_tolerance >= 0.0 &&
+        std.f32.is_finite(m.lo_x) && std.f32.is_finite(m.lo_y) && std.f32.is_finite(m.receiver_z) &&
+        std.f32.is_finite(m.inv_dx) && std.f32.is_finite(m.inv_dy) && std.f32.is_finite(m.z_tolerance)
+}
+
+priv fn valid_rotation(s: f32,c: f32) -> bool {
+    std.f32.abs(s*s+c*c-1.0) < 0.0001
+}
+
+priv fn valid_instance(m: Instance) -> bool {
+    if !finite_rgb(m.pivot) || !finite_rgb(m.key) || !std.f32.is_finite(m.ambient) { return false }
+    if m.orientation is .Some(q) {
+        if !(std.f32.abs(q.w*q.w+q.x*q.x+q.y*q.y+q.z*q.z-1.0) < 0.0001) { return false }
+    } else if !valid_rotation(m.sin,m.cos) { return false }
+    for p in m.pieces {
+        if !(finite_rgb(p.center) && finite_rgb(p.half) && finite_rgb(p.colour) && valid_rotation(p.sin,p.cos) &&
+            p.radius >= 0.0 && p.half.min() >= p.radius) { return false }
+    }
+    true
+}
+
 pub fn View.validate(viewer: View) fails { Error } {
+    if !valid_volume_index(viewer.volume) {
+        fail Error { kind:.InvalidView,field:"volume",detail:"rebuild the volume after changing the scalar field" }
+    }
     let p = viewer.scene.projection
     let liquid = viewer.liquid
     let t = viewer.transport
@@ -137,11 +164,12 @@ pub fn View.validate(viewer: View) fails { Error } {
         fail Error { kind:.InvalidView, field:"scene.sky_map" }
     }
     let mask = scene.paint.mask
-    if !image_shape(mask.width,mask.height,mask.pixels.len()) { fail Error { kind:.InvalidView, field:"scene.paint.mask" } }
-    let map = scene.floor_light
-    if !image_shape(map.width,map.height,map.energy.len()) { fail Error { kind:.InvalidView, field:"floor_light" } }
-    let cm = viewer.caustics
-    if !image_shape(cm.width,cm.height,cm.energy.len()) { fail Error { kind:.InvalidView, field:"caustics" } }
+    if !image_shape(mask.width,mask.height,mask.pixels.len()) ||
+       (mask.width > 0 && !(mask.ppm > 0.0 && std.f32.is_finite(mask.ppm) && std.f32.is_finite(mask.base))) {
+        fail Error { kind:.InvalidView,field:"scene.paint.mask",detail:"invalid coating dimensions or texture coordinates" }
+    }
+    if !valid_receiver(scene.floor_light) { fail Error { kind:.InvalidView,field:"floor_light",detail:"invalid grid or receiver coordinates" } }
+    if !valid_receiver(viewer.caustics) { fail Error { kind:.InvalidView,field:"caustics",detail:"invalid grid or receiver coordinates" } }
     if !scene.bvh.is_empty() && scene.bvh.order.len() != scene.objects.len() {
         fail Error { kind:.InvalidView, field:"scene.bvh", detail:"rebuild the BVH after editing objects" }
     }
@@ -158,10 +186,25 @@ pub fn View.validate(viewer: View) fails { Error } {
             fail Error { kind:.InvalidView, field:"scene.objects", detail:"invalid bounds or optical properties" }
         }
     }
+    for body in scene.instances {
+        if !valid_instance(body) {
+            fail Error { kind:.InvalidView,field:"scene.instances",detail:"expected finite pieces and a normalized rotation" }
+        }
+    }
     for m in scene.meshes {
-        if m.indices.len() != 3*m.order.len() || !valid_finish(m.color,m.reflection,m.transmission,m.ior) {
+        if m.indices.len() != 3*m.order.len() || m.positions.len()%3 != 0 ||
+            (!m.normals.is_empty() && m.normals.len() != m.positions.len()) ||
+            !valid_finish(m.color,m.reflection,m.transmission,m.ior) {
             fail Error { kind:.InvalidView, field:"scene.meshes", detail:"invalid primitive count or optical properties" }
         }
+        for index in m.indices {
+            if index.to_u64() >= m.positions.len()/3 {
+                fail Error { kind:.InvalidView,field:"scene.meshes.indices",detail:"triangle vertex outside position buffer" }
+            }
+        }
+    }
+    if viewer.drops.len() > 4294967295 || viewer.foam.len() > 4294967295/8 {
+        fail Error { kind:.InvalidView,field:"particles",detail:"secondary particle count exceeds u32 index capacity" }
     }
     for drop in viewer.drops {
         let b = drop.body
