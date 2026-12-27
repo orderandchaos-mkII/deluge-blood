@@ -104,6 +104,7 @@ pub struct Studio {
     pub status_msg: str
     pub linear: Vec<f32>
     pub frame: optics.Image
+    pub surface: deluge.Field
     pub frame_w: u64
     pub frame_h: u64
     pub dirty_render: bool
@@ -137,6 +138,7 @@ pub fn Studio.new() -> Studio {
         status_msg: "",
         linear: [],
         frame: empty,
+        surface: deluge.Field.empty(),
         frame_w: 0,
         frame_h: 0,
         dirty_render: true,
@@ -154,16 +156,11 @@ pub fn Studio.advance(mut s: Studio, substeps: u64) needs { std.tasks.Tasks } {
 }
 
 pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.tasks.Tasks } {
-    if width == 0 || height == 0 { return }
+    if width == 0 || height == 0 { s.dirty_render = true; return }
     if !s.dirty_render && s.frame_w == width && s.frame_h == height { return }
-    let pv = s.sim.particles.view_of()
-    let n = pv.x.len()
-    let xyz = Vec.with_capacity<f32>(3 * n)
-    for i in 0..n {
-        xyz.push(pv.x[i])
-        xyz.push(pv.y[i])
-        xyz.push(pv.z[i])
-    }
+    s.dirty_render = true
+    let xyz = Vec.new<f32>()
+    s.sim.positions(mut xyz)
     let rad = s.azimuth_deg.to_f32() * 0.0174532925
     let (sn, cs) = std.f32.sin_cos(rad)
     let radius = 0.95
@@ -182,34 +179,35 @@ pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.t
     let settings = optics.RenderSettings.new(.Preview, width, height)
     settings.surface.samples_per_cell = 1.25
     settings.exposure.samples = 1
-    let .Ok(view) = try settings.prepare(xyz, s.sim.grid.h, s.preset.liquid(), env, []) else { return }
+    let .Ok(view) = try settings.prepare(xyz, s.sim.grid.h, s.preset.liquid(), env, []) else {
+        s.status_msg = "Render error"
+        return
+    }
     let linear = view.expose(settings.exposure)
     s.frame = optics.develop_with_parallel(linear, width, height, s.tonemap)
+    s.surface = view.volume.field
     s.linear = linear
     s.frame_w = width
     s.frame_h = height
     s.dirty_render = false
 }
 
+priv fn write_snapshot(s: Studio,dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stem = "$dir/viewer-step-${s.step_count}"
+    let mesh = deluge.extract_mesh(s.surface)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic("$stem.png",s.frame.png())?
+    std.sys.Fs.write_atomic("$stem.pfm",optics.encode_pfm(s.linear,s.frame_w,s.frame_h))?
+    std.sys.Fs.write_atomic("$stem.obj",mesh.to_obj())?
+}
+
 pub fn Studio.export_snapshot(mut s: Studio, dir: str) needs { std.sys.Fs } {
-    let ok = true
-    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { ok = false }
-    if ok && s.frame.pixels.len() > 0 {
-        if (try std.sys.Fs.write_atomic("$dir/viewer-step-${s.step_count}.png", s.frame.png())) is .Err(_) { ok = false }
+    if s.dirty_render || s.frame_w == 0 || s.frame_h == 0 || s.surface.density.is_empty() ||
+       s.linear.len() != 3*s.frame_w*s.frame_h || s.frame.pixels.len() != s.linear.len() {
+        s.status_msg = "No current frame"
+        return
     }
-    if ok && s.linear.len() == s.frame_w * s.frame_h * 3 && s.frame_w > 0 && s.frame_h > 0 {
-        if (try std.sys.Fs.write_atomic("$dir/viewer-step-${s.step_count}.pfm", optics.encode_pfm(s.linear, s.frame_w, s.frame_h))) is .Err(_) { ok = false }
-    }
-    if ok {
-        let xyz = Vec.new<f32>()
-        s.sim.positions(mut xyz)
-        let opt = deluge.SurfaceOptions { samples_per_cell: 1.0 }
-        if (try deluge.reconstruct(xyz, s.sim.grid.h, opt)) is .Ok(field) {
-            let mesh = deluge.extract_mesh(field)
-            if (try std.sys.Fs.write_atomic("$dir/viewer-step-${s.step_count}.obj", mesh.to_obj())) is .Err(_) { ok = false }
-        }
-    }
-    s.status_msg = if ok { "Saved #${s.step_count}" } else { "Export err" }
+    s.status_msg = if (try write_snapshot(s,dir)).is_ok() { "Saved #${s.step_count}" } else { "Export error" }
 }
 
 pub fn draw(s: Studio, mut v: tui.View<Msg>) {
@@ -298,6 +296,14 @@ pub fn key_to_msg(ev: terminal.Event) -> Option<Msg> {
     .None
 }
 
+// Global studio shortcuts take precedence over the focused button. Keep
+// pointer, focus navigation and Enter activation with the TUI runtime.
+priv fn studio_event(mut rt: tui.Runtime<Msg>,ev: terminal.Event) -> Option<Msg> {
+    if key_to_msg(ev) is .Some(msg) { return .Some(msg) }
+    if rt.route_event(ev) is .Some(mi) { return .Some(rt.view.msgs[mi.to_u64()]) }
+    .None
+}
+
 /// Blit a ray-traced `optics.Image` into `g` using upper half-blocks (`▀`)
 /// so every terminal cell renders 2 vertical 24-bit RGB pixels.
 pub fn paint_viewport(frame: optics.Image, area: ui.tokens.Area, mut g: terminal.Grid) {
@@ -328,6 +334,14 @@ pub fn Studio.prepare_viewport(mut s: Studio, cols: u16, rows: u16) needs { std.
     let w = cols.to_u64()
     let vh = if rows > 4 { (rows - 4).to_u64() * 2 } else { 2 }
     s.render_frame(w, vh)
+}
+
+priv fn apply_input(mut s: Studio,msg: Msg,cols: u16,rows: u16) -> tui.Action needs { std.tasks.Tasks } {
+    let act = update(mut s,msg)
+    // Other inputs in this batch may have advanced the solver or changed
+    // the view since the last repaint. Export from one current surface.
+    if msg is .ExportFrame { s.prepare_viewport(cols,rows) }
+    act
 }
 
 pub fn main() -> u8 {
@@ -381,14 +395,8 @@ pub fn main() -> u8 {
                 if ev is .Resize { cols: nc, rows: nr } {
                     rt.resize(nc.to_u16(), nr.to_u16())
                     rt.mark_dirty()
-                } else if rt.route_event(ev) is .Some(mi) {
-                    let msg = rt.view.msgs[mi.to_u64()]
-                    let act = update(mut state, msg)
-                    if msg is .ExportFrame { state.export_snapshot(".work/viewer-exports") }
-                    if act is .Quit { quit = true; break }
-                    if act is .Redraw { rt.mark_dirty() }
-                } else if key_to_msg(ev) is .Some(msg) {
-                    let act = update(mut state, msg)
+                } else if studio_event(mut rt,ev) is .Some(msg) {
+                    let act = apply_input(mut state,msg,rt.cols,rt.rows)
                     if msg is .ExportFrame { state.export_snapshot(".work/viewer-exports") }
                     if act is .Quit { quit = true; break }
                     if act is .Redraw { rt.mark_dirty() }

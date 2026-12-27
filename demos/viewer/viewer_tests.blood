@@ -52,3 +52,35 @@ test "Deluge Studio renders truecolor half-block canvas and responds to controls
         assert state.step_count == 0 && !state.playing
     }
 }
+
+test "space steps despite button focus and a same-batch export captures the current image and field" {
+    provide { std.tasks.PoolTasks } {
+        let s = Studio.new()
+        let app = tui.TestApp.new<Msg>(96,26)
+        s.prepare_viewport(96,26)
+        let _ = app.rt.render_with_canvas(
+            0u64,
+            { mut v => draw(s,mut v) },
+            { _d,_l,mut _g => {} },
+        )
+        let start = s.linear.clone()
+        let density = s.surface.density.clone()
+        let key = terminal.Event.Key { code:32,mods:0,kind:terminal.KEY_PRESS }
+        let .Some(msg) = studio_event(mut app.rt,key) else { assert false; return }
+        assert msg is .Step
+        let _ = apply_input(mut s,msg,96,26)
+        assert s.dirty_render && s.step_count == 2 && !s.playing
+        let _ = apply_input(mut s,.CycleMaterial,96,26)
+        let _ = apply_input(mut s,.ExportFrame,96,26)
+        assert !s.dirty_render && s.linear != start && s.surface.density != density
+        let xyz = Vec.new<f32>()
+        s.sim.positions(mut xyz)
+        let expected = deluge.reconstruct(xyz,s.sim.grid.h,deluge.SurfaceOptions { samples_per_cell:1.25 })?
+        assert expected.density == s.surface.density
+        assert deluge.extract_mesh(s.surface).triangle_count() > 0
+        let png = optics.png_decode(s.frame.png())?
+        assert png.pixels == s.frame.pixels
+        let _ = apply_input(mut s,.ExportFrame,80,19)
+        assert s.frame_w == 80 && s.frame_h == 30 && !s.dirty_render
+    }
+}
