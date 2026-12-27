@@ -1,0 +1,131 @@
+// A moving crop of a rough liquid sphere. A matte flag crosses in front.
+// The camera centre never moves. Increasing cx by half a film unit moves
+// each fixed world point one output pixel to the right, at any depth.
+namespace showcase
+
+priv const QW: u64 = 42
+priv const QH: u64 = 34
+priv const QN: u64 = QW*QH
+
+priv fn quality_view() -> optics.View fails { optics.Error } {
+    let n = 49u64
+    let density = Vec.filled<f32>(n*n*n,0.0)
+    for i in 0..density.len() {
+        let q = optics.v3((i%n).to_f32()-24.0,((i/n)%n).to_f32()-24.0,(i/(n*n)).to_f32()-24.0).scale(0.0625)
+        density[i] = 2.0-q.dot(q)
+    }
+    let volume = optics.Volume.from_field(deluge.Field {
+        nx:n,ny:n,nz:n,plane:n*n,dx:0.0625,x0:-1.5,y0:-1.5,z0:-1.5,iso:1.0,density,support:[]
+    })?
+    let liquid = optics.Liquid.water()
+    liquid.roughness = 0.24
+    let lens = optics.Lens.look_at(optics.v3(0.0,-3.0,0.0),optics.ZERO,optics.v3(0.0,0.0,1.0),24.0,8.5,8.5)
+    let scene = optics.Environment {
+        projection:optics.Projection { lens,frame_width:21.0,frame_height:17.0 },
+        sky_map:.Some(optics.SkyMap.studio())
+    }
+    optics.View { volume,scene,liquid }
+}
+
+priv fn copy_guides(a: optics.AovBuffers) -> optics.AovBuffers {
+    optics.AovBuffers {
+        width:a.width,height:a.height,beauty:a.beauty.clone(),albedo:a.albedo.clone(),normal:a.normal.clone(),
+        depth:a.depth.clone(),variance:a.variance.clone(),sample_count:a.sample_count.clone()
+    }
+}
+
+priv struct FilmErrors {
+    mse: [f64;4] = [0.0;4]
+    change: [f64;4] = [0.0;4]
+    overlap: u64 = 0
+    uncovered: u64 = 0
+}
+
+priv struct QualitySeries {
+    time: optics.SvgfHistory = optics.SvgfHistory.new()
+    both: optics.SvgfHistory = optics.SvgfHistory.new()
+    foreground: Vec<bool> = Vec.filled<bool>(QN,false)
+    residual: Vec<[f32;12]> = Vec.filled<[f32;12]>(QN,[0.0;12])
+}
+
+priv fn score_frame(mut series: QualitySeries,move a: optics.AovBuffers,ref: [f32],first: bool) -> FilmErrors {
+    let foreground = Vec.filled<bool>(QN,false)
+    let motion = Vec.filled<optics.MotionVector>(QN,optics.MotionVector { x:-1.0 })
+    for i in 0..QN {
+        // Flag hits are closer than 1.8 m. The sphere starts at 2 m.
+        // Discard history on the moving flag itself. Pixels uncovered
+        // behind it must be rejected by the depth test automatically.
+        foreground[i] = a.depth[i] < 1.8
+        if foreground[i] { motion[i].previous_depth = -1.0 }
+    }
+    let raw = a.beauty.clone()
+    let spatial = optics.denoise_atrous_svgf(a,2,2.25,32.0,0.2)
+    let temporal = series.time.resolve(copy_guides(a),motion,optics.SvgfOptions { passes:0 })
+    let both = series.both.resolve(move a,motion,optics.SvgfOptions {})
+    let error = FilmErrors {}
+    // Iterate backwards so the previous residual one column to the left
+    // is still available. Compare only continuously visible world points.
+    for k in 0..QN {
+        let i = QN-1-k
+        let candidate = !first && !foreground[i] && i%QW != 0
+        let visible = candidate && !series.foreground[i-1]
+        if visible { error.overlap += 1 }
+        if candidate && !visible { error.uncovered += 1 }
+        for c in 0..3u64 {
+            let j = 3*i+c
+            if !visible { assert raw[j] == temporal[j] }
+            if first { assert spatial[j] == both[j] }
+            let values = [raw[j],spatial[j],temporal[j],both[j]]
+            for m in 0..4u64 {
+                let r = values[m]-ref[j]
+                assert std.f32.is_finite(r)
+                error.mse[m] += r.to_f64()*r.to_f64()
+                if visible {
+                    let d = r.to_f64()-series.residual[i-1][3*m+c].to_f64()
+                    error.change[m] += d*d
+                }
+                series.residual[i][3*m+c] = r
+            }
+        }
+    }
+    series.foreground = foreground
+    for m in 0..4u64 {
+        error.mse[m] /= (3*QN).to_f64()
+        if error.overlap > 0 { error.change[m] /= (3*error.overlap).to_f64() }
+    }
+    error
+}
+
+priv fn quality_study() needs { std.sys.Stdio } fails { std.sys.IoError, optics.Error } {
+    let view = quality_view()?
+    let series = QualitySeries {}
+    let sum = FilmErrors {}
+    std.sys.Stdio.write_out("frame,seed,reference_seed,overlap,uncovered,raw,spatial,temporal,both,change_raw,change_spatial,change_temporal,change_both\n")?
+    for t in 0..8u64 {
+        view.scene.projection.lens.cx = 8.5+0.5*t.to_f32()
+        view.scene.objects.clear()
+        // 1/32 m per pixel at the front face. Move the flag two pixels
+        // per frame relative to the background. It spans six pixels.
+        let x = (2.0*t.to_f32()-7.0)/32.0
+        let b = deluge.bounds(x,-1.49,0.0,0.1875,0.02,1.25)
+        view.scene.objects.push(optics.block(b,optics.v3(0.04,0.06,0.09)))
+        let low = optics.Exposure { width:QW,height:QH,samples:4,seed:726+101*t }
+        let high = optics.Exposure { samples:128,seed:17777+103*t,..low }
+        let ref = view.expose_serial(high)
+        let row = score_frame(mut series,view.expose_aov_serial(low),ref,t == 0)
+        if t > 0 { assert row.overlap == 33*QH && row.uncovered == 2*QH }
+        for m in 0..4u64 {
+            sum.mse[m] += row.mse[m]
+            sum.change[m] += row.change[m]
+        }
+        let line = "$t,${low.seed},${high.seed},${row.overlap},${row.uncovered}"
+        for metric in [row.mse,row.change] {
+            for v in metric { line.push(",$v") }
+        }
+        std.sys.Stdio.write_out("$line\n")?
+    }
+    // Compare aggregate error across the full take. A single frame can
+    // improve by chance with one choice of sampling seed.
+    assert sum.mse[1] < 0.8*sum.mse[0] && sum.mse[3] < 0.95*sum.mse[1]
+    assert sum.change[3] < 0.7*sum.change[1]
+}

@@ -139,3 +139,31 @@ test "spatial SVGF reduces linear RGB error on rough liquid against a 128 ray re
     // Allow platform-dependent roughness and floating-point variation.
     assert ratio < 0.8
 }
+
+test "temporal history rejects invalid old or current hit depths and can run at one frame" {
+    let h = SvgfHistory.new()
+    let opts = SvgfOptions { passes:0 }
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let old = noisy_edge(16,false)
+    old.depth[0] = nan
+    old.depth[1] = -1.0
+    old.depth[2] = std.f32.from_bits(0x7f800000u32)
+    let _ = h.resolve(old,[],opts)
+    let now = noisy_edge(16,true)
+    now.depth[1] = -1.0
+    now.depth[3] = nan
+    now.depth[4] = nan
+    let motion = Vec.filled<MotionVector>(256,MotionVector {})
+    motion[4].previous_depth = 1.0
+    let original = now.beauty.clone()
+    let result = h.resolve(now,motion,opts)
+    for i in 0..5u64 {
+        assert result[3*i] == original[3*i] && h.age[i] == 1
+    }
+    assert h.age[5] == 2
+    let last = noisy_edge(16,false)
+    let raw = last.beauty.clone()
+    let out = h.resolve(last,[],SvgfOptions { max_frames:1,passes:0 })
+    assert out == raw
+    for age in h.age { assert age == 1 }
+}

@@ -30,8 +30,12 @@ pub struct SvgfHistory {
     priv spread: Vec<f32> = []
 }
 
+/// Start a history with no previous image. Its dimensions come from
+/// the first frame passed to resolve.
+pub fn SvgfHistory.new() -> SvgfHistory { SvgfHistory {} }
+
 pub fn SvgfHistory.reset(mut history: SvgfHistory) {
-    history = SvgfHistory {}
+    history = SvgfHistory.new()
 }
 
 @derive(Copy)
@@ -44,7 +48,12 @@ priv struct Reprojected {
 
 @inline(always)
 priv fn compatible(a: AovBuffers,i: u64,b: AovBuffers,j: u64,depth: f32,tolerance: f32) -> bool {
-    if std.f32.abs(b.depth[j]-depth) > tolerance || !same_surface(read_rgb(a.normal,i),read_rgb(b.normal,j)) {
+    // A motion vector may predict a valid depth in the previous frame
+    // even if the current guide contains a missing hit. Reject both.
+    if !(a.depth[i] >= 0.0 && std.f32.is_finite(a.depth[i]) &&
+         b.depth[j] >= 0.0 && std.f32.is_finite(b.depth[j]) &&
+         std.f32.abs(b.depth[j]-depth) <= tolerance) ||
+       !same_surface(read_rgb(a.normal,i),read_rgb(b.normal,j)) {
         return false
     }
     let delta = read_rgb(a.albedo,i).sub(read_rgb(b.albedo,j))
