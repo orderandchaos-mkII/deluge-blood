@@ -65,15 +65,20 @@ priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
 
 priv const BASE: f32 = 0.05715
 
-priv fn column(resolution: u64,affine: bool,ratio: f32) -> deluge.Solver {
+priv fn column(resolution: u64,affine: bool,ratio: f32,water: bool) -> deluge.Solver {
     let a = BASE
     let h = a / resolution.to_f32()
     // A shallow span with free slip models plane symmetry in a 3D solve.
     let width = 8.0*h
     let grid = deluge.Grid.new(width,5.5*a,3.0*a,h)
     let transfer: deluge.Transfer = if affine { .Apic } else if ratio == 0.0 { .Pic } else { .Flip { fraction: ratio } }
-    let config = deluge.Options { relative_tolerance: 0.0001, max_iterations: 140, restitution:[0.16,0.14,0.12],
-                                  absolute_tolerance: 0.0000001, transfer }
+    // Keep the 1.0 inviscid release as a control. For the water runs only
+    // the transfer is overridden, so APIC tests the actual public preset.
+    let config = if water { deluge.Options.water() } else {
+        deluge.Options { relative_tolerance:0.0001, max_iterations:140, restitution:[0.16,0.14,0.12],
+                         absolute_tolerance:0.0000001 }
+    }
+    config.transfer = transfer
     let sim = deluge.Solver.new(grid,grid.capacity(width*2.15*a*a),config)
     sim.fill(deluge.bounds(0.0,0.5*a,a,width,a,2.0*a),0.0,0.0,0.0)
     sim
@@ -101,10 +106,12 @@ priv fn run_dam() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.T
         return
     }
     let pooled = false
+    let water = false
     let summary = false
     if args.len() > 3 {
         for i in 3..args.len() {
             if args[i] == "pool" { pooled = true }
+            else if args[i] == "water" { water = true }
             else if args[i] == "summary" { summary = true }
             else { fail std.Malformed { at:i } }
         }
@@ -115,7 +122,7 @@ priv fn run_dam() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.T
     let ratio = if args.len() > 2 && !affine { std.num.parse_f32(args[2])? } else { 0.98f32 }
     assert resolution >= 4 && resolution <= 96 && resolution%4 == 0
     let a = BASE
-    let sim = column(resolution,affine,ratio)
+    let sim = column(resolution,affine,ratio,water)
     let stations = Stations {}
     let watch = std.time.Timer.start()
     let scale = std.f64.sqrt(a.to_f64()/9.81)
@@ -135,6 +142,7 @@ priv fn run_dam() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.T
     }
     if summary {
         let mode = if affine { "APIC" } else if ratio == 0.0 { "PIC" } else { "FLIP $ratio" }
+        if water { mode.push(" water") }
         if summary_row(stations) is .Some(values) {
             std.sys.Stdio.write_err_bytes("| $mode | $resolution | $start | $values |\n")?
         } else {

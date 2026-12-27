@@ -1,0 +1,49 @@
+// Frozen writer samples from tag v1.0.1 (085a4fc) and Blood 0.0.22.
+// Keep these separate from current-writer round trips. A matching encoder
+// and decoder bug must not silently redefine an existing file format.
+namespace deluge
+
+priv fn legacy_record(data: str) -> Vec<u8> fails { std.Malformed } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    std.enc.base64_decode_vec(bytes,.Standard)?
+}
+
+test "v1.0.1 APIC restarts, quantized positions and wall films remain readable" {
+    let g = Grid.new(0.5,0.5,0.5,0.125)
+    let s = Solver.new(g,0,Options { transfer:.Apic })
+    let ckp = legacy_record("Q0tQMaNhbKeACAAAKLUv/WSAB2UCAEQDAQCQPwgAAAAAPgEACQACAGC9AABEPhTGlj4AAAA/AACAPriek78AvwAAgL4AgL64npM/AAsgID8A0MWsKDUAGGNuuTW8yA6E41guR70S")?
+    s.load_checkpoint(ckp)?
+    assert s.tick == 1 && s.time == 0.015625
+    assert s.particles.len() == 1 && s.gradients.len() == 9 && s.phases.is_empty()
+    assert s.save_checkpoint() == ckp
+    let frame = s.snapshot()
+    let first = legacy_record("RExHMQcAAAABAAAAAAAAPgAAgDyAAAA3gAAAN4AAADcAZABixZY=")?
+    let second = legacy_record("RExHMgcAAAABAAAAAAAAPgAAgDyAAAA3gAAAN4AAADcotS/9JAYxAAAAZABixZav6yxjEILSCg==")?
+    for bytes in [first,second] {
+        let f = unpack_frame(bytes)?
+        assert f.number == 7 && f.h == g.h && f.time == frame.time
+        assert f.xyz.len() == 3
+        for i in 0..3u64 { assert std.f32.abs(f.xyz[i]-frame.xyz[i]) < 1.0e-5 }
+    }
+    let zlib = legacy_record("V0VUMQEAAAAAAIA8AAAAPgsAAAAJAAAAAAAAQc3MTD0BAAAAAABgvQAARD4UxpY+AAAAPwAAgD64npO/bxKDO1njrKIKAAAAeAFjQAULGagPADU3AKKCRO06")?
+    let zstd = legacy_record("V0VUMgEAAAAAAIA8AAAAPgsAAAAJAAAAAAAAQc3MTD0BAAAAAABgvQAARD4UxpY+AAAAPwAAgD64npO/bxKDO1njrKIKAAAAKLUv/SRjXQAAGAChAAIQAI+izAZSEtKRyWf8Mw==")?
+    for bytes in [zlib,zstd] {
+        let wet = unpack_wet(bytes)?
+        assert wet.number == frame.number && wet.h == frame.h && wet.time == frame.time
+        assert wet.coating.pixels[15] == 161 && wet.drops.len() == 1
+        assert wet.drops[0].id == 45678912345 && wet.drops[0].radius == 0.004
+        assert wet.drops[0].body.vz == s.particles.at(0).vz
+    }
+}
+
+test "v1.0.1 multi-phase restart preserves the liquid label, colour and velocity" {
+    let g = Grid.new(0.5,0.5,0.5,0.125)
+    let s = Solver.new(g,0,Options {})
+    let ckp = legacy_record("Q0tQMh7EGCifCAAAKLUv/WSfB4UCAGQCAAgAAAAAPgECAL4AAIA+PwAAQD8AAQAAekQAgD8BAABIRIA/gD4RoMAK023AcEK1O7Elws4MxvgBMu7ozSLQYv7nT+6x5Ak6ppAGdnwFRh6yww==")?
+    s.load_checkpoint(ckp)?
+    assert s.phases.len() == 2 && s.phases[1].density == 800.0 && !s.phases[1].miscible
+    assert s.particles.len() == 1 && s.particle_phase[0] == 1
+    assert s.particles.at(0).vy == 0.5 && s.particle_color[0][2] == 0.25
+    assert s.particle_weights.is_empty() && s.save_checkpoint() == ckp
+}
