@@ -12,7 +12,7 @@ pub struct Upholstery {}
 
 impl optics.Texture for Upholstery {
     fn albedo(shader: Upholstery,pattern: u64,q: optics.V3,n: optics.V3,tint: optics.V3) -> optics.V3 {
-        fabric(q,n,tint)
+        if pattern == 1 { fabric(q,n,tint) } else { lobby_material(pattern,q,n,tint) }
     }
 }
 
@@ -55,6 +55,22 @@ pub fn armchair(angle: f32) -> optics.Instance {
 }
 
 pub fn stage_seat(mut env: optics.Environment,angle: f32) {
+    if env.projection.width == 0 {
+        let seat = armchair(angle)
+        let still = optics.Instance.new(optics.v3(-PEG_X,PEG_Y,0.0),0.0)
+        still.key = optics.v3(0.42,-0.29,0.86)
+        still.ambient = 0.19
+        for piece in seat.pieces {
+            let other = piece
+            other.center.x = -piece.center.x
+            other.sin = -piece.sin
+            still.add(other)
+        }
+        seat.ambient = 0.19
+        env.instances.push(still)
+        env.instances.push(seat)
+        return
+    }
     // The plate cannot supply the wall hidden behind the armchair. Place a
     // piece of dark wainscot behind it and a separate foreground side table.
     let back = optics.block(deluge.bounds(1.87,2.508,0.330,0.94,0.028,0.659),optics.rgb8(21,20,17))

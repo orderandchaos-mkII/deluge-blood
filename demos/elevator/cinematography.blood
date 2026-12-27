@@ -17,14 +17,13 @@ priv fn source(env: optics.Environment, u: f32, v: f32, end_u: f32, end_v: f32, 
     obj
 }
 
-pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
-    let scene = optics.Environment { projection,sky:optics.v3(0.075,0.069,0.06) }
+priv fn dress_plate(mut scene: optics.Environment,t: f32) {
     let dark = optics.rgb8(18,21,21)
     let wall = optics.rgb8(203,196,178)
     let vermilion = optics.rgb8(150,32,26)
     let floor = optics.block(deluge.bounds(0.0,3.65,-0.06,6.6,8.4,0.12),optics.rgb8(130,104,76))
     // A photographed floor already includes its large-scale reflections.
-    floor.reflection = if scene.projection.width > 0 { 0.018f32 } else { 0.12f32 }
+    floor.reflection = 0.018
     scene.objects.push(floor)
     scene.objects.push(optics.block(deluge.bounds(0.0,3.58,3.95,6.6,8.8,0.2),optics.rgb8(142,136,126)))
     let back = optics.block(deluge.bounds(0.0,-0.194,1.93,6.0,0.28,4.1),wall)
@@ -50,6 +49,12 @@ pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
         open.receiver = false
         scene.objects.push(open)
     }
+}
+
+pub fn room(t: f32,move projection: optics.Projection) -> optics.Environment {
+    let scene = optics.Environment { projection,sky:optics.v3(0.075,0.069,0.06) }
+    if scene.projection.width == 0 { furnish_lobby(mut scene,t) }
+    else { dress_plate(mut scene,t) }
     scene.cards.push(optics.card(optics.v3(0.0,0.42,1.06),optics.v3(1.89,0.0,0.0),
         optics.v3(0.0,0.0,0.79),optics.v3(0.89,0.98,1.10),0.96))
     scene.cards.push(optics.card(optics.v3(0.0,1.12,3.67),optics.v3(1.18,0.0,0.0),
@@ -117,6 +122,11 @@ priv fn expose(folder: str,position: f32,path: str,width: u64,samples: u64,voxel
     let viewer = optics.View { volume,liquid:practical(),scene:env,drops,light,transport:optics.Transport { interfaces:9 } }
     let options = optics.Exposure { width,height:width*9/16,samples,seed:237+seed*823,pixel_filter:1.85,focus:4.85,aperture_radius:0.0069,shutter:shutter/RATE.to_f32() }
     std.sys.Stdio.write_out("Tracing with ${std.tasks.Tasks.width()} workers after ${start.elapsed_ms()} ms\n")?
+    // One ray cannot resolve a wide pixel footprint or a defocused edge.
+    if samples == 1 {
+        options.pixel_filter = 0.0
+        options.aperture_radius = 0.0
+    }
     options.min_samples = std.num.min(8u64,samples)
     options.noise_limit = 0.0035
     let linear = if samples >= 4 {

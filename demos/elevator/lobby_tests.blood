@@ -1,0 +1,36 @@
+namespace elevator
+
+priv fn dry_set(t: f32) -> optics.Environment {
+    let scene = room(t,optics.Projection { lens:CAMERA,frame_width:1152.0,frame_height:648.0 })
+    stage_seat(mut scene,0.0)
+    scene.build_bvh()
+    scene
+}
+
+test "the procedural lobby tracks the left sluice and keeps the opposite door shut" {
+    let before = dry_set(0.0)
+    let late = dry_set(0.31)
+    assert before.instances.len() == 2 && late.instances.len() == 2
+    let left = CAMERA.pinhole(447.0,277.0)
+    let right = CAMERA.pinhole(837.0,277.0)
+    let a = before.look_with(left,true,Upholstery {})
+    let b = late.look_with(left,true,Upholstery {})
+    assert a.color.y > 0.05 && b.color.y < 0.02 && b.t > a.t
+    let c = before.look_with(right,true,Upholstery {})
+    let d = late.look_with(right,true,Upholstery {})
+    assert c.t == d.t && c.color.y > 0.05 && c.color.y == d.color.y
+}
+
+test "the asset-free lobby lights are finite in facing and reflected views" {
+    let scene = dry_set(0.16)
+    for y in 0..18u64 {
+        for x in 0..32u64 {
+            let r = CAMERA.pinhole((x.to_f32()+0.5)*36.0,(y.to_f32()+0.5)*36.0)
+            for primary in [true,false] {
+                let hit = scene.look_with(r,primary,Upholstery {})
+                assert hit.color.min() >= 0.0 && hit.color.max() < 3.0
+                assert hit.t > 0.0 && hit.t <= scene.far_clip
+            }
+        }
+    }
+}

@@ -1,0 +1,200 @@
+// The asset-free set. Geometry follows the wet receivers and the same
+// stepping, aperture and furniture as the simulated solids. Surface details
+// are world-space so reflections and refracted views share the same trim.
+namespace elevator
+
+priv const FLOOR: u64 = 2
+priv const PLASTER: u64 = 3
+priv const DOOR: u64 = 4
+priv const BRONZE: u64 = 5
+priv const DIAL: u64 = 6
+priv const SHADE: u64 = 7
+priv const WALNUT: u64 = 8
+priv const CONSOLE: u64 = 9
+
+priv fn glow(x: f32) -> f32 { 1.0/(1.0+x*x) }
+
+priv fn joint(t: f32) -> f32 {
+    let frac = t-std.f32.floor(t)
+    std.num.min(frac,1.0-frac)
+}
+
+priv fn line(t: f32,w: f32) -> f32 { deluge.ease(0.5+220.0*(w-std.f32.abs(t))) }
+
+priv fn stone(x: f32,y: f32) -> f32 {
+    let f = 6.9*x+3.05*y+0.63*std.f32.sin(9.1*y-1.8*x)+0.21*std.f32.sin(35.0*x+12.0*y)
+    0.95+0.044*std.f32.sin(f)+0.016*std.f32.sin(3.1*f)-0.11*glow(23.0*std.f32.cos(f))
+}
+
+priv fn terrazzo(x: f32,y: f32) -> optics.V3 {
+    let r = std.f32.abs(x)
+    let u = (x+y)/0.79
+    let v = (x-y)/0.79
+    let h = std.f32.floor(u)+std.f32.floor(v)
+    let tile = if h-2.0*std.f32.floor(h*0.5) == 0.0 { 0.92f32 } else { 1.0f32 }
+    let joint_line = line(std.num.min(joint(u),joint(v))*0.56,0.0022)
+    let c = optics.v3(0.24,0.19,0.131).scale(tile*stone(x,y)*(1.0-0.59*joint_line))
+    if r > 1.23 || y < 0.29 { c = optics.v3(0.028,0.032,0.030).scale(stone(y,x)) }
+    let border = std.num.min(1.23-r,y-0.29)
+    let inlay = std.num.max(line(border-0.029,0.007),line(border-0.084,0.0035))
+    c = c.mix(optics.v3(0.56,0.33,0.12),inlay)
+    let base = deluge.ease(y*2.3)
+    let sides = deluge.ease((1.91-r)*1.15)
+    let shade = 1.0-0.74*glow(6.3*r)*glow(5.1*(y-0.22))
+    let contact = 1.0-0.95*glow(4.9*(r-1.73))*glow(3.2*(y-3.0))
+    let light = 0.51+0.38*glow(3.3*(y-2.39))*glow(3.8*(r-1.52))
+    c.scale((0.26+0.74*base)*(0.18+0.82*sides)*shade*contact*light)
+}
+
+priv fn plaster(q: optics.V3,n: optics.V3) -> optics.V3 {
+    let s = if n.x == 0.0 { q.x } else { q.y }
+    let z = q.z
+    let a = std.f32.abs(q.x)
+    let wash = glow(2.7*(a-1.69))*glow(1.47*(z-1.48))
+    let bounce = 0.28+0.45*glow(a-1.12)*glow(1.19*(z-2.31))+0.75*wash
+    let tint = optics.v3(0.121,0.185,0.17)
+    if z < 0.96 {
+        tint = optics.v3(0.031,0.038,0.032)
+        let d = std.num.min(joint(s/0.428)*0.428,std.num.min(z-0.10,0.90-z))
+        tint = tint.scale(0.86+0.14*deluge.ease(d*70.0)+0.95*line(d-0.051,0.005))
+        if z < 0.095 { tint = tint.scale(0.35) }
+    } else {
+        let a1 = joint((s+z*0.57)*3.4)
+        let a2 = joint((s-z*0.57)*3.4)
+        tint = tint.scale(0.90+0.10*stone(s,z)+0.15*line(std.num.min(a1,a2)*0.29,0.004))
+    }
+    if std.f32.abs(z-0.96) < 0.043 || std.f32.abs(z-2.63) < 0.043 {
+        tint = optics.v3(0.11,0.061,0.025).scale(0.6+2.9*line(joint((z-0.978)/1.67)*1.67,0.006))
+    }
+    let overhead = 0.64+0.48*glow(2.7*(z-2.51))
+    let seam = if q.y < 0.12 { 0.52*deluge.ease((0.68-std.f32.abs(a-1.12))*9.0)*glow(16.0*(z-2.52)) } else { 0.0f32 }
+    let corner = 1.0-0.64*glow(6.0*(a-1.97))*glow(0.82*(q.y-0.66))
+    let light = tint.scale(bounce*overhead*(0.62+0.38*n.y)*(1.0-seam)*corner)
+    let l = glow(3.6*(q.y-2.42))*glow(3.1*(q.z-0.97))
+    let hot = glow(6.3*(q.y-2.35))*glow(2.71*(q.z-1.26))
+    let spill = (0.37*l+0.9*hot)*deluge.ease((a-1.2)*2.0)
+    light.mad(optics.v3(0.62,0.31,0.084),spill)
+}
+
+priv fn enamel(q: optics.V3,travel: f32) -> optics.V3 {
+    let d = std.f32.abs(q.x-travel)-1.12
+    let x = std.f32.abs(d)
+    let z = q.z
+    let seam = line(d,0.005)
+    let reveal = std.num.min(0.492-x,std.num.min(z,2.10-z))
+    let shadow = (0.36+0.64*deluge.ease(reveal*9.5))*(1.0-0.92*seam)
+    let stripe = glow(14.0*(x-0.35))+0.49*glow(19.0*(x-0.27))
+    let c = optics.v3(0.035,0.112,0.103).scale(0.62+0.47*glow(1.6*(z-1.64)))
+    c = c.mad(optics.v3(0.108,0.108,0.082),stripe*glow(1.4*(z-1.25)))
+    let frame = std.num.min(std.num.min(x,0.49-x),std.num.min(z-0.04,2.06-z))
+    let edge = std.num.max(line(frame-0.054,0.005),line(frame-0.075,0.0025))
+    let chevron = line(joint((z+0.73*x-1.52)*8.5)*0.1176,0.004)
+    let slot = deluge.ease((0.128-x)*140.0)*deluge.ease((z-1.46)*13.0)*deluge.ease((1.88-z)*14.0)
+    c.mix(optics.v3(0.61,0.354,0.112),std.num.max(edge,chevron*slot)).scale(shadow)
+}
+
+priv fn indicator(q: optics.V3) -> optics.V3 {
+    let x = std.f32.abs(q.x)-1.12
+    let z = q.z-2.208
+    let r = std.f32.sqrt(x*x+z*z)
+    let gold = optics.v3(0.79,0.43,0.137)
+    let c = optics.v3(0.016,0.019,0.018)
+    if z < -0.015 || r > 0.26 {
+        let flute = joint(x/0.052)
+        return c.scale(0.71+1.75*glow(10.0*(flute-0.15)))
+    }
+    let marks = std.num.max(line(r-0.243,0.009),line(r-0.215,0.003))
+    if r > 0.146 && r < 0.198 {
+        // Equally spaced minute ticks across the semicircle.
+        let angle = std.f32.atan2(x,z)
+        marks = std.num.max(marks,line(joint(angle*12.0/std.f32.PI)*0.045,0.004))
+    }
+    let slope = if q.x > 0.0 { 0.67f32 } else { 0.33f32 }
+    let needle = if r < 0.18 { line(x-slope*z,0.007) } else { 0.0f32 }
+    if r < 0.022 { marks = 1.0 }
+    c.mix(gold,marks).mix(optics.v3(1.0,0.084,0.017),needle)
+}
+
+pub fn lobby_material(pattern: u64,q: optics.V3,n: optics.V3,tint: optics.V3) -> optics.V3 {
+    if pattern == FLOOR { return terrazzo(q.x,q.y) }
+    if pattern == PLASTER { return plaster(q,n) }
+    if pattern == DOOR { return enamel(q,tint.x) }
+    if pattern == DIAL { return indicator(q) }
+    if pattern == BRONZE {
+        let r = std.f32.abs(q.x)
+        return tint.scale((0.61+0.39*n.y)*(0.5+0.66*glow(3.3*(q.z-1.39))+0.23*std.f32.sin(12.2*r+1.55*q.z)))
+    }
+    if pattern == CONSOLE {
+        let x = std.f32.abs(q.x)
+        let d = std.num.min(0.075-x,0.185-std.f32.abs(q.z-1.23))
+        let c = tint.scale(0.45+0.43*glow(18.0*(x-0.033))+0.67*line(d-0.009,0.004))
+        let y = std.f32.abs(q.z-1.23)-0.073
+        let r = std.f32.sqrt(x*x+y*y)
+        let lamp = if q.z > 1.23 { optics.v3(1.1,0.29,0.062) } else { optics.v3(0.074,0.043,0.022) }
+        if r < 0.029 { return lamp.scale(0.85+0.68*glow(85.0*(r-0.021))) }
+        return c.scale(1.0-0.86*line(r-0.032,0.004))
+    }
+    if pattern == SHADE {
+        let x = if q.x > 0.0 { q.x-1.697 } else { q.x+1.626 }
+        let edge = 0.57+0.43*glow(9.7*x)
+        return tint.scale(edge*(0.52+0.80*glow(11.2*(q.z-0.953))+0.12*std.f32.cos(163.0*x)))
+    }
+    let grain = std.f32.sin(q.x*37.0+q.y*4.7+q.z*131.0)
+    let face = 0.28+0.62*deluge.ease(q.z*1.44)
+    let strip = std.num.max(line(q.z-0.054,0.004),line(q.z-0.55,0.005))
+    tint.scale(face*(0.78+0.21*n.z-0.19*std.f32.abs(n.x))*(0.85+0.15*grain)).mix(optics.v3(0.29,0.153,0.032),strip)
+}
+
+
+priv fn fit(mut env: optics.Environment,b: deluge.Box3,p: u64,c: optics.V3,wet: bool) {
+    let obj = optics.block(b,c)
+    obj.pattern = p
+    obj.receiver = wet
+    if p == FLOOR { obj.reflection = 0.22 }
+    if p == BRONZE { obj.reflection = 0.095 }
+    if p == DOOR { obj.reflection = 0.046 }
+    env.objects.push(obj)
+}
+
+pub fn furnish_lobby(mut env: optics.Environment,t: f32) {
+    let brass = optics.rgb8(176,126,63)
+    let oak = optics.rgb8(87,52,31)
+    let ink = optics.rgb8(18,24,23)
+    let shade = optics.v3(1.31,0.805,0.347)
+    fit(mut env,deluge.bounds(0.0,3.65,-0.06,6.6,8.4,0.12),FLOOR,ink,false)
+    fit(mut env,deluge.bounds(0.0,3.58,3.95,6.6,8.8,0.2),0,optics.rgb8(114,105,91),false)
+    fit(mut env,deluge.bounds(0.0,-0.15,1.93,6.0,0.28,4.1),PLASTER,ink,true)
+    for b in furniture() {
+        if b.height > 3.0 { fit(mut env,b,PLASTER,ink,true) }
+        else if b.y < 2.60 { fit(mut env,b,WALNUT,oak,false) }
+    }
+    // A small call station stands between the doors.
+    fit(mut env,deluge.bounds(0.015,0.205,0.30,0.36,0.377,0.60),WALNUT,oak,false)
+    fit(mut env,deluge.bounds(0.015,0.205,0.60,0.40,0.42,0.029),BRONZE,brass,false)
+    fit(mut env,deluge.bounds(0.0,0.011,1.23,0.15,0.04,0.37),CONSOLE,brass,true)
+    for side in [-1.0f32,1.0] {
+        let x = 1.12*side
+        let opening = if side < 0.0 { gate_width(t) } else { 0.0f32 }
+        fit(mut env,deluge.bounds(x,0.0,1.23,1.19,0.018,2.46),0,ink,true)
+        fit(mut env,deluge.bounds(x+opening*0.5,0.013,1.05,1.0-opening,0.012,2.10),
+            DOOR,optics.v3(opening,0.0,0.0),true)
+        fit(mut env,deluge.bounds(x,0.037,2.31,1.18,0.05,0.385),DIAL,ink,true)
+        for z in [2.108f32,2.51] {
+            fit(mut env,deluge.bounds(x,0.056,z,1.214,0.043,0.028),BRONZE,brass,true)
+        }
+        for k in [-1.0f32,1.0] {
+            let jamb = x+0.547*k
+            fit(mut env,deluge.bounds(jamb,0.029,1.05,0.102,0.025,2.10),WALNUT,oak,true)
+            for j in [-1.0f32,1.0] {
+                fit(mut env,deluge.bounds(jamb+j*0.038,0.053,1.05,0.016,0.046,2.10),BRONZE,brass,true)
+            }
+        }
+        let lamp = side*(if side < 0.0 { 1.626f32 } else { 1.697f32 })
+        fit(mut env,deluge.bounds(lamp,2.383,0.601,0.21,0.20,0.04),BRONZE,brass,false)
+        fit(mut env,deluge.bounds(lamp,2.383,0.75,0.039,0.043,0.28),BRONZE,brass,false)
+        fit(mut env,deluge.bounds(lamp,2.383,0.959,0.308,0.252,0.27),SHADE,shade,false)
+        for z in [0.831f32,1.089] {
+            fit(mut env,deluge.bounds(lamp,2.383,z,0.312,0.256,0.016),BRONZE,brass,false)
+        }
+    }
+}
