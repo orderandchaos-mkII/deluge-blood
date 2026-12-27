@@ -1,31 +1,32 @@
-# Deluge & Optics v1.0.0 — Stable API & SemVer Contract
+# Deluge and Optics 1.1 API
 
-This document defines the **frozen `v1.0.0` public API, wire formats, and C11 ABI** for `deluge` (`fluid/`), `optics` (`render/`), `deluge.cabi` (`extras/cabi/`), and `deluge.gpu` (`extras/gpu/`).
+`deluge.VERSION` and `optics.VERSION` are both `"1.1.0"`. The two libraries depend only on the Blood standard library at runtime. The [examples](README.md#use-the-solver-independently) cover a complete application. See the [audit](docs/AUDIT.md) for numerical assumptions and measured limits.
 
-## SemVer & Stability Guarantees
+## Compatibility
 
-Starting at **`v1.0.0`** (`deluge.VERSION == "1.0.0"`, `optics.VERSION == "1.0.0"`):
+The public entry points in the 1.0 [contract](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.0.1/API.md) remain available throughout 1.x. Version 1.1 adds weighted reconstruction, smoothing, pigment, receiver lighting, temporal history and reusable frame buffers. Corrections can change numerical trajectories, images and mesh indexing. Rebuild cached footage when switching versions mid-shot.
 
-1. **Public Blood API**: All validated constructors, presets, solver/renderer entry points, and `Particle.SoA` accessors listed below follow Semantic Versioning (no breaking changes within `1.x`).
-2. **Binary wire formats**:
-   - Particle frames: `DLG1` (uncompressed) and `DLG2` (zstd + CRC32) — `unpack_frame` decodes both losslessly across all `1.x`.
-   - Wall coatings & spray: `WET1` and `WET2` (zstd + CRC32) — `unpack_wet` decodes both across all `1.x`.
-   - Full solver checkpoints: `CKP1` (single-phase) and `CKP2` (multi-phase + pigment, zstd + CRC32) — `load_checkpoint` decodes both across all `1.x`.
-3. **C11 ABI (`deluge.cabi`)**: Frozen at `deluge_abi_version() == 0x0100_0000` (`SimConfigC`, `BoxC`, `RenderConfigC`, `LiquidC`, and all 6 `@export` functions).
+| Data | Readable in 1.1 | What it stores |
+| --- | --- | --- |
+| [Particle frames](fluid/frames.blood) | `DLG1`, `DLG2` | Quantized positions at 16 bits per axis. Keep phase data and marker weights separately if rendering from these files. |
+| [Coatings](fluid/wet_cache.blood) | `WET1`, `WET2` | Wall deposits and airborne droplets |
+| [Checkpoints](fluid/checkpoint.blood) | `CKP1`, `CKP2`, `CKP3` | Clock, marker positions and velocities, APIC gradients and pressure. CKP2 adds phase and pigment data. CKP3 adds relative marker volumes. |
 
----
+`FRAME_FORMAT`, `WET_FORMAT` and `CHECKPOINT_FORMAT` retain the 1.0 values `DLG2`, `WET2` and `CKP2`. `WEIGHTED_CHECKPOINT_FORMAT` is `CKP3`. Only a nonempty `particle_weights` array selects CKP3, which requires a 1.1 reader. Unweighted solver states still use CKP1 or CKP2. The [compatibility tests](fluid/legacy_tests.blood) use samples produced by the 1.0.1 writer.
+
+Recreate the same grid, options, static geometry, boundaries and external body state before `sim.load_checkpoint(bytes)?`. The loader checks grid dimensions and spacing, validates the stored data and commits only on success. It cannot validate caller-owned scene state. Derived velocities and diagnostics rebuild at the next step.
 
 ## Installing in a Blood project
 
-Blood installs tagged Git repositories directly (no central registry):
+Install from the tagged Git repository with Blood 0.0.22. `optics` depends on `deluge`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.0 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.0 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
-Or declare both in `package.blood`:
+You can also declare both in `package.blood` and run `blood pkg lock`.
 
 ```blood
 Package {
@@ -37,7 +38,7 @@ Package {
             name: "deluge"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.0.1"
+                tag: "v1.1.0"
                 path: "fluid"
             }
             caps: [.Scheduler]
@@ -46,7 +47,7 @@ Package {
             name: "optics"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.0.1"
+                tag: "v1.1.0"
                 path: "render"
             }
             caps: [.Scheduler]
@@ -57,44 +58,74 @@ Package {
 
 ---
 
-## Core `deluge` API (`fluid/`)
+## Core `deluge` API
 
-| Task | Stable v1.0 API | Notes |
-|---|---|---|
-| Domain | `Grid.from_dimensions(w, d, h, cell)` / `Grid.from_bounds(box, cell)` | Validated (`fails { deluge.Error }`); `x ∈ [-W/2, W/2], y ∈ [0, D], z ∈ [0, H]` |
-| Solver options | `Options.{water, honey, oil, gel_carreau, paste_bingham}()`, `.with_viscosity(Viscosity)`, `adaptive_apic`, `vorticity` | JSON-serializable (`Options.to_json` / `from_json`); Yao & Zhao (2026) adaptive APIC soft-switch |
-| Solver & particles | `Solver.from_options(grid, cap, opt)`, `Solver.particles: Particle.SoA` (`at`, `put`, `view_of`, `max_speed`) | Native `@derive(std.SoA)` columns; `f32x4` SIMD `max_speed()`; field-level `Error` |
-| Advancing time | `sim.advance(dt_frame, cfl)` / `sim.advance_parallel(dt_frame, cfl)` / `step_observed` | Automatic CFL substepping, parallel Z-slab deposit, parallel Red-Black Multigrid, `Observer` effect |
-| Multi-phase | `Solver.add_phase(Phase)`, `add_phased`, `fill_phase`, `seed_phase`, `diffuse_color`, `particle_colors_rgb` | Variable-density symmetric buoyancy projection, per-cell phase viscosity, miscible/immiscible pigment |
-| Reseeding & narrow band | `Solver.reseed(ReseedOptions)`, `Solver.trim_interior(band, keep)` | Conservative sheet splitting & dense-pocket merging; narrow-band pruning |
-| Static geometry | `grid.obstacle`, `grid.voxelize`, `grid.voxelize_mesh`, `grid.voxelize_sdf` | AABBs, predicates, `.obj` meshes (`parse_obj`), and analytic/CSG/mesh `ShapeSdf` |
-| Boundaries | `Inflow.emit(...)`, `sim.prescribe(...)`, `sim.add_outflow(face)` | 6-face inflows + open drain outflow faces |
-| Moving bodies | `Pivot` + `place_pivots`; `RigidBody.new` / `RigidBody.from_sdf` + `place_rigids` | 6-DOF quaternion coupling, `ShapeSdf.{sphere, cylinder, capsule, bowl, propeller, from_mesh}`, containment |
-| Whitewater & spray | `Whitewater.new` / `step` (`Spray`, `Foam`, `Bubble`), `Spray`, `Film` | Unified crest/shear whitewater + wall coatings |
-| Surface & mesh | `SurfaceWorkspace.reconstruct_parallel_into(...)`, `extract_mesh(field)` | Zero-alloc warmed reconstruction; `.to_obj()` & binary `.to_ply()` export |
-| Persistence | `pack_frame_zstd` / `unpack_frame`, `Film.pack_zstd` / `unpack_wet`, `save_checkpoint` / `load_checkpoint` | Zstd + CRC32 (`DLG1`/`DLG2`, `WET1`/`WET2`, `CKP1`/`CKP2`) |
+All distances are in metres and time is in seconds. Use checked constructors for external values. They return `deluge.Error` with `kind`, `field` and `detail`. Low-level functions such as `Grid.new` and `Solver.add` have preconditions and can assert.
 
-## Core `optics` API (`render/`)
+| Task | Entry points | Contract |
+| --- | --- | --- |
+| Grid | `Grid.from_dimensions(width, depth, height, cell)`, `Grid.from_bounds(box, cell)`, `Grid.validate()`, `grid.capacity_checked(volume)` | Each extent must cover two cells. The domain centres x about zero. y and z start at zero. Extents are rounded up and x uses an even cell count. `from_bounds` uses the dimensions, ignoring the box centre. |
+| Options | `Options.water()`, `honey()`, `oil()`, `gel_carreau()`, `paste_bingham()`, `with_viscosity`, `to_json`, `from_json`, `validate` | [Presets and checks](fluid/error.blood) include advection, transfer, `adaptive_apic`, `vorticity` and viscosity. See [defaults](README.md#configure-the-solver). |
+| Solver | `Solver.from_options(grid, capacity, config)`, `sim.particles`, `sim.speed()` | Capacity reserves space. The checked APIs enforce representable cell volumes, valid strides and 32-bit marker indices. They cannot predict available RAM. `Particle.SoA` supports `at`, `put`, `view_of` and `max_speed`. Prefer `try_add` for externally supplied positions and velocities. |
+| Markers | `add`, `add_checked`, `try_add`, `add_phased`, `add_phased_checked` | Checked insertion validates position, velocity, capacity and any phase ID before appending. `try_add` returns a Boolean. |
+| Time | `advance(dt_frame, cfl)`, `advance_parallel`, `step_bound`, `step`, `step_checked`, `step_parallel`, `step_parallel_checked`, `step_observed` | `advance` returns the substep count. It accepts a positive CFL fraction capped at 0.93. For changing inflows and bodies, place them and update boundary conditions at each manual substep. Check `stats` and `viscous_stats`. |
+| Pressure | `sim.pressure_cells()`, `sim.wet`, `sim.pressure` | Ordered cell indices from the most recent projection, their count and the full grid of scaled pressures. The index view is empty at construction, after loading a checkpoint and after a step with no markers. |
+| Phases | `Phase.validate`, `add_phase`, `add_phase_checked`, `fill_phase`, `seed_phase`, `diffuse_color`, `particle_colors_rgb` | The first registered phase sets the reference density. Other phases share its velocity grid. A positive phase viscosity overrides the common value. Miscibility controls dye exchange. |
+| Sampling | `reseed(ReseedOptions)`, `particle_weight(i)`, `volume()`, `trim_interior(band, keep)` | [Reseeding](fluid/reseed.blood) splits and merges within a phase. A weight of one is $h^3/8$. Zero `max_per_cell` disables merging. Interior pruning discards volume. |
+| Obstacles | `grid.obstacle`, `voxelize`, `voxelize_mesh`, `voxelize_sdf`, `parse_obj` | Use simple planar polygon faces for OBJ input and closed geometry for solid occupancy. |
+| Boundaries | `Inflow.new`, `emit`, `emit_checked`, `prescribe`, `prescribe_checked`, `clear_boundary`, `add_outflow`, `clear_outflows` | Inward normal speeds are positive. Keep each `Inflow` between calls. Emission accepts up to one cell of travel per substep. Failed checked calls preserve source and solver state. Open faces allow markers to leave. |
+| Moving bodies | `Pivot.from_inertia`, `place_pivots`, `RigidBody.new`, `RigidBody.from_sdf`, `place_rigids` | Place before each step, then advance the body. `ShapeSdf` includes `sphere`, `cylinder`, `capsule`, `bowl`, `propeller` and `from_mesh`. Body-to-body contacts remain external. |
+| Secondary effects | `Whitewater.new`, `Whitewater.step`, `Spray`, `Film` | Spray, foam, bubbles and deposits have no feedback into the bulk. |
+| Surface | `plan_surface`, `reconstruct`, `reconstruct_weighted`, `SurfaceWorkspace.reconstruct_weighted_parallel_into`, `Field.mesh_volume()` | Pass one positive relative volume per marker or `[]` for unit weights. `SurfaceOptions.smoothing` accepts 0–32 passes. Reconstruction can fail with `SurfaceError`. |
+| Geometry and storage | `extract_mesh`, `Mesh.to_obj`, `Mesh.to_ply`, `pack_frame_zstd`, `unpack_frame`, `Film.pack_zstd`, `unpack_wet`, `save_checkpoint`, `load_checkpoint` | Mesh export uses indexed marching tetrahedra. See [compatibility](#compatibility) for cache and restart contents. |
 
-| Task | Stable v1.0 API | Notes |
-|---|---|---|
-| Camera | `Lens.from_look_at(eye, target, up, focal, cx, cy)` | Validated (`fails { optics.Error }`) |
-| Materials | `Liquid.{water, wine, honey, oil, milk, emerald}()`, `Liquid.from_linear_transmission(rgb, depth)` | Independent of solver rheology |
-| Scene & geometry | `Environment`, `block(...)` (matte/mirror/glass via `reflection`, `transmission`, `ior`), `TriMesh.from_mesh(...)`, `env.build_bvh()` | Flat-array BVH over boxes & triangles |
-| Sky / IBL | `SkyMap.{sunset, studio, overcast}()`, `SkyMap.from_pfm(bytes)`, `SkyMap.from_hdr(bytes)` | Equirectangular linear HDR environment maps |
-| Zero-alloc loop | `RenderWorkspace.new()` + `settings.prepare_with_workspace(mut rws, ...)` + `rws.encode_png(...)` | Reuses surface field & zlib scratch across frames |
-| Exposure & SIMD packets | `view.expose_checked(ex)`, `view.expose_aov_checked(ex)`, `view.expose_packet_serial(ex)`, `Ray4` (`Bvh.intersect4`, `Volume.intersect4`) | Work-stealing 16×16 tiles, 4-ray `simd<f32, 4>` packet traversal, cooperative cancellation |
-| Caustics & foam | `view.build_caustics_parallel(CausticSettings)`, `view.foam` | Directional photon-traced refractive caustics + native 3D DDA volumetric whitewater shading |
-| Adaptive presets & SVGF | `RenderSettings.new(.Preview \| .Standard \| .Final, w, h)`, `settings.render_parallel(view)`, `denoise_atrous` / `denoise_atrous_aov` / `denoise_atrous_svgf` | Variance-adaptive presets coupled with SVGF variance-guided A-Trous denoising |
-| Post & output | `develop_with_parallel(..., .Clamp \| .Reinhard \| .Aces \| .AgX)`, `develop_16(...).png()`, `encode_pfm(...)` | Filmic tonemapping, 8/16-bit PNG, lossless HDR PFM |
+`step_checked`, `step_parallel_checked` and `step_observed` check the mutable options, layout, clock and time step before one manual update. The caller still chooses a stable `dt` and maintains the grid storage and marker arrays. With `surface_tension` enabled, `step_bound` also applies a capillary wave limit. The coefficient is surface tension divided by the first phase’s density, in m³/s². [Free-drop measurements](docs/AUDIT.md#free-drops) quantify residual motion. `advance` and `advance_parallel` choose substeps using the maximum of current marker, prescribed face and moving boundary speeds. If a later substep fails, already completed substeps are retained.
 
-## Companion Packages (`extras/`)
+Read `sim.pressure[i]` for `i` in `sim.pressure_cells()`, converting each index to `u64`. The cells describe the liquid **before** marker advection. The pressure unit is $\rho_{ref} h / \Delta t$ in pascals for that substep. A checkpoint can hold pressure for a warm start without a current list of pressure cells. With `ghost_surface`, a lightly filled cell at the exposed edge of a pool may have markers and no pressure unknown. It still contributes mass to the velocity grid.
 
-- **`deluge.cabi` (`extras/cabi/`)**: Frozen C11 ABI (`deluge_abi_version() == 0x0100_0000`) + generated `deluge.h` + zero-dependency Python `ctypes` wrapper (`extras/cabi/deluge.py`).
-- **`deluge.gpu` (`extras/gpu/`)**: Shared `@derive(abi.C, abi.Metal, abi.Wgsl, abi.Hlsl)` GPU structs, fixed-point `atomic<i32>` WebGPU P2G shader, MSL & WGSL real-time dielectric raymarcher, `gpu.Gpu` compute dispatch host, WebGPU HTML5 exporter, and native Apple Silicon Metal harness (`extras/gpu/metal_host.m`).
+After an external particle permutation, apply it to each populated `particle_phase`, `particle_color` and `particle_weights` array and call `reset_affine()`. Library insertion and compaction keep the arrays aligned. APIC splitting evaluates the parent velocity field at opposite offsets. Merging averages each gradient by volume and can dissipate kinetic energy.
 
-## Verified Guarantees
+## Core `optics` API
 
-- **Bit-identical serial vs. parallel**: `Solver.step` == `Solver.step_parallel`, `reconstruct` == `reconstruct_parallel`, `Irradiance.new` == `Irradiance.new_parallel`, `expose_serial` == `expose`, `expose_aov_serial` == `expose_aov`, `render_serial` == `render_parallel`, `develop_with` == `develop_with_parallel`, and `Ray4` packet BVH/Volume == scalar rays.
-- **Zero-alloc `@budget` verified**: warmed `Solver.step`, `SurfaceWorkspace.reconstruct_into`, `RenderWorkspace.encode_png`, and `png_encode_into`.
-- **Zero external runtime dependencies**: `deluge` and `optics` depend only on the Blood standard library (`verify` is `test_deps` only).
+Use `RenderSettings.new(quality, width, height)` with `.Preview`, `.Standard` or `.Final`. Presets are editable. `Exposure.validate()` checks the pixel count and sampling parameters. `View.validate()` checks projection, liquid and transport parameters. Checked exposure methods propagate `optics.Error`.
+
+| Task | Entry points | Contract |
+| --- | --- | --- |
+| Camera | `Lens.from_look_at(eye, target, up, focal, cx, cy)`, `Projection` | Focal length and principal point use projection pixels. Lenses control depth of field and the projection maps output pixels into that frame. |
+| Material | `Liquid.water()`, `wine()`, `honey()`, `oil()`, `milk()`, `emerald()`, `from_linear_transmission(rgb, depth)` | Supply linear transmission at positive depth in metres. Material parameters are independent of rheology. |
+| Scene | `Environment`, `block`, `TriMesh.from_mesh`, `TriMesh.from_mesh_checked`, `Instance.from_quat`, `env.build_bvh()` | Build the object index after editing boxes. Each triangle mesh maintains its own index. Dielectric solids need both entrance and exit surfaces. |
+| Sky | `SkyMap.sunset()`, `studio()`, `overcast()`, `from_pfm(bytes)`, `from_hdr(bytes)` | Linear equirectangular environment maps |
+| Preparation | `prepare_serial`, `prepare`, `prepare_into`, `prepare_weighted_serial`, `prepare_weighted`, `prepare_weighted_into` | Return a `View`. Supply `xyz, weights, spacing, liquid, scene, drops` in the weighted variants. The `_into` forms take a mutable `SurfaceWorkspace` first. |
+| Optical variation | `Pigment.from_particles(xyz, rgb, weights, spacing, depth)`, `view.pigment` | Use linear transmission triples at the stated depth. The [pigment grid](render/pigment.blood) integrates optical depth through the bulk and uses one index of refraction. |
+| Lighting and foam | `view.build_floor_lighting`, `build_floor_lighting_parallel`, `build_caustics`, `build_caustics_parallel`, `view.foam` | Set pigment and geometry before building receiver maps. The standalone `CausticMap.trace` and `trace_parallel` take only a volume and material, so use the `View` methods for scene occlusion. |
+| Raw exposure | `expose_checked`, `expose_serial_checked`, `expose_aov_checked`, `expose_aov_serial_checked`, `expose_with`, `expose_aov_with` | Linear RGB, optionally with guide buffers. Parallel textures must implement `std.Shareable`. |
+| External scalar fields | `Volume.from_field`, `Volume.from_field_parallel`, `volume.rebuild()`, `volume.rebuild_parallel()` | Validate the lattice and all density values before indexing. Rebuild after every manual edit. `View.validate` detects changed shape, origin, spacing or threshold. It does not scan values for in-place edits. Rebuild dependent lighting maps separately. |
+| Surface queries | `Volume.intersect(ray, near, far)`, `Crossing` | A hit has distance `t`, `entering`, a smooth outward `normal` and the root cell’s outward `geometric` normal. The latter defaults to `ZERO` in hand-built crossings. Interface transport checks the outgoing sides against the geometric normal. |
+| Packet queries | `Ray4`, `Bvh.intersect4`, `Volume.intersect4`, `View.expose_packet_serial` | The camera uses coherent packets for supported one-sample previews and falls back to scalar exposure for other inputs. |
+| Filtered exposure | `render_serial`, `render_parallel`, `render_serial_with`, `render_parallel_with`, `denoise_atrous`, `denoise_atrous_aov`, `denoise_atrous_svgf` | Spatial filtering is part of the Standard and Final render paths. `AovBuffers` records the actual sample counts and variance. |
+| Development | `develop_with`, `develop_with_parallel`, `develop_16`, `encode_pfm` | Choose `.Clamp`, `.Reinhard`, `.Aces` or `.AgX` for PNG. Use PFM for linear HDR samples. |
+
+### Reusable animation buffers
+
+1. Make `rws = optics.RenderWorkspace.new()` and keep a prepared view. `prepare_with_workspace` and `prepare_weighted_with_workspace` accept a task provider. For serial setup, `prepare_weighted_serial` also works.
+2. For each later frame, call `settings.refresh_serial(mut rws, mut view, xyz, weights, spacing)?` or `refresh_parallel`. This replaces the field, traversal index, transport settings and incident-light grid. The camera, material and scene objects persist.
+3. Restore any pigment, drops, foam, sampled floor lighting and caustics. Refresh discards the previous frame’s values.
+4. Call `settings.render_png_serial(mut rws, view, .AgX)?` or `render_png_serial_with` with an additional texture. Consume `rws.png_bytes` before the next encode. To encode an already developed image, call `rws.encode_png(image)`.
+
+The [workspace tests](render/workspace_tests.blood) check the warmed serial sequence against the regular renderer. A zero-allocation budget covers the tested operations when all buffers have sufficient capacity. New geometry, more particle bins, larger compressed images, a custom shader, scheduling and optional map construction may require allocations.
+
+### Temporal filtering
+
+Create one `history = optics.SvgfHistory.new()` per camera. The call `history.resolve(move frame, motion, options)` takes current `AovBuffers`, a [motion vector](render/temporal.blood) per pixel and `SvgfOptions`. Offsets go from each current pixel centre to its previous location, with positive y down. Set `previous_depth` to the predicted old distance, zero to use the current distance, or a negative value to reject history. Use `[]` only for a static view. Depth guides use finite, nonnegative hit distances. Invalid current and previous distances reject history. Resizing clears history automatically. Call `history.reset()` on a cut or an exposure change. The [moving-image check](demos/showcase/quality.blood) shows a complete example.
+
+## Optional packages
+
+[`deluge.cabi`](extras/cabi/) implements the fixed 1.x host ABI in Blood. `deluge_abi_version()` returns `0x0100_0000`. The generated header preserves `SimConfigC`, `BoxC`, `RenderConfigC`, `LiquidC` and six exports. State is passed as checkpoint bytes owned by the caller. On `deluge_checkpoint_step` success the return value is the marker count and `out_ckp_len[0]` is the checkpoint byte count. On `-6` that slot reports the required **number of markers**, so allocate three floats per marker. On `-4` it reports the required **checkpoint bytes**. Retry with the original checkpoint. Each of those failures leaves both output buffers intact.
+
+The release includes the [generated host header](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/deluge.h) and a [WebAssembly module](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/deluge.wasm) for runtimes with SIMD128. The module needs no imports. A WebAssembly host should allocate in linear memory and refresh typed array views after any call that can grow it. See the [executable host example](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.1.0/.github/workflows/ci.yml) for buffer lengths, checkpoint retry and rendering.
+
+[`deluge.gpu`](extras/gpu/) provides shared buffer layouts, Metal and WGSL preview kernels, active-block classification and a fixed-point WGSL transfer example. [The demo](demos/README.md#interactive-webgpu-preview) captures a field in Blood and renders it in a browser. The full solver and reference renderer run on the CPU.
+
+## Verification
+
+[Serial and pooled tests](fluid/concurrency_tests.blood) compare matching inputs and sample sequences within one build. The [release checks](tools/verify-release.sh) exercise the native workspace, standalone archive, numerical benchmarks and bindings. Platform coverage and limitations are recorded in the [audit](docs/AUDIT.md#software-and-hardware-checks).

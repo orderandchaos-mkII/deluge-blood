@@ -1,50 +1,28 @@
-# Deluge & Optics — Path to v1.0
+# Deluge and Optics roadmap
 
-This roadmap defines what **v1.0.0** means for `deluge` (fluid simulation) and `optics` (fluid renderer), and tracks the milestones from `v0.3.0` to a stable, production-ready `v1.0.0`.
+The [API contract](API.md) describes the stable 1.x entry points. The [audit](docs/AUDIT.md) gives measured results, source references and known discrepancies. The [changelog](CHANGELOG.md) records the history of each tag.
 
-## What v1.0 Means
+## Current scope
 
-A `v1.0.0` release commits to six hard bars:
+| Area | Available in 1.1 | Limits |
+| --- | --- | --- |
+| Simulation | PIC, FLIP, APIC, variable-density projection, viscosity, surface tension, volume-weighted reseeding and moving solids | Uniform staggered grid, voxel boundaries and a shared liquid velocity. The inviscid control underpredicts late column height. |
+| Materials | Rate-dependent viscosity, phase-specific density and viscosity, pigment diffusion, spray, bubbles, foam and wetting | The miscibility flag affects dye exchange. Secondary visual effects have no feedback into the main liquid. |
+| Geometry | Simple OBJ polygons, indexed marching tetrahedra, binary PLY, mesh and analytic distance fields | Voxelization requires closed geometry for reliable inside/outside tests. Smoothing corrects global mesh volume and can alter local topology. |
+| Rendering | Trilinear surface intersections, dielectric transport, spatial pigment, HDR maps, receiver lighting, directional caustics and variance-guided filtering | Finite path budgets and approximate single scattering. Temporal filtering needs motion vectors when the scene moves. |
+| Execution | Blood libraries with reusable buffers, parallel CPU paths, native and Wasm exports, GPU previews | The allocation budget applies to measured warmed paths. The browser renders a snapshot. A host owns checkpoint bytes and supplies external scene state. |
+| Distribution | Tagged Git dependencies and an independently tested ZIP of both libraries | The full workspace contains the examples and optional companions. The published elevator take uses a local background plate. |
 
-1. **Frozen, cohesive public API**: No duplicate/conflicting configuration surfaces; every fallible entry point returns structured, field-specific `Error` values; clear separation between core zero-dep libraries (`deluge`, `optics`) and optional companions (`deluge.cabi`, `deluge.gpu`).
-2. **Arbitrary geometry & I/O**: Third parties can collide fluid with and render arbitrary triangle meshes (`.obj`), import real HDR environment maps (`.hdr`/`.pfm`), export binary `.ply`/`.obj` meshes & `DLG2`/`WET2` caches, and save/resume full solver checkpoints.
-3. **Production visual quality**: Exact hierarchical DDA, BVH over boxes + triangle meshes, dielectric glass/mirror containers, refractive caustics, filmic `AgX`/`ACES` tonemapping, edge-stopping denoising, and 8/16-bit PNG + HDR `.pfm` output.
-4. **Verified numerical & memory guarantees**: Martin & Moyce dam-break validation, `@budget(max_heap_allocs: 0, max_buffer_copies: 0)` on warmed solver and render-workspace loops, serial-vs-parallel bit-identity, and `pkg/verify` property + state-space model coverage.
-5. **Embeddable outside Blood**: Stateful opaque-handle C11 SDK (`libdeluge.dylib`/`.so`/`.a` + generated `deluge.h`), Wasm32 SIMD128 build, and ready-to-run Python wrapper.
-6. **Clean licensing & release discipline**: Canonical `MITNC-1.1` `LICENSE`, reproducible `tools/verify-release.sh` gate, and standalone verified library archives on every tag.
+## What to measure next
 
----
+The following are research questions. They carry no release date or compatibility promise.
 
-## Milestones
+1. **Free surfaces.** Extend the [seed study](docs/AUDIT.md#sensitivity-to-marker-placement) with a model of the moving diaphragm. Measure sensitivity to contact and wall conditions at a fixed resolution. Investigate resolution-dependent curvature noise in the [free-drop experiment](docs/AUDIT.md#free-drops).
+2. **Moving solids.** Compare the partitioned pressure coupling with a joint fluid and rigid-body solve over a range of density ratios. Measure added-mass stability and convergence of the voxel boundary under refinement.
+3. **Thin sheets.** Track topology, local thickness and temporal stability alongside extracted mesh volume. Compare the smoothed and raw fields at the same camera and ray budget.
+4. **Optics.** Measure caustic flux and penumbra error for more receiver geometries. Test disocclusions and refracted motion against high-sample moving references.
+5. **Hardware.** Expand native shader comparisons to more adapters. Measure transfer error, memory limits and synchronization costs before considering further GPU simulation stages.
 
-### v0.4.0 — Third-Party Ergonomics, Mesh/HDR I/O, Denoising & Stateful C SDK *(released 2026-12-26)*
-- [x] `MITNC-1.1` (`LicenseRef-MITNC-1.1`) `LICENSE`, `ROADMAP.md`, `API.md`, `CHANGELOG.md`
-- [x] Field-level error diagnostics (`field`, `detail`) on `deluge.Error` and `optics.Error`
-- [x] Presets & boilerplate elimination: `Solver.advance` / `advance_parallel`, `Grid.from_bounds`, `Options.{water,honey,oil,gel_carreau,paste_bingham}`, `Liquid.{water,wine,honey,oil,milk,emerald}`, `SkyMap.{sunset,studio,overcast}`
-- [x] Multi-body 6-DOF (`place_rigids`) + built-in tank wall/floor containment & restitution
-- [x] Open outflow drain faces (`add_outflow` / `clear_outflows`) + vorticity confinement (`Options.vorticity`)
-- [x] OBJ triangle mesh import (`parse_obj`), mesh-to-solid voxelization (`Grid.voxelize_mesh`), binary PLY mesh export (`Mesh.to_ply`), and `optics.TriMesh` + BVH triangle rendering
-- [x] Dielectric glass & mirror materials on `optics.Object`, `.pfm` & Radiance `.hdr` (RGBE) `SkyMap` loaders, edge-stopping A-Trous denoiser (`denoise_atrous`), and reusable `RenderWorkspace`
-- [x] Full zstd solver checkpoint save/restore (`save_checkpoint` / `load_checkpoint`)
-- [x] Performance pass: parallel Z-slab `deposit_parallel`, parallel Red-Black Multigrid smoothing, register-spill reductions in `reconstruct_parallel` & `Irradiance.new_parallel`
-- [x] Stateful checkpoint-backed C11 SDK (`deluge_checkpoint_create` / `deluge_checkpoint_step` / `deluge_extract_ply`) + zero-dep Python `ctypes` wrapper (`extras/cabi/deluge.py`)
-- [x] Interactive `demos/viewer` upgrades (Play/Pause `p`, one-key PNG/PFM/OBJ export `e`) + `tools/verify-release.sh`
-- [x] External `blood pkg add` packaging fixes (`caps: [.Scheduler]`, `*_tests.blood` benchmark separation)
+## Release checks
 
-### v0.5.0 — Multi-Phase Physics, Reseeding & Refractive Caustics *(released 2026-12-26)*
-- [x] Per-particle phase tags (density/viscosity ratios & immiscible/miscible color transport)
-- [x] Narrow-band adaptive particle reseeding (split stretched sheets, merge over-dense pockets)
-- [x] Whitewater foam / bubble / spray generation with native `optics` foam shading
-- [x] Arbitrary SDF rigid bodies (beyond box unions: spheres, cylinders, bowls, propellers, CSG, mesh SDFs)
-- [x] Light-traced refractive floor caustics in `optics` + AOV outputs (albedo, normal, depth) + joint AOV-guided denoising
-
-### v0.6.0 — Packet SIMD, Native `Particle.SoA` Storage & Live GPU Backend *(released 2026-12-26)*
-- [x] Migrate `Solver.particles` storage natively to `Particle.SoA` (zero AoS scatter/gather) + Yao & Zhao (2026) support-adaptive APIC/PIC soft-switch
-- [x] 4-ray coherent SIMD packet tracing (`Ray4` via `f32x4`) in `Volume.intersect4` & `Bvh.intersect4` + `View.expose_packet_serial`
-- [x] Variance-adaptive default presets coupled with SVGF variance-guided A-Trous denoising (`AovBuffers.variance`, `denoise_atrous_svgf`, `RenderSettings.render_parallel`)
-- [x] Live Metal / WebGPU backend for `extras/gpu` (fixed-point atomic WGSL P2G, MSL & WGSL real-time dielectric raymarcher, WebGPU HTML5 preview exporter, and native Apple Silicon Metal harness)
-
-### v1.0.0 — API Freeze & Long-Term Stability *(released 2026-12-26)*
-- [x] Audit & consolidate overlapping legacy vs. v0.3+ APIs (`deluge.VERSION`, `optics.VERSION`, checked `expose_aov_checked`, unified `API.md` stability contract)
-- [x] Full cross-platform verification matrix (macOS arm64 local, Linux x86_64 & Linux arm64 CI, Wasm32 SIMD128 build verification)
-- [x] SemVer guarantee for `deluge`, `optics`, `DLG2`/`WET2`/`CKP2` wire formats, and C11 ABI (`deluge_abi_version() == 0x0100_0000`)
+Run the [release script](tools/verify-release.sh) and [numerical verification](demos/README.md#dam-break) with the documented compiler. Check the standalone package separately, exercise the public install commands and inspect the [CI matrix](https://github.com/orderandchaos-mkII/deluge-blood/actions/workflows/ci.yml). Changes to numerical or visual results should include a reproduction and state what the measurement can establish.

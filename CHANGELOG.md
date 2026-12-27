@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.1.0 (2026-12-27)
+
+This minor release adds public Blood APIs and keeps the 1.0 entry points, unweighted file layouts and host ABI. The [audit](docs/AUDIT.md) lists the failures that prompted each change and the measurements used to check it.
+
+### Simulation
+
+- Apply matching face coefficients and capillary pressures in the pressure solve and projection. Track sealed components at variable density, support open drains on all six faces and limit explicit capillary steps.
+- Restore hydrostatic balance at walls with directional distances to the free surface. Expose the cells used by the pressure solve through `Solver.pressure_cells()`. Measure gravity, capillary and combined waves and check peak velocity as the time step changes.
+- Correct the sign of the pressure jump on spherical drops. Resolve both principal curvatures, filter pressure jumps along the surface and preserve the thickness of thin sheets. Check spheres, cylinders and empty cavities as well as sustained rest and oscillation.
+- Track inlet fractions in double precision. Add checked grid reservations, marker insertion, phase registration, prescribed speeds and inflow updates. Honour CFL fractions below 0.01. Check the interval and live options on manual checked and observed steps.
+- Resolve voxel collisions in travel order. Leave resting markers in place and allow slow markers to cross open outlets. Use the FLIP drift at both midpoint stages and sample the two outlet guards symmetrically.
+- Preserve exact cache endpoints, validate coating layouts and let a final partial group of markers produce spray.
+- Keep particle volume, phase, pigment and APIC state aligned through reseeding and compaction. Use volume for reconstruction and mass for momentum. Preserve contribution order in pooled deposition.
+- Improve variable viscosity, rigid-body pressure forces and rotation. Correct mesh occupancy, simple concave OBJ faces and shared isosurface vertices.
+- Validate checkpoint contents before changing live state. Continue to read CKP1 and CKP2. Use the new CKP3 format only for weighted markers.
+
+### Rendering
+
+- Add weighted surface reconstruction and optional volume-corrected smoothing. Integrate per-marker absorption, sampled floor lighting and scene-aware caustic visibility.
+- Check external scalar fields and rebuild their acceleration structures after edits. Bound spray indexing memory by combining camera tiles for large sweeps.
+- Fix strict ray bounds, partial packets, triangle edge cases, dielectric exits, volumetric compositing and image decoding.
+- Sample visible GGX normals. Keep transmitted and reflected rays on their respective sides of the surface, including at smooth mesh exits. Add `Crossing.geometric` with a default for existing callers.
+- Decorrelate neighbouring camera and photon samples. Remove the zero-stream case and keep random coordinates inside their strata.
+- Record per-pixel sample counts and variance. Add optional temporal history with `SvgfHistory.new()`, texture-aware render helpers and reusable buffers from surface refresh through serial PNG output.
+
+### Tools and examples
+
+- Run dam-break checks in Blood for the public water preset and the original inviscid control. Include the original thin slice, a fixed-width reservoir, eight seeds and signed errors at the published stations. Report known height errors at higher resolution. Reproduce the numerical data with [`tools/measure.sh`](tools/measure.sh).
+- Compare temporal and spatial filtering with an independent 128-ray reference and check disocclusion in the moving-image test.
+- Keep the terminal viewer’s Space shortcut independent of button focus. Export the current image and its surface together when keys arrive in the same batch.
+- Export an interactive WebGPU snapshot. Correct the GPU classifier, transfer example and readback. Keep the optional host ABI at `0x0100_0000` and report insufficient checkpoint and particle capacity.
+- Add a procedural lobby for checkouts without a projection plate. Extend the elevator simulation automatically when the wave reaches the lens late.
+- Verify the two-library ZIP, runnable README examples, native bindings and Wasm exports. Add the [chaptered showreel](demos/README.md#showreel) and twelve stills from the new elevator render.
+
+### Upgrading from 1.0
+
+Keep using the existing constructors and read paths. After `reseed`, supply `sim.particle_weights` to the weighted reconstruction or preparation methods and use 1.1 or newer to read a CKP3 checkpoint. Preserve the original grid, options and boundary state when restarting. Numerical corrections can change trajectories, surface indices and pixels. See [API compatibility](API.md#compatibility).
+
 ## v1.0.1 (2026-12-26)
 - **Double-sided dielectric glass refraction (`render/bvh.blood`, `render/environment.blood`)**: Fixed ray-box intersection for transmissive solids (`Object.transmission > 0`) to return the exit face (`t1`) when rays originate inside a glass slab, enabling physically accurate front+back Snell refraction across both BVH and linear paths.
 - **Energy-conserving volumetric whitewater & wall-safe crest detection (`render/foam.blood`, `fluid/whitewater.blood`)**: Replaced `d_tau * exp(-tau)` with exact Beer–Lambert segment integration `(1 - exp(-d_tau)) * exp(-tau)` and excluded solid boundary cells from whitewater air-fraction crest scoring (`air_neighbors_27`).
