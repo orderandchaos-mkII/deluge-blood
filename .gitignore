@@ -12,6 +12,9 @@
 *.jpeg
 *.jpg
 *.pfm
+!/demos/elevator/lobby.jpg
+!/docs/elevator.jpg
+!/docs/elevator-mobile.jpg
 !/docs/contact-sheet.jpg
 !/docs/showcase-contact.jpg
 !/docs/v1-showreel-contact.jpg
