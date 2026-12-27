@@ -1,0 +1,87 @@
+#!/bin/sh
+# Recreate the numerical data in the release using the current checkout.
+# All simulations, statistics and plots are produced by the Blood programs.
+set -eu
+[ "$#" = 1 ] && [ -n "$1" ] || { echo 'Usage: tools/measure.sh NEW_DIRECTORY' >&2; exit 2; }
+case "$1" in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
+mkdir -p "$(dirname "$out")"
+# Never mix two builds or overwrite measurements from another run.
+mkdir "$out"
+mkdir "$out/column"
+cd "$(dirname "$0")/.."
+mkdir -p .work
+bin=$(mktemp -d .work/measure.XXXXXXXX)
+trap 'rm -rf "$bin"' EXIT
+
+tools/blood check
+for entry in dam drops waves showcase; do
+    tools/blood --frozen build "$entry.main" --opt 3 -o "$bin/$entry"
+done
+
+rows() {
+    if [ "$(wc -l < "$1")" -ne "$2" ]; then
+        echo "Expected $2 lines in $1" >&2
+        exit 1
+    fi
+}
+
+echo 'Moving image and pressure checks'
+"$bin/showcase" quality > "$out/quality.csv"
+rows "$out/quality.csv" 9
+"$bin/waves" pool > "$out/pool.csv"
+rows "$out/pool.csv" 13
+"$bin/drops" jump > "$out/jump.csv"
+rows "$out/jump.csv" 25
+for n in 6 8 12 16 24; do
+    echo "Drops at $n cells per radius"
+    "$bin/drops" shapes "$n" > "$out/shapes-$n.csv"
+    "$bin/drops" oscillate "$n" > "$out/oscillate-$n.csv"
+    "$bin/drops" rest "$n" > "$out/rest-$n.csv"
+    rows "$out/shapes-$n.csv" 17
+    rows "$out/oscillate-$n.csv" 2
+    rows "$out/rest-$n.csv" 5
+done
+for n in 8 12 16 24 32 48 64; do
+    echo "Standing waves at $n cells"
+    "$bin/waves" "$n" > "$out/waves-$n.csv"
+    rows "$out/waves-$n.csv" 7
+done
+
+for n in 32 48 64; do
+    echo "Local wave speeds at $n cells"
+    "$bin/waves" speeds "$n" > "$out/speeds-$n.csv"
+    rows "$out/speeds-$n.csv" 5
+done
+
+echo 'Column checks with serial and pooled stepping'
+"$bin/dam" verify full > "$out/validation.txt"
+rows "$out/validation.txt" 13
+"$bin/dam" span > "$out/span.csv"
+rows "$out/span.csv" 7
+for n in 12 24 48; do
+    echo "Time histories and station errors at $n cells"
+    for transfer in 0.98 apic; do
+        "$bin/dam" "$n" 120 "$transfer" > "$out/column/inviscid-$transfer-$n.csv"
+        "$bin/dam" "$n" 120 "$transfer" water > "$out/column/water-$transfer-$n.csv"
+        rows "$out/column/inviscid-$transfer-$n.csv" 122
+        rows "$out/column/water-$transfer-$n.csv" 122
+    done
+    if ! "$bin/dam" compare "$n" "$out/column-$n.svg" > "$out/probes-$n.csv" 2> "$out/errors-$n.csv"; then
+        cat "$out/errors-$n.csv" >&2
+        exit 1
+    fi
+    rows "$out/probes-$n.csv" 113
+    rows "$out/errors-$n.csv" 13
+    grep -q '</svg>' "$out/column-$n.svg"
+    echo "Inviscid control settings at $n cells"
+    "$bin/dam" factors "$n" > "$out/factors-$n.csv"
+    rows "$out/factors-$n.csv" 17
+    echo "Eight paired marker seeds at $n cells"
+    if ! "$bin/dam" ensemble "$n" > "$out/repeats$n.csv" 2> "$out/stats$n.csv"; then
+        cat "$out/stats$n.csv" >&2
+        exit 1
+    fi
+    rows "$out/repeats$n.csv" 17
+    rows "$out/stats$n.csv" 19
+done
+echo "Measurements complete in $out"
