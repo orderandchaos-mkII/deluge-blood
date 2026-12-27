@@ -105,3 +105,44 @@ test "secondary emitters use persistent IDs even after a drop is removed" {
     s.emit(p,0.001)
     assert s.drops[0].id > id
 }
+
+test "spray samples an incomplete stride even when the frame is smaller than one stride" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let solid = g.boundary()
+    let walls = Walls {}
+    walls.add(-0.5,0.0,0.5,0.0,.Left,0.4)
+    let film = Film.new(g,walls,1.0,64.0)
+    let a = Frame { number:0,h:g.h,time:0.0,xyz:[-0.25,0.3,0.4] }
+    let b = Frame { number:1,h:g.h,time:0.01,xyz:[-0.20,0.3,0.4] }
+    // This seed selects indices 0,2,... on frame one. A different
+    // phase must be allowed to select no markers in a short frame.
+    let small = Spray.new(g,SprayOptions { stride:2,seed:1,jitter:0.0 })
+    small.step(mut film,solid,b,a)
+    assert !small.drops.is_empty()
+    let alternate = Spray.new(g,SprayOptions { stride:2,seed:2,jitter:0.0 })
+    alternate.step(mut film,solid,b,a)
+    assert alternate.drops.is_empty()
+    a.xyz = [-0.25,0.3,0.4,-0.05,0.3,0.4,0.15,0.3,0.4]
+    b.xyz = [-0.20,0.3,0.4,0.0,0.3,0.4,0.20,0.3,0.4]
+    let partial = Spray.new(g,SprayOptions { stride:2,seed:1,jitter:0.0 })
+    partial.step(mut film,solid,b,a)
+    assert partial.drops.len() >= 2
+    assert partial.drops[0].body.x == -0.20
+    assert partial.drops[partial.drops.len()-1].body.x == 0.20
+}
+
+test "fast spray contacts the closest finite wall before any more distant panel" {
+    let g = Grid.new(1.0,1.0,1.0,0.05)
+    let walls = Walls {}
+    walls.add(0.0,0.65,0.0,0.25,.Left,0.1)
+    walls.add(0.2,0.65,0.2,0.25,.Left,0.1)
+    let film = Film.new(g,walls,1.0,64.0)
+    let spray = Spray.new(g,SprayOptions { gravity:0.0,drag:0.0 })
+    spray.emit(Particle { x:0.4,y:0.5,z:0.5,vx:-6.0,vz:1.0 },0.002)
+    spray.emit(Particle { x:0.4,y:0.8,z:0.5,vx:-6.0 },0.002)
+    spray.fly(mut film,g.boundary(),0.08)
+    assert film.hits().len() == 1 && film.hits()[0].id == 1
+    assert film.hits()[0].panel == 1 && std.f32.abs(film.hits()[0].z-0.533) < 1.0e-6
+    assert spray.drops.len() == 1 && spray.drops[0].id == 2
+    assert spray.drops[0].body.x < 0.0
+}

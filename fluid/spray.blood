@@ -67,11 +67,17 @@ pub fn Spray.emit(mut s: Spray,body: Particle,radius: f32) {
 priv fn breakup(mut s: Spray, now: Frame, prev: Frame) {
     let opt = s.options
     let stride = opt.stride
+    assert stride > 0
     let rate = 1.0/(now.time-prev.time)
     let seed = advance(opt.seed%2147483647+9781*(now.number%2147483647))
+    if seed == 0 { seed = 1 }
     let len = std.num.min(now.xyz.len(),prev.xyz.len())/3
     let start = seed%stride
-    for a in 0..len/stride {
+    // The shifted lattice can land in the last partial stride. Counting
+    // only full strides excluded these markers for every seed and frame.
+    if start >= len { return }
+    let candidates = 1+(len-1-start)/stride
+    for a in 0..candidates {
         let index = a*stride+start
         let i = 3*index
         let x = now.xyz[i]
