@@ -196,3 +196,114 @@ test "midpoint samples the half-cell guard symmetrically on open faces" {
         assert s.particles.is_empty()
     }
 }
+
+priv fn diagonal_trial(first: u64,second: u64,sign: f32,mask: u64,tied: bool) -> Particle {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,1,Options { transfer:.Pic,restitution:[0.5,0.5,0.5] })
+    let q = g.cell(0.0625,0.5625,0.5625)
+    let stride = [1u64,g.nx,g.slab]
+    let a = if sign > 0.0 { q+stride[first] } else { q-stride[first] }
+    let b = if sign > 0.0 { q+stride[second] } else { q-stride[second] }
+    let ab = if sign > 0.0 { a+stride[second] } else { a-stride[second] }
+    if mask == 1 { s.solid[a] = 1 }
+    if mask == 2 { s.solid[b] = 1 }
+    if mask == 3 { s.solid[ab] = 1 }
+    let centre = [0.0625f32,0.5625,0.5625]
+    let pos = centre
+    pos[first] += 0.375*sign*g.h
+    pos[second] += (if tied { 0.375f32 } else { -0.125f32 })*sign*g.h
+    s.add(pos[0],pos[1],pos[2],0.0,0.0,0.0)
+    for i in 0..g.size {
+        s.velocity[3*i+first] = 0.75*sign
+        s.velocity[3*i+second] = 0.75*sign
+    }
+    soa_gather(mut s.particles,s.velocity,[],s.solid,g,s.config,0.125)
+    let p = s.particles.at(0)
+    assert s.solid[g.cell(p.x,p.y,p.z)] == 0
+    p
+}
+
+test "voxel contact follows the marker path instead of axis order" {
+    for first in 0..3u64 {
+        for second in 0..3u64 {
+            if first == second { continue }
+            for sign in [-1.0f32,1.0] {
+                // The first crossing occurs at 1/6, the second at 5/6.
+                // Slide if the first cell is solid, ignore the unvisited
+                // side cell, and stop the later component at a far corner.
+                let a = diagonal_trial(first,second,sign,1,false)
+                let b = diagonal_trial(first,second,sign,2,false)
+                let c = diagonal_trial(first,second,sign,3,false)
+                let va = [a.vx,a.vy,a.vz]
+                let vb = [b.vx,b.vy,b.vz]
+                let vc = [c.vx,c.vy,c.vz]
+                assert va[first] == -0.375*sign && va[second] == 0.75*sign
+                assert vb[first] == 0.75*sign && vb[second] == 0.75*sign
+                assert vc[first] == 0.75*sign && vc[second] == -0.375*sign
+            }
+        }
+    }
+}
+
+test "simultaneous voxel crossings slide on a wall and stop at a solid corner" {
+    let a = diagonal_trial(0,1,1.0,1,true)
+    assert a.vx == -0.375 && a.vy == 0.75
+    let b = diagonal_trial(1,0,1.0,1,true)
+    assert b.vy == -0.375 && b.vx == 0.75
+    let c = diagonal_trial(0,2,-1.0,3,true)
+    assert c.vx == 0.375 && c.vz == 0.375
+}
+
+// Independent contact oracle. Bits 1, 2 and 4 represent stepping across
+// the X, Y and Z planes. At each instant discard the axes of each minimal
+// blocked subset. Supersets cannot be reached after that contact.
+priv fn reachable_voxel(walls: u64,times: [u64;3]) -> u64 {
+    let cell = 0u64
+    for stage in 0..3u64 {
+        let group = 0u64
+        for a in 0..3u64 { if times[a] == stage { group |= 1u64 << a } }
+        let blocked = 0u64
+        for subset in 1..8u64 {
+            if (subset & group) != subset || (walls & (1u64 << (cell|subset))) == 0 { continue }
+            let minimal = true
+            for part in 1..subset {
+                if (part & subset) == part && (walls & (1u64 << (cell|part))) != 0 { minimal = false }
+            }
+            if minimal { blocked |= subset }
+        }
+        cell |= group ^ blocked
+    }
+    cell
+}
+
+test "all solid masks, travel octants and timing orders at a voxel corner" {
+    let solid = Vec.filled<u8>(27,0)
+    let checks = 0u64
+    for octant in 0..8u64 {
+        let x = if (octant&1) != 0 { 2u64 } else { 0u64 }
+        let y = if (octant&2) != 0 { 2u64 } else { 0u64 }
+        let z = if (octant&4) != 0 { 2u64 } else { 0u64 }
+        for mask in 0..128u64 {
+            let walls = mask*2
+            for code in 0..8u64 {
+                let i = if (code&1) != 0 { x } else { 1u64 }
+                let j = if (code&2) != 0 { y } else { 1u64 }
+                let k = if (code&4) != 0 { z } else { 1u64 }
+                solid[i+3*j+9*k] = ((walls >> code)&1).to_u8()
+            }
+            for schedule in 0..27u64 {
+                let rates = [schedule%3,schedule/3%3,schedule/9]
+                let (i,j,k) = traverse_contact(solid,3,9,1,1,1,x,y,z,
+                    rates[0].to_f32()*0.5,rates[1].to_f32()*0.5,rates[2].to_f32()*0.5)
+                assert solid[i+3*j+9*k] == 0
+                let code = 0u64
+                if i == x { code |= 1 }
+                if j == y { code |= 2 }
+                if k == z { code |= 4 }
+                assert code == reachable_voxel(walls,rates)
+                checks += 1
+            }
+        }
+    }
+    assert checks == 27648
+}

@@ -395,6 +395,53 @@ priv fn sample_field(g: [f32], b: u64, row: u64, slab: u64, x: f32, y: f32, z: f
 }
 
 @inline(always)
+priv fn crossing_time(x: f32,end: f32,i: u64,j: u64) -> f32 {
+    if i == j { return 2.0 }
+    let face = if i < j { j } else { i }
+    (face.to_f32()-x)/(end-x)
+}
+
+// The component travel limit admits at most one crossing per axis. Visit
+// these voxel planes in time order, continuing the tangential part of the
+// segment after contact. Exact ties first test the faces, then any still
+// reachable edges and finally the corner. This avoids an axis preference.
+@overflow(wrap)
+priv fn traverse_contact(solid: [u8],nx: u64,slab: u64,
+                        ix: u64,iy: u64,iz: u64,cx: u64,cy: u64,cz: u64,
+                        tx: f32,ty: f32,tz: f32) -> (u64,u64,u64) {
+    let a = ix
+    let b = iy
+    let c = iz
+    let u = tx
+    let v = ty
+    let w = tz
+    for _ in 0..3u64 {
+        let next = std.num.min(u,std.num.min(v,w))
+        if next > 1.0 { break }
+        let x = u == next
+        let y = v == next
+        let z = w == next
+        if x { u = 2.0 }
+        if y { v = 2.0 }
+        if z { w = 2.0 }
+        x = x && solid[cx + nx*b + slab*c] == 0
+        y = y && solid[a + nx*cy + slab*c] == 0
+        z = z && solid[a + nx*b + slab*cz] == 0
+        let xy = x && y && solid[cx + nx*cy + slab*c] != 0
+        let xz = x && z && solid[cx + nx*b + slab*cz] != 0
+        let yz = y && z && solid[a + nx*cy + slab*cz] != 0
+        x = x && !xy && !xz
+        y = y && !xy && !yz
+        z = z && !xz && !yz
+        if x && y && z && solid[cx + nx*cy + slab*cz] != 0 { break }
+        if x { a = cx }
+        if y { b = cy }
+        if z { c = cz }
+    }
+    (a,b,c)
+}
+
+@inline(always)
 @overflow(wrap)
 priv fn step_particle_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], p: u64, solid: [u8], nx: u64, slab: u64, half: f32, inv: f32, dt: f32, limit: f32, radius: f32, pad: f32, half_x: f32, reach: f32, ceil_z: f32, floor_drag: f32, restitution: [f32; 3], x: f32, y: f32, z: f32, u: f32, v: f32, w: f32) {
     // Test face crossings in each direction.
@@ -410,17 +457,31 @@ priv fn step_particle_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: 
     let cx = xp.to_u64()
     let cy = yp.to_u64()
     let cz = zp.to_u64()
-    if cx != ix && solid[cx + nx * iy + slab * iz] == 1 {
+    let hit_x = false
+    let hit_y = false
+    let hit_z = false
+    if (cx != ix && (cy != iy || cz != iz)) || (cy != iy && cz != iz) {
+        let (a,b,c) = traverse_contact(solid,nx,slab,ix,iy,iz,cx,cy,cz,
+            crossing_time(x,xp,ix,cx),crossing_time(y,yp,iy,cy),crossing_time(z,zp,iz,cz))
+        hit_x = cx != a
+        hit_y = cy != b
+        hit_z = cz != c
+    } else if (cx != ix || cy != iy || cz != iz) && solid[cx + nx*cy + slab*cz] != 0 {
+        hit_x = cx != ix
+        hit_y = cy != iy
+        hit_z = cz != iz
+    }
+    if hit_x {
         tx = (ix.to_f32() - half + cap(xp - ix.to_f32(), 0.025, 0.975)) / inv
         pvx[p] *= -restitution[0]
         cx = ix
     }
-    if cy != iy && solid[cx + nx * cy + slab * iz] == 1 {
+    if hit_y {
         ty = (iy.to_f32() - 2.0 + cap(yp - iy.to_f32(), 0.025, 0.975)) / inv
         pvy[p] *= -restitution[1]
         cy = iy
     }
-    if cz != iz && solid[cx + nx * cy + slab * cz] == 1 {
+    if hit_z {
         tz = (iz.to_f32() - 2.0 + cap(zp - iz.to_f32(), 0.025, 0.975)) / inv
         pvz[p] *= -restitution[2]
         cz = iz
