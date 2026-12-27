@@ -38,14 +38,18 @@ FFMPEG="$ffmpeg" demos/reel/type.sh "$take/masks"
 "$take/reel" "$take/masks" "$lobby" "$studies" "$take/frames"
 
 set -- -nostdin -v error -xerror -framerate 24 -start_number 1 -start_number_range 1 \
-    -i "$take/frames/%04d.png" -f ffmetadata -i demos/reel/chapters.ffmeta
+    -i "$take/frames/%04d.png" -f ffmetadata -i demos/reel/chapters.ffmeta \
+    -f webvtt -i demos/reel/description.vtt
 if [ -n "$audio" ]; then
-    set -- "$@" -protocol_whitelist file -f wav -i "$audio" -map 0:v:0 -map 2:a:0 \
+    set -- "$@" -protocol_whitelist file -f wav -i "$audio" -map 0:v:0 -map 3:a:0 \
         -af 'aresample=48000,apad=whole_len=3072000,atrim=end_sample=3072000' -c:a aac -b:a 256k
 else
     set -- "$@" -map 0:v:0 -an
 fi
-"$ffmpeg" "$@" -map_metadata 1 -map_chapters 1 -t 64 \
+# Descriptions are optional, so players can leave the image unobscured.
+"$ffmpeg" "$@" -map 2:s:0 -c:s mov_text -disposition:s:0 0 \
+    -metadata:s:s:0 language=eng -metadata:s:s:0 handler_name="Visual descriptions" \
+    -map_metadata 1 -map_chapters 1 -t 64 \
     -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p,setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709' \
     -c:v libx264 -crf 15 -preset slow -g 96 -force_key_frames chapters \
     -color_primaries bt709 -colorspace bt709 -color_trc iec61966_2_1 \
@@ -62,6 +66,20 @@ if [ -n "$audio" ]; then
         echo 'Expected 64 seconds at 48 kHz.' >&2; exit 1;
     }
 fi
+"$ffmpeg" -nostdin -v error -xerror -i "$take/showreel.mp4" -map 0:s:0 -f webvtt "$take/description.vtt"
+# WebVTT output may omit the optional zero hour. Compare normalized cues.
+normalize_vtt() {
+    awk '
+        / --> / {
+            if (length($1)==12) sub(/^00:/,"",$1)
+            if (length($3)==12) sub(/^00:/,"",$3)
+        }
+        NF { print }
+    ' "$1"
+}
+normalize_vtt demos/reel/description.vtt > "$take/expected"
+normalize_vtt "$take/description.vtt" > "$take/actual"
+cmp "$take/expected" "$take/actual"
 mv "$take/showreel.mp4" "$output"
 echo "Verified $output. Decode reports in $take"
 if [ "${KEEP_CACHE:-0}" != 1 ]; then
