@@ -37,3 +37,39 @@ test "C ABI exports stateful checkpoints, PLY extraction, denoised render, and C
     let bad = SimConfigC { width: 0.0, depth: 0.4, height: 0.4, cell_h: 0.0, viscosity: 0.0, dt: 0.01, steps: 1, transfer_mode: 0 }
     assert deluge_simulate_column_xyz(bad, mut xyz) < 0
 }
+
+test "C ABI checkpoint steps reject short buffers atomically and report retry sizes" {
+    let cfg = SimConfigC { width:0.4,depth:0.4,height:0.4,cell_h:0.08,viscosity:0.001,dt:0.005,steps:2,transfer_mode:2 }
+    let b = BoxC { x:0.0,y:0.16,z:0.16,width:0.2,depth:0.16,height:0.2,vx:0.0,vy:0.0,vz:0.0 }
+    let bytes = Vec.filled<u8>(65536,0u8)
+    let n = deluge_checkpoint_create(cfg,b,mut bytes)
+    assert n > 0
+    let input = bytes[..n.to_u64()]
+    let out = Vec.filled<u8>(65536,174u8)
+    let meta = Vec.filled<u32>(1,11)
+    let xyz = Vec.filled<f32>(1536,-9.0)
+    let short = deluge_checkpoint_step(input,cfg,mut out,mut meta,mut xyz[..3])
+    assert short == -6 && meta[0] > 1 && out[0] == 174 && xyz[0] == -9.0
+    let required_points = meta[0]
+    let small = deluge_checkpoint_step(input,cfg,mut out[..5],mut meta,mut xyz)
+    assert small == -4 && meta[0] > 5 && out[0] == 174 && xyz[0] == -9.0
+    let required_bytes = meta[0]
+    let count = deluge_checkpoint_step(input,cfg,mut out,mut meta,mut xyz)
+    assert count.to_u32() == required_points && meta[0] == required_bytes && out[0] == 67
+}
+
+test "C ABI rejects invalid transfer, non-finite boxes and malformed point arrays" {
+    let cfg = SimConfigC { width:0.4,depth:0.4,height:0.4,cell_h:0.08,viscosity:0.001,dt:0.005,steps:2,transfer_mode:2 }
+    let buf = Vec.filled<u8>(65536,174u8)
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    let b = BoxC { x:0.0,y:0.16,z:0.16,width:0.2,depth:0.16,height:0.2,vx:nan,vy:0.0,vz:0.0 }
+    assert deluge_checkpoint_create(cfg,b,mut buf) < 0 && buf[0] == 174
+    let xyz = Vec.filled<f32>(1536,0.0)
+    cfg.transfer_mode = 3
+    assert deluge_simulate_column_xyz(cfg,mut xyz) < 0
+    assert deluge_extract_ply(xyz[..4],0.08,1.0,mut buf) < 0
+    assert deluge_extract_ply(xyz[..6],0.08,nan,mut buf) < 0
+    let rc = RenderConfigC { width:0xffff_ffffu32,height:0xffff_ffffu32,samples:1,tonemap:3,samples_per_cell:1.0,cell_h:0.08,sky_preset:0,denoise_passes:1 }
+    let liquid = LiquidC { ior:1.333,roughness:0.0,ext_r:0.0,ext_g:0.0,ext_b:0.0,ret_r:0.0,ret_g:0.0,ret_b:0.0 }
+    assert deluge_render_rgb8(xyz,rc,liquid,mut buf) < 0
+}

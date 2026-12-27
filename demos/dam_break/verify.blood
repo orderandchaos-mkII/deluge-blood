@@ -1,0 +1,76 @@
+// Independent reduction of the sampled front trajectory. The CSV reporter
+// interpolates forward while this check works backward from the upper sample.
+namespace dam
+
+priv fn arrival(front: [f64],target: f64) -> f64 {
+    for i in 1..front.len() {
+        if front[i-1] < target && front[i] >= target {
+            let lag = (front[i]-target)/(front[i]-front[i-1])
+            return (i.to_f64()-lag)*std.f64.sqrt(2.0)/40.0
+        }
+    }
+    assert false
+    -1.0
+}
+
+priv fn verify_case(cells: u64,affine: bool) -> [f64;4] needs { std.tasks.Tasks } {
+    let serial = column(cells,affine,0.98)
+    let pooled = column(cells,affine,0.98)
+    let initial = serial.volume()
+    let count = 128*cells*cells
+    let stations = Stations {}
+    let front = Vec.filled<f64>(121,0.0)
+    let h = Vec.filled<f64>(121,0.0)
+    for frame in 0..121u64 {
+        let tau = frame.to_f64()/40.0
+        let end = tau*std.f64.sqrt(BASE.to_f64()/9.81)
+        sample_until(mut serial,end,false)
+        sample_until(mut pooled,end,true)
+        assert std.f64.abs(serial.time-tau*std.f64.sqrt(0.05715/9.81)) < 2.0e-8
+        assert serial.time == pooled.time && serial.tick == pooled.tick
+        assert serial.particles.len() == count && pooled.particles.len() == count
+        assert serial.volume() == initial && pooled.volume() == initial && initial > 0.0
+        let a = serial.particles.view_of()
+        let b = pooled.particles.view_of()
+        assert a.x == b.x && a.y == b.y && a.z == b.z
+        assert a.vx == b.vx && a.vy == b.vy && a.vz == b.vz
+        assert serial.pressure == pooled.pressure
+        let r = serial.stats
+        assert r.initial == pooled.stats.initial && r.iterations == pooled.stats.iterations && r.final_rms == pooled.stats.final_rms
+        assert r.final_rms >= 0.0 && r.final_rms <= 1.001*std.num.max(1.0e-7f32,r.initial*0.0001)
+        let m = measure(serial,BASE)
+        assert m.energy > 0.0 && m.energy < 1.01
+        front[frame] = m.z.to_f64()
+        h[frame] = m.column.to_f64()
+        record_sample(mut stations,frame,front[frame],h[frame])
+    }
+    assert serial.save_checkpoint() == pooled.save_checkpoint()
+    let t0 = arrival(front,1.44)
+    let result = [arrival(front,3.0)-t0,arrival(front,4.11)-t0,h[40],h[80]]
+    assert std.f64.abs(result[0]-(stations.times[1]-stations.times[0])) < 1.0e-12
+    assert std.f64.abs(result[1]-(stations.times[2]-stations.times[0])) < 1.0e-12
+    assert result[2] == stations.h1 && result[3] == stations.h2
+    result
+}
+
+priv fn verify_column(full: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ref = [1.320f64,2.140,0.806,0.500]
+    std.sys.Stdio.write_out("mode cells ΔT(3) ΔT(4.11) H(1) H(2) and signed errors (%)\n")?
+    for affine in [false,true] {
+        let label = if affine { "APIC" } else { "FLIP 0.98" }
+        for cells in [12u64,24,48] {
+            if !full && cells == 48 { continue }
+            let values = verify_case(cells,affine)
+            let row = "$label $cells"
+            for v in values { row.push(" "); row.push(std.text.fmt_f64_fixed(v,6)) }
+            for i in 0..4u64 {
+                let error = values[i]/ref[i]-1.0
+                row.push(" ")
+                row.push(std.text.fmt_f64_fixed(100.0*error,3))
+                // Regression ceiling, separate from experimental uncertainty.
+                assert std.f64.abs(error) < 0.08
+            }
+            std.sys.Stdio.write_out("$row\n")?
+        }
+    }
+}

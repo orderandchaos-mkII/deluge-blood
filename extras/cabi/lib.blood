@@ -72,7 +72,7 @@ pub fn c_types_header() -> str {
     ])
 }
 
-/// Frozen v1.0.0 C11 ABI version (`(major << 16) | (minor << 8) | patch`).
+/// C11 ABI version. The frozen 1.0 interface returns 0x01000000.
 @export("deluge_abi_version")
 pub fn deluge_abi_version() -> u32 {
     0x0100_0000u32
@@ -89,14 +89,49 @@ priv fn make_options_c(cfg: SimConfigC) -> deluge.Options {
     deluge.Options { transfer, viscosity: cfg.viscosity, advection: .Midpoint, preconditioner: .Multigrid }
 }
 
+priv fn valid_config(cfg: SimConfigC) -> bool {
+    cfg.transfer_mode <= 2 && cfg.viscosity >= 0.0 && std.f32.is_finite(cfg.viscosity) &&
+    std.f32.is_finite(cfg.cell_h*cfg.cell_h) && cfg.cell_h*cfg.cell_h > 0.0
+}
+
+priv fn valid_box(b: BoxC) -> bool {
+    for v in [b.x,b.y,b.z,b.width,b.depth,b.height,b.vx,b.vy,b.vz] {
+        if !std.f32.is_finite(v) { return false }
+    }
+    b.width > 0.0 && b.depth > 0.0 && b.height > 0.0 && std.f32.is_finite(b.vx*b.vx+b.vy*b.vy+b.vz*b.vz)
+}
+
+priv fn run_steps(mut sim: deluge.Solver,cfg: SimConfigC) -> bool {
+    if sim.tick >= 0xffff_ffff_ffff_ffffu64-cfg.steps.to_u64() { return false }
+    for _ in 0..cfg.steps.to_u64() {
+        let bound = sim.step_bound(sim.speed(),0.75)
+        if !(bound > 0.0 && std.f32.is_finite(bound)) { return false }
+        sim.step(std.num.min(cfg.dt,bound))
+    }
+    true
+}
+
+priv fn write_points(sim: deluge.Solver,mut xyz: [f32]) -> i32 {
+    let pv = sim.particles.view_of()
+    let count = std.num.min(pv.x.len(),xyz.len()/3)
+    for i in 0..count {
+        xyz[3*i] = pv.x[i]
+        xyz[3*i+1] = pv.y[i]
+        xyz[3*i+2] = pv.z[i]
+    }
+    count.to_i32()
+}
+
 /// Create a stateful solver checkpoint (`CKP1`, zstd-compressed) seeded with `box`.
 /// Writes bytes into `out_ckp` and returns byte count (> 0), or negative on error
 /// (`-4` if `out_ckp` is too small).
 @export("deluge_checkpoint_create")
 pub fn deluge_checkpoint_create(cfg: SimConfigC, b: BoxC, mut out_ckp: [u8]) -> i32 {
     let .Ok(grid) = try deluge.Grid.from_dimensions(cfg.width, cfg.depth, cfg.height, cfg.cell_h) else { return -1 }
-    if !(cfg.viscosity >= 0.0 && std.f32.is_finite(cfg.viscosity)) { return -2 }
-    let .Ok(sim) = try deluge.Solver.from_options(grid, grid.capacity(b.width * b.depth * b.height), make_options_c(cfg)) else {
+    if !valid_config(cfg) || !valid_box(b) { return -2 }
+    // The seed is clipped to the physical domain. Never preallocate using
+    // the caller's unbounded, possibly off-domain, bounding-box volume.
+    let .Ok(sim) = try deluge.Solver.from_options(grid,0,make_options_c(cfg)) else {
         return -3
     }
     sim.fill(deluge.bounds(b.x, b.y, b.z, b.width, b.depth, b.height), b.vx, b.vy, b.vz)
@@ -106,45 +141,44 @@ pub fn deluge_checkpoint_create(cfg: SimConfigC, b: BoxC, mut out_ckp: [u8]) -> 
     ckp.len().to_i32()
 }
 
-/// Advance a `CKP1` solver checkpoint by `cfg.steps` substeps, writing the new
+/// Advance a compatible solver checkpoint by `cfg.steps` substeps, writing the new
 /// checkpoint into `out_ckp` (length stored in `out_ckp_len[0]`) and marker
-/// `(x, y, z)` positions into `out_xyz`. Returns particle count, or negative on error.
+/// `(x, y, z)` positions into `out_xyz`. Returns the full particle count.
+/// On -6 the length slot reports required particles, on -4 required
+/// checkpoint bytes. Neither data buffer is modified in either case.
 @export("deluge_checkpoint_step")
 pub fn deluge_checkpoint_step(in_ckp: [u8], cfg: SimConfigC, mut out_ckp: [u8], mut out_ckp_len: [u32], mut out_xyz: [f32]) -> i32 {
     if out_ckp_len.is_empty() { return -1 }
     let .Ok(grid) = try deluge.Grid.from_dimensions(cfg.width, cfg.depth, cfg.height, cfg.cell_h) else { return -1 }
-    if !(cfg.dt > 0.0 && std.f32.is_finite(cfg.dt) && cfg.viscosity >= 0.0 && std.f32.is_finite(cfg.viscosity)) { return -2 }
+    if !(valid_config(cfg) && cfg.dt > 0.0 && std.f32.is_finite(cfg.dt)) { return -2 }
     let .Ok(sim) = try deluge.Solver.from_options(grid, 0, make_options_c(cfg)) else { return -3 }
     let .Ok(_) = try sim.load_checkpoint(in_ckp) else { return -5 }
-    for _ in 0..cfg.steps.to_u64() {
-        let bound = sim.step_bound(sim.speed(), 0.75)
-        sim.step(std.num.min(cfg.dt, bound))
+    if !run_steps(mut sim,cfg) { return -2 }
+    if sim.particles.len() > out_xyz.len()/3 {
+        out_ckp_len[0] = sim.particles.len().to_u32()
+        return -6
     }
     let next = sim.save_checkpoint()
-    if next.len() > out_ckp.len() { return -4 }
+    if next.len() > out_ckp.len() {
+        out_ckp_len[0] = next.len().to_u32()
+        return -4
+    }
     std.slice.copy_from(mut out_ckp[..next.len()], next)
     out_ckp_len[0] = next.len().to_u32()
-    let pv = sim.particles.view_of()
-    let max_pts = out_xyz.len() / 3
-    let count = std.num.min(pv.x.len(), max_pts)
-    for i in 0..count {
-        out_xyz[3 * i] = pv.x[i]
-        out_xyz[3 * i + 1] = pv.y[i]
-        out_xyz[3 * i + 2] = pv.z[i]
-    }
-    count.to_i32()
+    write_points(sim,mut out_xyz)
 }
 
 /// Reconstruct an isosurface from `xyz` and write a binary little-endian PLY mesh
 /// into `out_ply`. Returns PLY byte count, or negative on error (`-4` if buffer too small).
 @export("deluge_extract_ply")
 pub fn deluge_extract_ply(xyz: [f32], cell_h: f32, samples_per_cell: f32, mut out_ply: [u8]) -> i32 {
-    if xyz.len() < 3 || cell_h <= 0.0 { return -1 }
+    if xyz.len() < 3 || xyz.len()%3 != 0 || !(cell_h > 0.0 && std.f32.is_finite(cell_h)) ||
+        !std.f32.is_finite(samples_per_cell) { return -1 }
     let opt = deluge.SurfaceOptions { samples_per_cell: deluge.cap(samples_per_cell, 1.0, 4.0) }
     let .Ok(field) = try deluge.reconstruct(xyz, cell_h, opt) else { return -2 }
     let mesh = deluge.extract_mesh(field)
     let ply = mesh.to_ply()
-    if ply.len() > out_ply.len() { return -4 }
+    if ply.len() > 2147483647 || ply.len() > out_ply.len() { return -4 }
     std.slice.copy_from(mut out_ply[..ply.len()], ply)
     ply.len().to_i32()
 }
@@ -157,27 +191,16 @@ pub fn deluge_simulate_column_xyz(cfg: SimConfigC, mut out_xyz: [f32]) -> i32 {
     let .Ok(grid) = try deluge.Grid.from_dimensions(cfg.width, cfg.depth, cfg.height, cfg.cell_h) else {
         return -1
     }
-    if !(cfg.dt > 0.0 && std.f32.is_finite(cfg.dt) && cfg.viscosity >= 0.0 && std.f32.is_finite(cfg.viscosity)) {
+    if !(valid_config(cfg) && cfg.dt > 0.0 && std.f32.is_finite(cfg.dt)) {
         return -2
     }
-    let .Ok(sim) = try deluge.Solver.from_options(grid, grid.capacity(cfg.width * cfg.depth * cfg.height * 0.25), make_options_c(cfg)) else {
+    let .Ok(sim) = try deluge.Solver.from_options(grid, 0, make_options_c(cfg)) else {
         return -3
     }
     let col = deluge.bounds(0.0, cfg.depth * 0.25, cfg.height * 0.35, cfg.width * 0.6, cfg.depth * 0.4, cfg.height * 0.6)
     sim.fill(col, 0.0, 0.0, 0.0)
-    for _ in 0..cfg.steps.to_u64() {
-        let bound = sim.step_bound(sim.speed(), 0.75)
-        sim.step(std.num.min(cfg.dt, bound))
-    }
-    let pv = sim.particles.view_of()
-    let max_pts = out_xyz.len() / 3
-    let count = std.num.min(pv.x.len(), max_pts)
-    for i in 0..count {
-        out_xyz[3 * i] = pv.x[i]
-        out_xyz[3 * i + 1] = pv.y[i]
-        out_xyz[3 * i + 2] = pv.z[i]
-    }
-    count.to_i32()
+    if !run_steps(mut sim,cfg) { return -2 }
+    write_points(sim,mut out_xyz)
 }
 
 /// Reconstruct a particle cloud and ray-trace RGB8 pixels into `out_rgb`.
@@ -186,7 +209,9 @@ pub fn deluge_simulate_column_xyz(cfg: SimConfigC, mut out_xyz: [f32]) -> i32 {
 pub fn deluge_render_rgb8(xyz: [f32], cfg: RenderConfigC, liq: LiquidC, mut out_rgb: [u8]) -> i32 {
     let w = cfg.width.to_u64()
     let h = cfg.height.to_u64()
-    if w == 0 || h == 0 || cfg.samples == 0 || out_rgb.len() < w * h * 3 { return -1 }
+    if w == 0 || h == 0 || cfg.samples == 0 || w > out_rgb.len()/3/h || w > 268435456/h ||
+        cfg.tonemap > 3 || cfg.sky_preset > 3 || cfg.denoise_passes > 4 ||
+        !std.f32.is_finite(cfg.samples_per_cell) { return -1 }
     let settings = optics.RenderSettings.new(.Preview, w, h)
     settings.surface.samples_per_cell = deluge.cap(cfg.samples_per_cell, 1.0, 8.0)
     settings.exposure.samples = cfg.samples.to_u64()

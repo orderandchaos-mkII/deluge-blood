@@ -63,8 +63,43 @@ priv fn measure(s: deluge.Solver, a: f32) -> Measurements {
     Measurements { z: (ymax+g.h*0.25)/a, column, mass_depth, energy: energy.to_f32(), peak: std.f32.sqrt(peak),depth_front: front }
 }
 
+priv const BASE: f32 = 0.05715
+
+priv fn column(resolution: u64,affine: bool,ratio: f32) -> deluge.Solver {
+    let a = BASE
+    let h = a / resolution.to_f32()
+    // A shallow span with free slip models plane symmetry in a 3D solve.
+    let width = 8.0*h
+    let grid = deluge.Grid.new(width,5.5*a,3.0*a,h)
+    let transfer: deluge.Transfer = if affine { .Apic } else if ratio == 0.0 { .Pic } else { .Flip { fraction: ratio } }
+    let config = deluge.Options { relative_tolerance: 0.0001, max_iterations: 140, restitution:[0.16,0.14,0.12],
+                                  absolute_tolerance: 0.0000001, transfer }
+    let sim = deluge.Solver.new(grid,grid.capacity(width*2.15*a*a),config)
+    sim.fill(deluge.bounds(0.0,0.5*a,a,width,a,2.0*a),0.0,0.0,0.0)
+    sim
+}
+
+priv fn sample_until(mut sim: deluge.Solver,end: f64,pooled: bool) needs { std.tasks.Tasks } {
+    while sim.time + 0.000000001 < end {
+        let dt = std.num.min((end-sim.time).to_f32(),sim.step_bound(sim.speed(),0.75))
+        if pooled {
+            sim.step_parallel(dt)
+        } else { sim.step(dt) }
+    }
+}
+
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.tasks.PoolTasks } { run_dam()? }
+}
+
+priv fn run_dam() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+                  fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let args = std.os.args()
+    if args.len() > 0 && args[0] == "verify" {
+        if args.len() > 2 || (args.len() == 2 && args[1] != "full") { fail std.Malformed { at:1 } }
+        verify_column(args.len() == 2)?
+        return
+    }
     let pooled = false
     let summary = false
     if args.len() > 3 {
@@ -79,16 +114,8 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sy
     let affine = args.len() > 2 && args[2] == "apic"
     let ratio = if args.len() > 2 && !affine { std.num.parse_f32(args[2])? } else { 0.98f32 }
     assert resolution >= 4 && resolution <= 96 && resolution%4 == 0
-    let a = 0.05715f32
-    let h = a / resolution.to_f32()
-    // A shallow span with free slip models plane symmetry in a 3D solve.
-    let width = 8.0*h
-    let grid = deluge.Grid.new(width,5.5*a,3.0*a,h)
-    let transfer: deluge.Transfer = if affine { .Apic } else if ratio == 0.0 { .Pic } else { .Flip { fraction: ratio } }
-    let config = deluge.Options { relative_tolerance: 0.0001, max_iterations: 140, restitution:[0.16,0.14,0.12],
-                                  absolute_tolerance: 0.0000001, transfer }
-    let sim = deluge.Solver.new(grid,grid.capacity(width*2.15*a*a),config)
-    sim.fill(deluge.bounds(0.0,0.5*a,a,width,a,2.0*a),0.0,0.0,0.0)
+    let a = BASE
+    let sim = column(resolution,affine,ratio)
     let stations = Stations {}
     let watch = std.time.Timer.start()
     let scale = std.f64.sqrt(a.to_f64()/9.81)
@@ -99,12 +126,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sy
     for frame in 0..=frames {
         let tau = frame.to_f64()/40.0
         let end = tau*scale
-        while sim.time + 0.000000001 < end {
-            let dt = std.num.min((end-sim.time).to_f32(),sim.step_bound(sim.speed(),0.75))
-            if pooled {
-                provide { std.tasks.PoolTasks } { sim.step_parallel(dt) }
-            } else { sim.step(dt) }
-        }
+        sample_until(mut sim,end,pooled)
         assert sim.particles.len() == start && sim.volume() == initial
         let r = sim.stats
         let m = measure(sim,a)
