@@ -14,13 +14,16 @@ priv struct SurfaceRow {
 
 priv struct SurfacePressure {
     rows: Vec<SurfaceRow> = []
+    vertices: Vec<CurvatureSample> = []
+    links: Vec<SurfaceLink> = []
+    coeff: [f32;47] = [0.0;47]
     color: Vec<f32> = []
     scratch: Vec<f32> = []
 }
 
-// Two passes of the order-eight binomial kernel along each axis give
-// variance 4 h^2 in that direction. Reflect at each solid face, including
-// a second reflection for channels narrower than the four-cell reach.
+// Two passes of the order-six binomial kernel along each axis give
+// variance 3 h^2 in that direction. Reflect at each solid face, including
+// a second reflection for channels narrower than the three-cell reach.
 @overflow(wrap)
 priv fn smooth_indicator(src: [f32], mut dst: [f32], solid: [u8], step: u64, slab: u64) {
     for i in slab..src.len()-slab {
@@ -31,9 +34,7 @@ priv fn smooth_indicator(src: [f32], mut dst: [f32], solid: [u8], step: u64, sla
         let rr = if r == i { l } else if solid[r+step] == 0 { r+step } else { r }
         let lll = if l == i { rr } else if ll == l { i } else if solid[ll-step] == 0 { ll-step } else { ll }
         let rrr = if r == i { ll } else if rr == r { i } else if solid[rr+step] == 0 { rr+step } else { rr }
-        let l4 = if l == i { rrr } else if ll == l { r } else if lll == ll { l } else if solid[lll-step] == 0 { lll-step } else { lll }
-        let r4 = if r == i { lll } else if rr == r { l } else if rrr == rr { r } else if solid[rrr+step] == 0 { rrr+step } else { rrr }
-        dst[i] = (src[l4]+src[r4]+8.0*(src[lll]+src[rrr])+28.0*(src[ll]+src[rr])+56.0*(src[l]+src[r])+70.0*src[i])/256.0
+        dst[i] = (src[lll]+src[rrr]+6.0*(src[ll]+src[rr])+15.0*(src[l]+src[r])+20.0*src[i])/64.0
     }
 }
 
@@ -85,11 +86,27 @@ priv fn deposit_indicator(mut color: [f32], particles: Particle.SoA, weights: [f
     }
 }
 
+// A diagonal is eligible only if a monotone path through liquid joins
+// the two samples. Do not blend through an intervening gap or obstacle.
+@inline
+@overflow(wrap)
+priv fn liquid_path(wet: [u8],i: u64,j: u64,x: u64,y: u64,z: u64) -> bool {
+    if x == i || y == i || z == i {
+        if x == i { return y == i || z == i || wet[y] != 0 || wet[z] != 0 }
+        if y == i { return z == i || wet[x] != 0 || wet[z] != 0 }
+        return wet[x] != 0 || wet[y] != 0
+    }
+    let px = wet[j+i-x] != 0
+    let py = wet[j+i-y] != 0
+    let pz = wet[j+i-z] != 0
+    (wet[x] != 0 && (py || pz)) || (wet[y] != 0 && (px || pz)) || (wet[z] != 0 && (px || py))
+}
+
 // Build the pressure domain after transfer and viscosity, before right-hand
 // side assembly. A marker may cross the cell face while the free surface
 // still lies below the next pressure sample. Keep the marker and its mass.
-// Only drop the pressure node when there is a neighbouring liquid sample
-// and an actual exposed face. A thin sheet or a sealed tank keeps its nodes.
+// Only drop a pressure node exposed to air when a liquid centre
+// supports it within a connected 3x3x3 neighbourhood. A thin sheet or a sealed tank keeps its nodes.
 @overflow(wrap)
 priv fn pressure_domain(mut s: Solver) {
     let g = s.grid
@@ -111,6 +128,21 @@ priv fn pressure_domain(mut s: Solver) {
                 if s.solid[j] != 0 { continue }
                 if s.occupied[j] == 0 { exposed = true }
                 else if c[j] >= 0.5 { supported = true }
+            }
+        }
+        // A marker in the last corner of a cut cell may see solid or
+        // lightly filled faces only. When its immediate neighbours are
+        // removed it would otherwise become an isolated pressure node.
+        if exposed && !supported {
+            for z in [i-g.slab,i,i+g.slab] {
+                for y in [i-g.nx,i,i+g.nx] {
+                    for x in [i-1,i,i+1] {
+                        let j = x+y+z-i-i
+                        if c[j] >= 0.5 && s.occupied[j] != 0 && liquid_path(s.occupied,i,j,x,y,z) {
+                            supported = true
+                        }
+                    }
+                }
             }
         }
         if exposed && supported {
@@ -156,10 +188,11 @@ priv fn outward_normal(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> 
 // excludes changes of normal along itself, including a sign reversal
 // across a thin flat sheet. Convex drops have positive pressure jumps.
 @overflow(wrap)
-priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> f32 {
+priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> CurvatureSample {
     let n = outward_normal(color,solid,i,strides)
-    if n[3] == 0.0 { return 0.0 }
+    if n[3] == 0.0 { return CurvatureSample { n:[0.0,0.0,0.0],value:0.0 } }
     let k = 0.0f32
+    let dnormal = [[0.0f32;3];3]
     for a in 0..3u64 {
         let d = strides[a]
         let lo = outward_normal(color,solid,i-d,strides)
@@ -176,26 +209,40 @@ priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) 
         let trace = 0.0f32
         for b in 0..3u64 {
             let grad = (8.0*(hi[b]-lo[b])-(rr[b]-ll[b]))/12.0
+            dnormal[a][b] = grad
             dn += grad*n[b]
             if a == b { trace = grad }
         }
         k += trace-n[a]*dn
     }
     // Estimate the distance to the interface, positive inside. For
-    // a locally spherical boundary blurred with variance V, the planar
+    // a smooth boundary blurred with variance V, the planar
     // inverse slope is sqrt(2*pi*V) and the first curvature shift is
     // V*k/2. The trilinear hat adds 1/6 to the binomial variance.
-    let variance = 4.0f32+1.0/6.0
+    let variance = 3.0f32+1.0/6.0
     let slope = std.f32.sqrt(2.0*std.f32.PI*variance)
     let distance = cap((color[i]-0.5)*slope+0.5*variance*k,-0.8660254,0.8660254)
-    // Transport the centre curvature to the concentric interface.
-    // Bound the distance by half a cell diagonal and the gain by two.
     // Fade the jump when opposing gradients cancel. Small sampling
     // errors otherwise produce a full-strength force on a single layer.
     // Reach full strength at half the nominal planar slope.
     let t = cap(2.0*n[3]*slope,0.0,1.0)
     let mask = t*t*(3.0-2.0*t)
-    mask * k / std.num.max(0.5f32,1.0+0.5*k*distance)
+    // The tangential derivative has trace k and determinant
+    // K = n^T cof(Dn) n. Recover the two principal curvatures and
+    // transport each to the offset surface separately. A cylinder
+    // has one nonzero term, a sphere two equal terms. Bound the
+    // distance by half a cell diagonal and the gain of each by two.
+    let gaussian = 0.0f32
+    for a in 0..3u64 {
+        let u = dnormal[(a+1)%3]
+        let v = dnormal[(a+2)%3]
+        gaussian += n[a]*(n[0]*(u[1]*v[2]-u[2]*v[1])+n[1]*(u[2]*v[0]-u[0]*v[2])+n[2]*(u[0]*v[1]-u[1]*v[0]))
+    }
+    let delta = std.f32.sqrt(std.num.max(0.0f32,0.25*k*k-gaussian))
+    let x = 0.5*k+delta
+    let y = 0.5*k-delta
+    let value = mask*(x/std.num.max(0.5f32,1.0+x*distance)+y/std.num.max(0.5f32,1.0+y*distance))
+    CurvatureSample { n:[n[0],n[1],n[2]],value }
 }
 
 // The cell-centred hat scatters to at most one neighbour in each
@@ -207,10 +254,50 @@ priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) 
 priv fn face_height(c: [f32],solid: [u8],i: u64,inward: u64,outer: u64,both: bool) -> f32 {
     let v = c[i]+(c[inward]+c[outer])
     if both { return 0.5*v }
-    if solid[inward] != 0 { return v-0.5 }
+    if solid[inward] != 0 { return c[i]+c[outer]-0.5 }
     if c[i] < 0.5 || c[outer] >= 0.5 { return 0.5 }
     if c[inward]-c[outer] < 0.5 { return (c[i]-0.5)/(c[i]-c[outer]) }
     v-1.5
+}
+
+// A [1 2 1] tensor filter across the tangential plane reduces
+// sensitivity to marker placement. Blend only columns which cross
+// the same interface. Invalid columns contribute the central height.
+@inline
+@overflow(wrap)
+priv fn column_difference(c: [f32],solid: [u8],wet: [u8],i: u64,inward: u64,outer: u64,j: u64) -> f32 {
+    let inner = inward+j-i
+    let near = outer+j-i
+    let far = inner+inner-j
+    if wet[j] == 0 || wet[inner] == 0 || wet[near] != 0 || solid[near] != 0 ||
+       (solid[far] == 0 && wet[far] == 0) ||
+       c[inner]-c[near] < 0.5 || c[j] < 0.5 || c[near] >= 0.5 { return 0.0 }
+    (c[j]-c[i])+((c[inner]-c[inward])+(c[near]-c[outer]))
+}
+
+@inline
+@overflow(wrap)
+priv fn smooth_distance(c: [f32],solid: [u8],wet: [u8],i: u64,inward: u64,outer: u64,both: bool,a: u64,b: u64) -> f32 {
+    // In a two-cell sheet the inward sample also loses volume to air.
+    // Integrate each side from the shared face. Together the two
+    // heights and the centre spacing then recover the entire column.
+    let far = inward+inward-i
+    if !both && solid[inward] == 0 && solid[far] == 0 && wet[far] == 0 {
+        return c[i]+c[outer]-0.5
+    }
+    let raw = face_height(c,solid,i,inward,outer,both)
+    if both || solid[inward] != 0 || c[i] < 0.5 || c[outer] >= 0.5 || c[inward]-c[outer] < 0.5 { return raw }
+    let sum = 0.0f32
+    for x in [i-a,i+a] {
+        sum += 2.0*column_difference(c,solid,wet,i,inward,outer,x)
+        for y in [i-b,i+b] {
+            let ax = if solid[x] != 0 { i } else { x }
+            let by = if solid[y] != 0 { i } else { y }
+            sum += column_difference(c,solid,wet,i,inward,outer,ax+by-i)
+        }
+    }
+    for y in [i-b,i+b] { sum += 2.0*column_difference(c,solid,wet,i,inward,outer,y) }
+    raw+sum/16.0
 }
 
 // A surface row can have more than one air neighbour. Keep each
@@ -237,7 +324,8 @@ priv fn apply_surface_terms(mut s: Solver,dt: f32) {
             if s.config.ghost_surface {
                 let outer = if left { i-d } else { i+d }
                 let inner = if left { i+d } else { i-d }
-                let distance = face_height(s.surface_pressure.color,s.solid,i,inner,outer,left && right)
+                let distance = smooth_distance(s.surface_pressure.color,s.solid,s.occupied,i,inner,outer,
+                                               left && right,strides[(axis+1)%3],strides[(axis+2)%3])
                 theta = cap(distance,0.05,1.0)
             }
             w[axis] = base/theta
@@ -249,12 +337,23 @@ priv fn apply_surface_terms(mut s: Solver,dt: f32) {
         s.stencil[2*j+1] += total-air*base
         s.surface_pressure.rows.push(SurfaceRow { cell:s.active[j],slot:j.to_u32(),w,total,jump:0.0 })
     }
-    if scale <= 0.0 { return }
+    if scale <= 0.0 || s.surface_pressure.rows.is_empty() { return }
     smooth_surface(mut s.surface_pressure,s.solid,g)
+    s.surface_pressure.vertices.clear()
+    s.surface_pressure.vertices.reserve(s.surface_pressure.rows.len())
+    for row in s.surface_pressure.rows {
+        let i = row.cell.to_u64()
+        let sample = surface_curvature(s.surface_pressure.color,s.solid,i,strides)
+        s.surface_pressure.vertices.push(sample)
+    }
+    // The projector clears its map after each solve. Return it in
+    // the same state before assigning pressure equation numbers.
+    if s.pcg.map.len() != g.size { s.pcg.map = Vec.filled<u32>(g.size,0) }
+    link_surface(mut s.surface_pressure,mut s.pcg.map,s.occupied,s.solid,g)
+    filter_curvature(mut s.surface_pressure)
     for row in mut s.surface_pressure.rows {
-        let jump = scale*surface_curvature(s.surface_pressure.color,s.solid,row.cell.to_u64(),strides)
-        row.jump = jump
-        s.stencil[2*row.slot.to_u64()] += row.total*jump
+        row.jump *= scale
+        s.stencil[2*row.slot.to_u64()] += row.total*row.jump
     }
 }
 

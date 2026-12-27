@@ -12,32 +12,46 @@ priv fn period() -> f64 {
     2.0*std.f64.PI*std.f64.sqrt(r*r*r/(8.0*SIGMA.to_f64()))
 }
 
+@derive(Copy)
+priv struct Shape {
+    tube: bool = false
+    cavity: bool = false
+}
+
 // Four placements at every radius. Change the offset and the sampling
 // independently. Allow ten cells of air around the nominal sphere.
-priv fn make_drop(n: u64, placement: u64, stretch: f32, tight: bool) -> (deluge.Solver,u64) {
+priv fn make_shape(n: u64, placement: u64, shape: Shape, stretch: f32, tight: bool) -> (deluge.Solver,u64) {
     let h = R/n.to_f32()
     let width = (2*n+20).to_f32()*h
-    let g = deluge.Grid.new(width,width,width,h)
+    // A cylinder spans four cells between neutral contact planes.
+    let depth = if shape.tube { 4.0*h } else { width }
+    let g = deluge.Grid.new(width,width,depth,h)
     let opt = deluge.Options {
         gravity:0.0, transfer:.Apic, advection:.Midpoint, preconditioner:.Multigrid,
-        ghost_surface:true, surface_tension:SIGMA, max_iterations:160,
+        ghost_surface:true, surface_tension:SIGMA, max_iterations:if shape.cavity { 240u64 } else { 160u64 },
         relative_tolerance:if tight { 1.0e-6f32 } else { 1.0e-4f32 },
         absolute_tolerance:if tight { 1.0e-9f32 } else { 1.0e-8f32 }
     }
     if placement >= 2 { opt.seeding = .Stratified { seed:42,jitter:0.72 } }
-    let s = deluge.Solver.new(g,40*n*n*n,opt)
+    let capacity = if shape.cavity || shape.tube { 8*g.size } else { 40*n*n*n }
+    let s = deluge.Solver.new(g,capacity,opt)
     let delta = if placement%2 == 0 { 0.0f32 } else { h }
     let x0 = 0.37*delta
     let y0 = 0.5*width+0.22*delta
-    let z0 = 0.5*width-0.17*delta
+    let z0 = 0.5*depth-0.17*delta
     // Scale the polar axis by S and the equatorial axes by 1/sqrt(S).
     s.seed { x,y,z =>
         let a = x-x0
         let b = y-y0
-        let c = (z-z0)/stretch
-        if (a*a+b*b)*stretch+c*c < R*R { .Some([0.0,0.0,0.0]) } else { .None }
+        let c = if shape.tube { 0.0f32 } else { (z-z0)/stretch }
+        let inside = (a*a+b*b)*stretch+c*c < R*R
+        if inside != shape.cavity { .Some([0.0,0.0,0.0]) } else { .None }
     }
     (move s,g.cell(x0,y0,z0))
+}
+
+priv fn make_drop(n: u64, placement: u64, stretch: f32, tight: bool) -> (deluge.Solver,u64) {
+    make_shape(n,placement,Shape {},stretch,tight)
 }
 
 // Set the capillary limit explicitly so the same program also measures
@@ -66,8 +80,21 @@ priv fn speed_ratios(s: deluge.Solver) -> (f64,f64) {
     (std.f64.sqrt(sum/p.x.len().to_f64()/unit),std.f64.sqrt(peak/unit))
 }
 
-priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (s,centre) = make_drop(n,placement,1.0,true)
+priv struct Jump {
+    centre: f64
+    mean: f64
+    local_rms: f64
+    worst: f64
+    rms: f64
+    peak: f64
+    residual: f32
+    marked: u64
+    cells: u64
+    isolated: u64
+}
+
+priv fn measure_jump(n: u64, placement: u64, shape: Shape) -> Jump {
+    let (s,centre) = make_shape(n,placement,shape,1.0,true)
     let g = s.grid
     let wet = Vec.filled<u8>(g.size,0)
     // The pressure solve precedes advection. Check its footprint against
@@ -80,8 +107,13 @@ priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
     }
     let dt = 0.2*safe_step(s)
     s.step(dt)
+    // One principal curvature vanishes on a cylinder. The outward
+    // normal points into an empty cavity, reversing both signs.
     let goal = scaled_jump(g.h,dt)
-    let ratio = s.pressure[centre].to_f64()/goal
+    if shape.tube { goal *= 0.5 }
+    if shape.cavity { goal = -goal }
+    let ratio = if shape.cavity { 0.0f64 } else { s.pressure[centre].to_f64()/goal }
+    let square = 0.0f64
     let mean = 0.0f64
     let worst = 0.0f64
     let cells = 0u64
@@ -92,18 +124,54 @@ priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
         let v = s.pressure[i].to_f64()/goal
         assert std.f64.is_finite(v)
         mean += v
+        square += (v-1.0)*(v-1.0)
         worst = std.num.max(worst,std.f64.abs(v-1.0))
         cells += 1
     }
-    assert cells == s.wet && cells > 0 && cells <= marked && wet[centre] == 2
-    mean /= cells.to_f64()
+    assert cells == s.wet && cells > 0 && cells <= marked
+    if !shape.cavity { assert wet[centre] == 2 }
+    let isolated = 0u64
+    for index in s.pressure_cells() {
+        let i = index.to_u64()
+        let supported = false
+        for d in [1u64,g.nx,g.slab] {
+            if wet[i-d] == 2 || wet[i+d] == 2 { supported = true }
+        }
+        if !supported { isolated += 1 }
+    }
     let (rms,peak) = speed_ratios(s)
+    Jump {
+        centre:ratio,mean:mean/cells.to_f64(),local_rms:std.f64.sqrt(square/cells.to_f64()),
+        worst,rms,peak,residual:s.stats.final_rms,marked,cells,isolated
+    }
+}
+
+priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let v = measure_jump(n,placement,Shape {})
     if check {
-        assert std.f64.abs(ratio-1.0) < 0.01 && std.f64.abs(mean-1.0) < 0.01
-        assert worst < 0.26 && rms < 0.001 && peak < 0.01
+        assert v.isolated == 0
+        assert std.f64.abs(v.centre-1.0) < 0.01 && std.f64.abs(v.mean-1.0) < 0.01
+        assert v.worst < 0.085 && v.rms < 0.001 && v.peak < 0.003
         return
     }
-    std.sys.Stdio.write_out("$n,$placement,$ratio,$mean,$worst,$rms,$peak,${s.stats.final_rms},$marked,$cells\n")?
+    std.sys.Stdio.write_out("$n,$placement,${v.centre},${v.mean},${v.worst},${v.rms},${v.peak},${v.residual},${v.marked},${v.cells}\n")?
+}
+
+priv fn shapes(n: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for tube in [false,true] {
+        let kind = if tube { "cylinder" } else { "sphere" }
+        for cavity in [false,true] {
+            for placement in 0..4u64 {
+                let v = measure_jump(n,placement,Shape { tube,cavity })
+                if check {
+                    assert v.isolated == 0 && std.f64.abs(v.mean-1.0) < 0.01
+                    assert v.local_rms < 0.03 && v.worst < 0.12 && v.peak < 0.003
+                } else {
+                    std.sys.Stdio.write_out("$n,$kind,$cavity,$placement,${v.cells},${v.isolated},${v.mean},${v.local_rms},${v.worst},${v.rms},${v.peak},${v.residual}\n")?
+                }
+            }
+        }
+    }
 }
 
 priv fn rest(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -131,7 +199,7 @@ priv fn rest(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
     }
     mean /= limit
     if check {
-        assert worst < 0.02 && rms < 0.04 && peak < 0.15
+        assert worst < 0.01 && rms < 0.02 && peak < 0.09
         return
     }
     std.sys.Stdio.write_out("$n,$placement,${s.tick},$mean,$worst,$rms,$peak\n")?
@@ -206,13 +274,16 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.
         for n in [4u64,6,8,12,16,24] {
             for placement in 0..4u64 { jump(n,placement,true)? }
         }
+        shapes(8,true)?
         rest(8,3,true)?
         oscillate(8,true)?
-        std.sys.Stdio.write_out("Passed 24 pressure jumps, one sustained rest and one oscillation.\n")?
+        std.sys.Stdio.write_out("Passed 24 drop and 16 shape trials, one sustained rest and one oscillation.\n")?
         return
     }
     if what == "jump" {
         std.sys.Stdio.write_out("radius_cells,placement,centre_ratio,mean_cell_ratio,max_cell_error,rms_speed,peak_speed,residual,marker_cells,pressure_cells\n")?
+    } else if what == "shapes" {
+        std.sys.Stdio.write_out("radius_cells,shape,cavity,placement,pressure_cells,isolated,mean_cell_ratio,rms_cell_error,max_cell_error,rms_speed,peak_speed,residual\n")?
     } else if what == "rest" {
         std.sys.Stdio.write_out("radius_cells,placement,steps,mean_centre_ratio,max_centre_error,max_rms_speed,peak_speed\n")?
     } else if what == "oscillate" {
@@ -222,7 +293,8 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.
     for n in [4u64,6,8,12,16,24] {
         if args.len() == 2 && n != only { continue }
         if what != "jump" && n < 6 { continue }
-        if what == "oscillate" { oscillate(n,false)? }
+        if what == "shapes" { shapes(n,false)? }
+        else if what == "oscillate" { oscillate(n,false)? }
         else {
             for placement in 0..4u64 {
                 if what == "jump" { jump(n,placement,false)? }

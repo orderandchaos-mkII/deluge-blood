@@ -1,0 +1,168 @@
+// Low-pass filtering of the capillary jump along a liquid surface.
+// Averages across the bulk can transfer curvature between unrelated
+// pieces of the liquid. Use a sparse graph on pressure rows instead.
+namespace deluge
+
+@derive(Copy)
+priv struct CurvatureSample {
+    n: [f32;3]
+    value: f32
+    sum: f32 = 0.0
+    degree: f32 = 0.0
+    delta: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct SurfaceLink {
+    a: u32
+    b: u32
+    weight: f32
+}
+
+// The positive cosine to power 64 favours compatible normals.
+// It reaches half weight at about eight degrees.
+@inline
+priv fn normal_weight(dot: f32) -> f32 {
+    if dot <= 0.0 { return 0.0 }
+    let w = std.num.min(1.0f32,dot*dot)
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w *= w
+    w
+}
+
+// Reflect the stencil where both samples share a wall. The centre
+// weight is two in each axis. A reflection adds half of it and flips
+// just the normal component perpendicular to the contact plane.
+@inline
+@overflow(wrap)
+priv fn shared_walls(mask: [u8],i: u64,j: u64,d: u64) -> f32 {
+    let low = mask[i-d] != 0 && mask[j-d] != 0
+    let high = mask[i+d] != 0 && mask[j+d] != 0
+    if low && high { 1.0 } else if low || high { 0.5 } else { 0.0 }
+}
+
+@inline
+@overflow(wrap)
+priv fn link_weight(solid: [u8],g: Grid,i: u64,j: u64,n: [f32;3],m: [f32;3],same: [bool;3]) -> f32 {
+    let x = n[0]*m[0]
+    let y = n[1]*m[1]
+    let z = n[2]*m[2]
+    let w = if i == j { 1.0f32 } else { normal_weight(x+y+z) }
+    let k = 1.0f32
+    if same[0] { k *= 2.0 }
+    if same[1] { k *= 2.0 }
+    if same[2] { k *= 2.0 }
+    let a = if same[0] { shared_walls(solid,i,j,1) } else { 0.0f32 }
+    let b = if same[1] { shared_walls(solid,i,j,g.nx) } else { 0.0f32 }
+    let c = if same[2] { shared_walls(solid,i,j,g.slab) } else { 0.0f32 }
+    if a > 0.0 { w += a*normal_weight(-x+y+z) }
+    if b > 0.0 { w += b*normal_weight(x-y+z) }
+    if c > 0.0 { w += c*normal_weight(x+y-z) }
+    // Three simultaneous reflections only occur on a self edge,
+    // where the reflected normal is opposite and its weight is zero.
+    if a*b > 0.0 { w += a*b*normal_weight(-x-y+z) }
+    if a*c > 0.0 { w += a*c*normal_weight(-x+y-z) }
+    if b*c > 0.0 { w += b*c*normal_weight(x-y-z) }
+    w*k
+}
+
+// Link each surface pair once. The 27-point binomial weights are
+// symmetric and fall off for misaligned normals. Reuse the empty
+// grid-to-row map and clear all touched entries before assembly.
+@overflow(wrap)
+priv fn link_surface(mut surf: SurfacePressure,mut ids: [u32],wet: [u8],solid: [u8],g: Grid) {
+    surf.links.clear()
+    for t in 0..surf.rows.len() {
+        let i = surf.rows[t].cell.to_u64()
+        let n = surf.vertices[t].n
+        let degree = link_weight(solid,g,i,i,n,n,[true,true,true])
+        for z in [i-g.slab,i] {
+            for y in [i-g.nx,i,i+g.nx] {
+                if z == i && y > i { continue }
+                for x in [i-1,i,i+1] {
+                    let j = x+y+z-i-i
+                    if j >= i { break }
+                    let ref = ids[j]
+                    if ref == 0 || !liquid_path(wet,i,j,x,y,z) { continue }
+                    let k = ref.to_u64()-1
+                    let m = surf.vertices[k].n
+                    let w = link_weight(solid,g,i,j,n,m,[x == i,y == i,z == i])
+                    if w == 0.0 { continue }
+                    degree += w
+                    surf.vertices[k].degree += w
+                    surf.links.push(SurfaceLink { a:t.to_u32(),b:k.to_u32(),weight:w })
+                }
+            }
+        }
+        ids[i] = (t+1).to_u32()
+        surf.vertices[t].degree = degree
+    }
+    for row in surf.rows { ids[row.cell.to_u64()] = 0u32 }
+}
+
+// A step in the Chebyshev angle, smoothed with Jackson weights (Weiße
+// et al., The Kernel Polynomial Method, eq. 71). The cutoff and order
+// are numerical choices. A tangent wave roughly thirteen cells long on
+// a flat surface lies near half response. Form suffix sums for the
+// difference recurrence below. Compute once for each pressure workspace.
+priv fn curvature_weights() -> [f32;47] {
+    let alpha = 2.0*std.f64.PI/17.0
+    let theta = std.f64.PI/49.0
+    let cot = std.f64.cos(theta)/std.f64.sin(theta)
+    let terms = [0.0f64;47]
+    let total = alpha
+    for i in 0..terms.len() {
+        let j = (i+1).to_f64()
+        let jackson = ((49.0-j)*std.f64.cos(j*theta)+cot*std.f64.sin(j*theta))/49.0
+        terms[i] = 2.0*jackson*std.f64.sin(j*alpha)/j
+        total += terms[i]
+    }
+    let weights = [0.0f32;47]
+    let sum = 0.0f64
+    for i in 0..terms.len() {
+        let j = terms.len()-1-i
+        sum += terms[j]
+        weights[j] = (sum/total).to_f32()
+    }
+    weights
+}
+
+// S averages the neighbouring values, including the central weight of
+// at least 8 out of at most 64. Symmetric links make S self-adjoint
+// in the degree-weighted inner product, with spectrum in [-3/4,1].
+// Map this interval to [-1,1] by X = I + (8/7)(S-I). Evaluate the
+// Chebyshev series with delta_j = T_j(X) - T_{j-1}(X) so that a constant
+// jump, even on an isolated node, is preserved exactly in floating point.
+@overflow(wrap)
+priv fn filter_curvature(mut surf: SurfacePressure) {
+    if surf.links.is_empty() {
+        for i in 0..surf.rows.len() { surf.rows[i].jump = surf.vertices[i].value }
+        return
+    }
+    if surf.coeff[0] == 0.0 { surf.coeff = curvature_weights() }
+    for j in 0..surf.rows.len() {
+        surf.vertices[j].degree = (8.0/7.0)/surf.vertices[j].degree
+        surf.rows[j].jump = surf.vertices[j].value
+    }
+    for step in 0..surf.coeff.len() {
+        for link in surf.links {
+            let a = link.a.to_u64()
+            let b = link.b.to_u64()
+            let diff = link.weight*(surf.vertices[b].value-surf.vertices[a].value)
+            surf.vertices[a].sum += diff
+            surf.vertices[b].sum -= diff
+        }
+        let scale = if step == 0 { 1.0f32 } else { 2.0f32 }
+        for j in 0..surf.rows.len() {
+            let v = surf.vertices[j]
+            let delta = v.delta+scale*v.sum*v.degree
+            surf.rows[j].jump += surf.coeff[step]*delta
+            surf.vertices[j].value += delta
+            surf.vertices[j].delta = delta
+            surf.vertices[j].sum = 0.0
+        }
+    }
+}

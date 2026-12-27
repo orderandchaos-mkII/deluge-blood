@@ -1,5 +1,5 @@
 // Staggered MAC solver. Pressure and cell type at centers. u, v, w are
-// stored on the negative x, s, z faces. Two guard cells surround the set.
+// stored on the negative x, y, z faces. Two guard cells surround the set.
 namespace deluge
 
 @inline(always)

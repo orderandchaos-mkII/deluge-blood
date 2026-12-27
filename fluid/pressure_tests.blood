@@ -169,8 +169,8 @@ test "capillary curvature is even across a neutral contact plane" {
         let y = 0.5+std.f32.sqrt(0.0625-x*x)
         let i = g.cell(x,y,0.0)
         let j = g.cell(x,y,0.5)
-        let a = surface_curvature(half.surface_pressure.color,half.solid,i,[1u64,g.nx,g.slab])
-        let b = surface_curvature(full.surface_pressure.color,full.solid,j,[1u64,g.nx,g.slab])
+        let a = surface_curvature(half.surface_pressure.color,half.solid,i,[1u64,g.nx,g.slab]).value
+        let b = surface_curvature(full.surface_pressure.color,full.solid,j,[1u64,g.nx,g.slab]).value
         assert std.f32.abs(a-b) < 0.00001
         assert std.f32.abs(b-0.25) < 0.02
     }
@@ -359,7 +359,7 @@ test "air extension averages the two impulses at a narrow gap and never changes 
 test "binomial filtering mirrors repeatedly in channels one to five cells wide" {
     let g = Grid.new(1.0,1.0,1.0,0.125)
     let first = g.cell(-0.4375,0.0625,0.0625)
-    let weights = [1.0f32,8.0,28.0,56.0,70.0,56.0,28.0,8.0,1.0]
+    let weights = [1.0f32,6.0,15.0,20.0,15.0,6.0,1.0]
     for d in [1u64,g.nx,g.slab] {
         for length in 1..=5u64 {
             let mask = Vec.filled<u8>(g.size,1u8)
@@ -372,12 +372,12 @@ test "binomial filtering mirrors repeatedly in channels one to five cells wide" 
             smooth_indicator(src,mut dst,mask,d,g.slab)
             for i in 0..length {
                 let total = 0.0f32
-                for j in 0..9u64 {
-                    let k = (i+j+8*length-4)%(2*length)
+                for j in 0..7u64 {
+                    let k = (i+j+8*length-3)%(2*length)
                     let m = if k < length { k } else { 2*length-k-1 }
                     total += weights[j]*src[first+m*d]
                 }
-                assert dst[first+i*d] == total/256.0
+                assert dst[first+i*d] == total/64.0
             }
         }
     }

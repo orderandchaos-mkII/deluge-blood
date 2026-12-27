@@ -1,0 +1,228 @@
+namespace deluge
+
+// Compare the accelerated difference recurrence with direct evaluation
+// of the cosine series. Two nodes of degree one and link weight w have
+// eigenvalues 1 and 1-2w. This spans the full interval used by the filter.
+priv fn harmonic_response(lambda: f32) -> f32 {
+    let surf = SurfacePressure {}
+    for j in 0..2u64 {
+        let value = if j == 0 { 1.0f32 } else { -1.0f32 }
+        surf.rows.push(SurfaceRow { cell:j.to_u32(),slot:j.to_u32(),w:[0.0;3],total:1.0,jump:0.0 })
+        surf.vertices.push(CurvatureSample { n:[0.0,0.0,1.0],value,degree:1.0 })
+    }
+    surf.links.push(SurfaceLink { a:0,b:1,weight:(1.0-lambda)*0.5 })
+    filter_curvature(mut surf)
+    assert surf.rows[0].jump == -surf.rows[1].jump
+    surf.rows[0].jump
+}
+
+test "curvature filter matches the normalized Jackson series across its stability interval" {
+    let alpha = 2.0*std.f64.PI/17.0
+    let step = std.f64.PI/49.0
+    for i in 0..=128u64 {
+        let angle = std.f64.PI*i.to_f64()/128.0
+        let lambda = (0.125+0.875*std.f64.cos(angle)).to_f32()
+        let result = harmonic_response(lambda)
+        let mass = alpha
+        let value = alpha
+        for k in 1..48u64 {
+            // Independent construction by autocorrelation of the
+            // positive half-sine window in the Jackson kernel.
+            let weight = 0.0f64
+            for j in 1..=48-k {
+                weight += std.f64.sin(j.to_f64()*step)*std.f64.sin((j+k).to_f64()*step)
+            }
+            let term = 4.0*weight*std.f64.sin(k.to_f64()*alpha)/(49.0*k.to_f64())
+            mass += term
+            value += term*std.f64.cos(k.to_f64()*angle)
+        }
+        assert std.f64.abs(result.to_f64()-value/mass) < 0.00001
+        assert result > -0.00001 && result < 1.0001
+    }
+    // A plane away from the walls has a [1,2,1]/4 response per axis.
+    let short = harmonic_response((0.5+0.5*std.f64.cos(2.0*std.f64.PI/8.0)).to_f32())
+    let long = harmonic_response((0.5+0.5*std.f64.cos(2.0*std.f64.PI/24.0)).to_f32())
+    assert short < 0.005 && long > 0.995
+}
+
+test "surface graph requires a wet path and excludes opposite normals" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options {})
+    let a = g.cell(-0.1875,0.3125,0.3125)
+    let b = a+1+g.nx
+    let c = b+g.slab
+    let d = c+1
+    for i in [a,b,c,d] {
+        s.occupied[i] = 1u8
+        let value = if i == a { -0.75f32 } else if i == d { 0.5f32 } else { 0.125f32 }
+        let z = if i == d { -1.0f32 } else { 1.0f32 }
+        s.surface_pressure.rows.push(SurfaceRow { cell:i.to_u32(),slot:0,w:[0.0;3],total:1.0,jump:0.0 })
+        s.surface_pressure.vertices.push(CurvatureSample { n:[0.0,0.0,z],value })
+    }
+    let ids = Vec.filled<u32>(g.size,0)
+    link_surface(mut s.surface_pressure,mut ids,s.occupied,s.solid,g)
+    for id in ids { assert id == 0 }
+    assert s.surface_pressure.links.len() == 1
+    let link = s.surface_pressure.links[0]
+    assert link.a == 2 && link.b == 1 && link.weight == 4.0
+    filter_curvature(mut s.surface_pressure)
+    let rows = s.surface_pressure.rows.view_of()
+    assert rows[0].jump == -0.75 && rows[1].jump == 0.125
+    assert rows[2].jump == 0.125 && rows[3].jump == 0.5
+    // Opening one connecting face joins both diagonal samples.
+    s.occupied[a+1] = 1u8
+    link_surface(mut s.surface_pressure,mut ids,s.occupied,s.solid,g)
+    assert s.surface_pressure.links.len() == 3
+    for id in ids { assert id == 0 }
+}
+
+test "surface corner links agree with shortest path search in every cube configuration" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let base = g.cell(-0.1875,0.3125,0.3125)
+    let mask = Vec.filled<u8>(g.size,0)
+    let position = [0u64;8]
+    for i in 0..8u64 { position[i] = base+i%2+((i/2)%2)*g.nx+(i/4)*g.slab }
+    for state in 0..256u64 {
+        for k in 0..8u64 { mask[position[k]] = ((state >> k) & 1).to_u8() }
+        for k in 0..8u64 {
+            let start = position[k]
+            if mask[start] == 0 { continue }
+            let reachable = [false;8]
+            reachable[k] = true
+            for length in 1..=3u64 {
+                let next = reachable
+                for j in 0..8u64 {
+                    if mask[position[j]] == 0 { continue }
+                    for bit in [1u64,2,4] {
+                        if reachable[j ^ bit] { next[j] = true }
+                    }
+                    let diff = j ^ k
+                    if diff%2+(diff/2)%2+diff/4 != length { continue }
+                    let x = position[k ^ (diff & 1)]
+                    let y = position[k ^ (diff & 2)]
+                    let z = position[k ^ (diff & 4)]
+                    assert liquid_path(mask,start,position[j],x,y,z) == next[j]
+                }
+                reachable = next
+            }
+        }
+    }
+}
+
+test "a capillary surface reuses its graph and pressure storage on warmed serial steps" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let s = Solver.new(g,0,Options { gravity:0.0,ghost_surface:true,surface_tension:0.002,transfer:.Apic })
+    s.seed { x,y,z =>
+        let r2 = x*x+(y-0.5)*(y-0.5)+(z-0.5)*(z-0.5)
+        if r2 < 0.0625 { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    s.step(0.0005)
+    assert !s.surface_pressure.links.is_empty()
+    let nodes = s.surface_pressure.rows.len()
+    let links = s.surface_pressure.links.len()
+    warmed_step(mut s)
+    assert s.surface_pressure.rows.len() == nodes && s.surface_pressure.links.len() == links
+    for id in s.pcg.map { assert id == 0 }
+}
+
+// A hemisphere with its equator on a neutral wall is half of an even
+// extension. This exercises the pressure-domain cut, distance estimator,
+// curvature and graph filter together, before the pressure iteration.
+test "filtered surface rows at a neutral wall recover the reflected sphere" {
+    let g = Grid.new(1.0,1.0,1.0,0.03125)
+    let opt = Options { gravity:0.0,ghost_surface:true,surface_tension:0.002 }
+    let half = Solver.new(g,0,opt.clone())
+    let full = Solver.new(g,0,opt)
+    half.seed { x,y,z =>
+        if x*x+(y-0.5)*(y-0.5)+z*z < 0.0625 { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    full.seed { x,y,z =>
+        if x*x+(y-0.5)*(y-0.5)+(z-0.5)*(z-0.5) < 0.0625 { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    half.step(0.001)
+    full.step(0.001)
+    let idx = Vec.filled<u64>(g.size,0)
+    let mirror = full.surface_pressure.rows.view_of()
+    for j in 0..mirror.len() { idx[mirror[j].cell.to_u64()] = j+1 }
+    assert 2*half.surface_pressure.rows.len() == mirror.len() && mirror.len() > 0
+    for row in half.surface_pressure.rows {
+        let key = idx[row.cell.to_u64()+16*g.slab]
+        assert key != 0
+        let other = mirror[key-1]
+        assert std.f32.abs(row.jump/other.jump-1.0) < 0.00001
+        assert std.f32.abs(row.w[0]-other.w[0]) < 0.00001
+        assert std.f32.abs(row.w[1]-other.w[1]) < 0.00001
+        assert std.f32.abs(row.w[2]-other.w[2]) < 0.00001
+    }
+}
+
+test "stratified water stays near rest through a gravity time in a level tank" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let s = Solver.new(g,0,Options.water())
+    s.seed { _,_,z => if z < 0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    let count = s.particles.len()
+    let start = Vec.filled<f32>(count,0.0)
+    std.slice.copy_from(mut start,s.particles.view_of().z)
+    let dt = std.f32.sqrt(1.0/9.81)/64.0
+    let unit = std.f32.sqrt(g.h*9.81)
+    for _ in 0..64u64 {
+        assert dt < s.step_bound(s.speed(),0.75)
+        s.step(dt)
+        assert s.particles.len() == count && s.speed() < 0.09*unit
+        let p = s.particles.view_of()
+        let total = 0.0f64
+        let mean = 0.0f64
+        for i in 0..count {
+            total += (p.vx[i]*p.vx[i]+p.vy[i]*p.vy[i]+p.vz[i]*p.vz[i]).to_f64()
+            mean += ((p.z[i]-start[i])/g.h).to_f64()
+        }
+        assert std.f64.sqrt(total/count.to_f64()) < 0.02*unit.to_f64()
+        assert std.f64.abs(mean/count.to_f64()) < 0.005
+    }
+}
+
+test "a two-cell sheet keeps the half-cell head on both sides of each axis" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    for a in 0..3u64 {
+        for layers in 1..=4u64 {
+            let s = Solver.new(g,0,Options { gravity:0.0,ghost_surface:true })
+            s.seed { x,y,z =>
+                let p = [x+0.5,y,z]
+                if p[a] >= 0.375 && p[a] < 0.375+g.h*layers.to_f32() { .Some([0.0,0.0,0.0]) } else { .None }
+            }
+            s.step(0.001)
+            assert s.surface_pressure.rows.len() == (if layers == 1 { 256u64 } else { 512u64 })
+            for row in s.surface_pressure.rows {
+                assert std.f32.abs(row.w[a]-2.0) < 0.00001
+            }
+        }
+    }
+}
+
+test "a translated thin film partitions volume at the shared face" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    for shift in [-0.1875f32,0.1875] {
+        for a in 0..3u64 {
+            let s = Solver.new(g,0,Options { gravity:0.0,ghost_surface:true })
+            s.seed { x,y,z =>
+                let p = [x+0.5,y,z]
+                if p[a] >= 0.375 && p[a] < 0.5 { .Some([0.0,0.0,0.0]) } else { .None }
+            }
+            for j in 0..s.particles.len() {
+                let p = s.particles.at(j)
+                if a == 0 { p.x += shift*g.h }
+                if a == 1 { p.y += shift*g.h }
+                if a == 2 { p.z += shift*g.h }
+                s.particles.put(j,p)
+            }
+            s.step(0.001)
+            assert s.surface_pressure.rows.len() == 512
+            for row in s.surface_pressure.rows {
+                let (x,y,z) = g.center(row.cell.to_u64())
+                let pos = [x+0.5,y,z]
+                let expected = if pos[a] < 0.4375 { 0.5-shift } else { 0.5+shift }
+                assert std.f32.abs(1.0/row.w[a]-expected) < 0.00001
+            }
+        }
+    }
+}
