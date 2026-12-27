@@ -13,9 +13,9 @@ priv struct Rectangle {
 }
 
 priv struct SprayIndex {
-    row: u64
-    offsets: Vec<u32>
-    indices: Vec<u32>
+    row: u64 = 0
+    offsets: Vec<u32> = []
+    indices: Vec<u32> = []
 }
 
 @derive(Copy)
@@ -62,35 +62,48 @@ priv fn extent(d: deluge.Droplet,pr: Projection,ex: Exposure) -> Rectangle {
 }
 
 priv fn spray_index(drops: [deluge.Droplet],pr: Projection,ex: Exposure) -> SprayIndex {
+    let out = SprayIndex {}
+    let rects = Vec.new<Rectangle>()
+    fill_spray(mut out,mut rects,drops,pr,ex)
+    out
+}
+
+priv fn fill_spray(mut out: SprayIndex,mut rects: Vec<Rectangle>,drops: [deluge.Droplet],pr: Projection,ex: Exposure) {
+    if drops.is_empty() { out.row = 0; return }
     let row = 1+(ex.width-1)/TILE
     let h = 1+(ex.height-1)/TILE
-    let offsets = Vec.filled<u32>(row*h+1,0)
-    let rects = Vec.with_capacity<Rectangle>(drops.len())
+    out.row = row
+    resize_u32(mut out.offsets,row*h+1)
+    std.slice.fill(mut out.offsets,0u32)
+    rects.clear()
+    rects.reserve(drops.len())
     for drop in drops {
         let r = extent(drop,pr,ex)
         rects.push(r)
         for y in r.top..r.bottom {
-            for x in r.left..r.right { offsets[x+y*row] += 1 }
+            for x in r.left..r.right { out.offsets[x+y*row] += 1 }
         }
     }
     let total = 0u32
-    for count in mut offsets { total += count
-        count = total }
-    let indices = Vec.filled<u32>(total.to_u64(),0)
+    for count in mut out.offsets {
+        total += count
+        count = total
+    }
+    resize_u32(mut out.indices,total.to_u64())
     for i in 0..rects.len() {
         let r = rects[i]
         for y in r.top..r.bottom {
             for x in r.left..r.right {
                 let q = x+y*row
-                offsets[q] -= 1
-                indices[offsets[q].to_u64()] = i.to_u32()
+                out.offsets[q] -= 1
+                out.indices[out.offsets[q].to_u64()] = i.to_u32()
             }
         }
     }
-    SprayIndex { row,offsets,indices }
 }
 
 priv fn nearest_bead(index: SprayIndex,drops: [deluge.Droplet],x: u64,y: u64,r: Ray,time: f32) -> Option<Bead> {
+    if index.row == 0 { return .None }
     let tile = x/TILE + index.row*(y/TILE)
     let closest = 1.0e10f32
     let hit: Option<Bead> = .None

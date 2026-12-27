@@ -70,15 +70,19 @@ pub fn tonemap_rgb(c: V3, mode: ToneMap) -> V3 {
 pub fn develop_with(linear: [f32], width: u64, height: u64, mode: ToneMap) -> Image {
     assert linear.len() == width * height * 3
     let pixels = Vec.filled<u8>(linear.len(), 0)
-    let count = width * height
-    for i in 0..count {
+    develop_into(linear,mode,mut pixels)
+    Image { width, height, channels: 3, pixels }
+}
+
+@overflow(wrap)
+priv fn develop_into(linear: [f32],mode: ToneMap,mut pixels: [u8]) {
+    for i in 0..linear.len()/3 {
         let p = 3 * i
         let m = tonemap_rgb(v3(linear[p], linear[p + 1], linear[p + 2]), mode)
         pixels[p] = (255.0 * saturate(linear_to_srgb(m.x)) + 0.5).to_u8()
         pixels[p + 1] = (255.0 * saturate(linear_to_srgb(m.y)) + 0.5).to_u8()
         pixels[p + 2] = (255.0 * saturate(linear_to_srgb(m.z)) + 0.5).to_u8()
     }
-    Image { width, height, channels: 3, pixels }
 }
 
 @overflow(wrap)
@@ -91,15 +95,7 @@ pub fn develop_with_parallel(linear: [f32], width: u64, height: u64, mode: ToneM
     let chunk = width * 3 * 4
     std.tasks.par_for_chunks_mut(mut pixels, chunk) { idx, mut dst =>
         let start = idx * chunk
-        let count = dst.len() / 3
-        for k in 0..count {
-            let p = 3 * k
-            let s = start + p
-            let m = tonemap_rgb(v3(linear[s], linear[s + 1], linear[s + 2]), mode)
-            dst[p] = (255.0 * saturate(linear_to_srgb(m.x)) + 0.5).to_u8()
-            dst[p + 1] = (255.0 * saturate(linear_to_srgb(m.y)) + 0.5).to_u8()
-            dst[p + 2] = (255.0 * saturate(linear_to_srgb(m.z)) + 0.5).to_u8()
-        }
+        develop_into(linear[start..start+dst.len()],mode,mut dst)
     }
     Image { width, height, channels: 3, pixels }
 }

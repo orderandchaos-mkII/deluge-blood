@@ -23,9 +23,15 @@ priv fn foam_cells(p: deluge.WhitewaterParticle,lo: V3,inv: f32,nx: u64,ny: u64,
      deluge.cap((z-r)*inv,0.0,(nz-1).to_f32()).to_u64(),deluge.cap((z+r)*inv,0.0,(nz-1).to_f32()).to_u64()]
 }
 
-@overflow(wrap)
 priv fn build_foam_index(foam: [deluge.WhitewaterParticle], hint_dx: f32) -> FoamIndex {
-    if foam.is_empty() { return FoamIndex {} }
+    let out = FoamIndex {}
+    let cursor = Vec.new<u32>()
+    fill_foam(mut out,mut cursor,foam,hint_dx)
+    out
+}
+
+priv fn fill_foam(mut out: FoamIndex,mut cursor: Vec<u32>,foam: [deluge.WhitewaterParticle],hint_dx: f32) {
+    if foam.is_empty() { out.nx = 0; return }
     let lo = v3(1.0e30, 1.0e30, 1.0e30)
     let hi = v3(-1.0e30, -1.0e30, -1.0e30)
     let max_r = 0.001f32
@@ -51,19 +57,21 @@ priv fn build_foam_index(foam: [deluge.WhitewaterParticle], hint_dx: f32) -> Foa
     let total = plane * nz
     // Each radius is smaller than half a cell, so at most eight bins
     // overlap a sphere. Index all of them, then integrate disjoint chords.
-    let offsets = Vec.filled<u32>(total+1,0)
+    resize_u32(mut out.offsets,total+1)
+    std.slice.fill(mut out.offsets,0u32)
     for p in foam {
         if p.life <= 0.0 || p.radius <= 0.0 { continue }
         let b = foam_cells(p,lo,eff_inv,nx,ny,nz)
         for z in b[4]..=b[5] {
             for y in b[2]..=b[3] {
-                for x in b[0]..=b[1] { offsets[x+y*nx+z*plane+1] += 1 }
+                for x in b[0]..=b[1] { out.offsets[x+y*nx+z*plane+1] += 1 }
             }
         }
     }
-    for i in 0..total { offsets[i+1] += offsets[i] }
-    let cursor = offsets.clone()
-    let order = Vec.filled<u32>(offsets[total].to_u64(),0)
+    for i in 0..total { out.offsets[i+1] += out.offsets[i] }
+    resize_u32(mut cursor,total+1)
+    std.slice.copy_from(mut cursor,out.offsets)
+    resize_u32(mut out.order,out.offsets[total].to_u64())
     for i in 0..foam.len() {
         let p = foam[i]
         if p.life <= 0.0 || p.radius <= 0.0 { continue }
@@ -72,13 +80,20 @@ priv fn build_foam_index(foam: [deluge.WhitewaterParticle], hint_dx: f32) -> Foa
             for y in b[2]..=b[3] {
                 for x in b[0]..=b[1] {
                     let c = x+y*nx+z*plane
-                    order[cursor[c].to_u64()] = i.to_u32()
+                    out.order[cursor[c].to_u64()] = i.to_u32()
                     cursor[c] += 1
                 }
             }
         }
     }
-    FoamIndex { nx, ny, nz, plane, lo, hi, dx: eff_dx, inv_dx: eff_inv, offsets, order }
+    out.nx = nx
+    out.ny = ny
+    out.nz = nz
+    out.plane = plane
+    out.lo = lo
+    out.hi = hi
+    out.dx = eff_dx
+    out.inv_dx = eff_inv
 }
 
 /// Composite whitewater on a homogeneous segment. The result is the

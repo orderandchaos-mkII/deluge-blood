@@ -35,13 +35,6 @@ pub fn Irradiance.new_parallel(f: deluge.Field,lights: ScatterLights) -> Irradia
     q
 }
 
-priv fn resize_light(mut dst: Vec<f32>,size: u64) {
-    if dst.len() < size {
-        dst.reserve(size-dst.len())
-        while dst.len() < size { dst.push(0.0) }
-    } else { dst.truncate(size) }
-}
-
 priv fn clear_light(mut q: Irradiance) {
     q.data.clear()
     q.nx = 0
@@ -99,7 +92,7 @@ priv fn light_band(f: deluge.Field,lights: ScatterLights,x0: u64,span: u64,mut b
 priv fn fill_light(mut q: Irradiance,f: deluge.Field,lights: ScatterLights) {
     if !light_grid(mut q,f,lights) { return }
     let n = q.nx*q.ny*q.nz
-    resize_light(mut q.data,n+q.nx*(q.ny+1))
+    resize_f32(mut q.data,n+q.nx*(q.ny+1))
     light_band(f,lights,0,q.nx,mut q.data)
     q.data.truncate(n)
 }
@@ -117,13 +110,13 @@ priv fn fill_light_parallel(mut q: Irradiance,f: deluge.Field,lights: ScatterLig
     let workers = std.num.min(std.tasks.Tasks.width()*2,nx)
     let width = (nx+workers-1)/workers
     let col = ny*nz+ny+1
-    resize_light(mut strips,nx*col)
+    resize_f32(mut strips,nx*col)
     std.tasks.par_for_chunks_mut(mut strips,width*col) { k,mut part =>
         light_band(f,lights,k*width,part.len()/col,mut part)
     }
     // Restore ordinary z/y/x storage for the ray sampler, including the
     // final short strip. Reuse both buffers on the next exposure.
-    resize_light(mut q.data,nx*ny*nz)
+    resize_f32(mut q.data,nx*ny*nz)
     let src = strips.view_of()
     std.tasks.par_for_chunks_mut(mut q.data,nx*ny) { z,mut dst =>
         let x = 0u64

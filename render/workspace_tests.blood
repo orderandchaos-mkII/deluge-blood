@@ -69,3 +69,62 @@ test "pooled refresh matches serial preparation through varying bounds, lights a
         }
     }
 }
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_frame(cfg: RenderSettings,mut rws: RenderWorkspace,mut v: View,xyz: [f32],h: f32)
+                       fails { deluge.SurfaceError,Error } {
+    cfg.refresh_serial(mut rws,mut v,xyz,[],h)?
+    cfg.render_png_serial(mut rws,v,.AgX)?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_spray_frame(cfg: RenderSettings,mut rws: RenderWorkspace,v: View) fails { Error } {
+    cfg.render_png_serial_with(mut rws,v,.Reinhard,Ramp {})?
+}
+
+test "warmed serial refresh through denoised PNG takes no heap allocations for all presets" {
+    let g = deluge.Grid.new(0.75,0.75,0.75,0.0625)
+    let s = deluge.Solver.new(g,0,deluge.Options {})
+    s.fill(deluge.bounds(0.0,0.375,0.25,0.375,0.375,0.375),0.0,0.0,0.0)
+    let frame = s.snapshot()
+    let work = RenderWorkspace.new()
+    for quality in [Quality.Preview,Quality.Standard,Quality.Final] {
+        let cfg = RenderSettings.new(quality,33,21)
+        let view = cfg.prepare_serial(frame.xyz,g.h,Liquid.emerald(),test_scene(),[])?
+        let ref = cfg.render_serial(view)
+        let image = develop_with(ref,33,21,.AgX)
+        cfg.refresh_serial(mut work,mut view,frame.xyz,[],g.h)?
+        cfg.render_png_serial(mut work,view,.AgX)?
+        warmed_frame(cfg,mut work,mut view,frame.xyz,g.h)?
+        assert work.camera.image.beauty == ref
+        assert work.png_bytes == image.png()
+        let decoded = png_decode(work.png_bytes)?
+        assert decoded.pixels == image.pixels
+    }
+}
+
+test "serial PNG workspace handles textures, one-sample variance, spray and foam across resize" {
+    let cfg = RenderSettings.new(.Standard,35,23)
+    cfg.exposure.samples = 1
+    cfg.exposure.noise_limit = 0.0
+    cfg.denoise_passes = 3
+    let view = cfg.prepare_serial([],0.05,Liquid.water(),ramp_scene(),[])?
+    view.drops.push(deluge.Droplet { body:deluge.Particle { x:0.1,y:0.4,z:0.5 },radius:0.1,id:1 })
+    view.foam.push(deluge.WhitewaterParticle {
+        x:-0.24,y:0.24,z:0.22,vx:0.0,vy:0.0,vz:0.0,
+        life:1.0,max_life:1.0,radius:0.04,kind:.Foam,
+    })
+    let work = RenderWorkspace.new()
+    for w in [35u64,1,26,35] {
+        cfg.exposure.width = w
+        let ref = cfg.render_serial_with(view,Ramp {})
+        cfg.render_png_serial_with(mut work,view,.Reinhard,Ramp {})?
+        warmed_spray_frame(cfg,mut work,view)?
+        assert work.camera.image.beauty == ref
+        assert work.png_bytes == develop_with(ref,w,23,.Reinhard).png()
+    }
+    let original = work.png_bytes.clone()
+    cfg.exposure.width = 0
+    assert (try cfg.render_png_serial(mut work,view,.Clamp)) is .Err(Error { kind:.InvalidExposure })
+    assert work.png_bytes == original
+}

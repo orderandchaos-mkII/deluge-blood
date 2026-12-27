@@ -80,10 +80,7 @@ priv fn reset_index(mut v: Volume) {
     v.crow = (nx+14)/16
     v.cslab = v.crow*((ny+14)/16)
     let count = v.lslab*((nz+2)/4)
-    if v.leaf.len() < count {
-        v.leaf.reserve(count-v.leaf.len())
-        while v.leaf.len() < count { v.leaf.push(0u64) }
-    } else { v.leaf.truncate(count) }
+    resize_u64(mut v.leaf,count)
     std.slice.fill(mut v.leaf,0u64)
     v.coarse.resize_u8(v.cslab*((nz+14)/16),0)
     std.slice.fill(mut v.coarse,0u8)

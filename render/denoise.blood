@@ -167,8 +167,13 @@ pub fn denoise_atrous_aov(aovs: AovBuffers, passes: u64, sigma_color: f32, sigma
 
 @overflow(wrap)
 priv fn blur_variance_3x3(var_in: [f32], width: u64, height: u64) -> Vec<f32> {
-    let n = width * height
-    let out = Vec.filled<f32>(n, 0.0)
+    let out = Vec.filled<f32>(width*height,0.0)
+    blur_into(var_in,width,height,mut out)
+    out
+}
+
+@overflow(wrap)
+priv fn blur_into(var_in: [f32],width: u64,height: u64,mut out: [f32]) {
     let wi = width.to_i64()
     let hi = height.to_i64()
     for y in 0..height {
@@ -193,7 +198,6 @@ priv fn blur_variance_3x3(var_in: [f32], width: u64, height: u64) -> Vec<f32> {
             out[row + x] = if w > 0.0 { s / w } else { var_in[row + x] }
         }
     }
-    out
 }
 
 @overflow(wrap)
@@ -275,7 +279,12 @@ priv fn same_surface(n: V3,m: V3) -> bool {
 // same surface only, so an object's silhouette does not create noise.
 priv fn estimate_variance(a: AovBuffers,depth_tolerance: f32) -> Vec<f32> {
     let v = a.variance.clone()
-    if a.sample_count.is_empty() { return v }
+    estimate_variance_into(a,depth_tolerance,mut v)
+    v
+}
+
+priv fn estimate_variance_into(a: AovBuffers,depth_tolerance: f32,mut v: [f32]) {
+    if a.sample_count.is_empty() { return }
     assert a.sample_count.len() == v.len()
     for i in 0..v.len() {
         if a.sample_count[i] != 1 || v[i] > 0.0 { continue }
@@ -302,7 +311,6 @@ priv fn estimate_variance(a: AovBuffers,depth_tolerance: f32) -> Vec<f32> {
         }
         if count > 1.0 { v[i] = std.num.max(0.0f32,m2/(count-1.0)) }
     }
-    v
 }
 
 /// The spatial stage of SVGF. Modulates edge-stopping width
@@ -314,28 +322,40 @@ pub fn denoise_atrous_svgf(aovs: AovBuffers, passes: u64, sigma_color: f32, sigm
     if aovs.variance.len() != n {
         return denoise_atrous_aov(aovs, passes, sigma_color, sigma_normal, sigma_depth)
     }
-    let a = Vec.with_capacity<f32>(3 * n)
-    for v in aovs.beauty { a.push(v) }
+    let a = aovs.beauty.clone()
     if passes == 0 || aovs.width < 3 || aovs.height < 3 || sigma_color <= 0.0 { return a }
-    let b = Vec.filled<f32>(3 * n, 0.0)
-    let va = estimate_variance(aovs,sigma_depth)
-    let vb = Vec.filled<f32>(n, 0.0)
+    let variance = estimate_variance(aovs,sigma_depth)
+    let scratch = WaveletScratch {}
+    filter_serial(aovs.width,aovs.height,aovs.albedo,aovs.normal,aovs.depth,passes,
+                  sigma_color,sigma_normal,sigma_depth,mut a,mut variance,mut scratch)
+    a
+}
+
+priv struct WaveletScratch {
+    rgb: Vec<f32> = []
+    variance: Vec<f32> = []
+    smooth: Vec<f32> = []
+}
+
+priv fn filter_serial(width: u64,height: u64,albedo: [f32],normal: [f32],depth: [f32],passes: u64,
+                      sigma_color: f32,sigma_normal: f32,sigma_depth: f32,mut pixels: Vec<f32>,
+                      mut variance: Vec<f32>,mut scratch: WaveletScratch) {
+    let n = width*height
+    resize_f32(mut scratch.rgb,3*n)
+    resize_f32(mut scratch.variance,n)
+    resize_f32(mut scratch.smooth,n)
     // Larger strides sample only the centre and can overflow the step.
-    let levels = std.num.min(passes,32u64)
     let step = 1i64
-    let sig_n = std.num.max(1.0f32, sigma_normal)
-    let inv_sd2 = 1.0 / std.num.max(1.0e-6f32, sigma_depth * sigma_depth)
-    for pass in 0..levels {
-        if pass % 2 == 0 {
-            let smooth = blur_variance_3x3(va,aovs.width,aovs.height)
-            atrous_svgf_pass(a, mut b, aovs.albedo, aovs.normal, aovs.depth, va, mut vb, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2,smooth,0)
-        } else {
-            let smooth = blur_variance_3x3(vb,aovs.width,aovs.height)
-            atrous_svgf_pass(b, mut a, aovs.albedo, aovs.normal, aovs.depth, vb, mut va, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2,smooth,0)
-        }
+    let sig_n = std.num.max(1.0f32,sigma_normal)
+    let inv_sd2 = 1.0/std.num.max(1.0e-6f32,sigma_depth*sigma_depth)
+    for _ in 0..std.num.min(passes,32u64) {
+        blur_into(variance,width,height,mut scratch.smooth)
+        atrous_svgf_pass(pixels,mut scratch.rgb,albedo,normal,depth,variance,mut scratch.variance,
+                         width,height,step,sigma_color,sig_n,inv_sd2,scratch.smooth,0)
+        std.mem.swap(mut pixels,mut scratch.rgb)
+        std.mem.swap(mut variance,mut scratch.variance)
         step *= 2
     }
-    if levels % 2 == 1 { b } else { a }
 }
 
 // Each band reads the full previous level, including the halo across

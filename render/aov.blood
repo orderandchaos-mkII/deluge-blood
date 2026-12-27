@@ -113,6 +113,13 @@ priv fn read_rgb(buffer: [f32],i: u64) -> V3 {
 priv fn render_aov_tile<T: Texture>(viewer: View,drops: SprayIndex,fi: FoamIndex,
                                    settings: Exposure,tile: TileRect,shader: T) -> AovBuffers {
     let out = empty_aovs(tile.x1-tile.x0,tile.y1-tile.y0,viewer.scene.far_clip)
+    fill_aov_tile(viewer,drops,fi,settings,tile,shader,mut out)
+    out
+}
+
+@overflow(wrap)
+priv fn fill_aov_tile<T: Texture>(viewer: View,drops: SprayIndex,fi: FoamIndex,settings: Exposure,
+                                 tile: TileRect,shader: T,mut out: AovBuffers) {
     let cam = viewer.scene.projection.lens
     let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
     let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
@@ -129,7 +136,6 @@ priv fn render_aov_tile<T: Texture>(viewer: View,drops: SprayIndex,fi: FoamIndex
             out.sample_count[i] = p.sample_count
         }
     }
-    out
 }
 
 /// Render linear beauty plus albedo, world normal, depth, and variance AOVs in parallel.
