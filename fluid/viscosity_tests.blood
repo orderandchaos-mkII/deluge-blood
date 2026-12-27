@@ -65,3 +65,56 @@ test "stiff viscosity keeps the advection bound and dissipates shear" {
         }
     }
 }
+
+// Isolate the tangential diffusion operator on one supported column of
+// x-faces. There is no advection or projection. The free-slip cosine and
+// fixed-wall sine both decay as exp(-nu*pi^2*t) in a unit-height channel.
+priv fn shear_mode_error(n: u64,implicit: bool,fixed: bool) -> f64 {
+    let h = 1.0f32/n.to_f32()
+    let g = Grid.new(4.0*h,4.0*h,1.0,h)
+    let s = Solver.new(g,0,Options {
+        wall_friction:if fixed { 1.0f32 } else { 0.0f32 },
+        relative_tolerance:1.0e-7,absolute_tolerance:1.0e-9
+    })
+    let a = if implicit { 0.5f32 } else { 0.125f32 }
+    let steps = n*n/(if implicit { 16u64 } else { 4u64 })
+    let mode = Vec.filled<f64>(n,0.0)
+    let start = 3*g.cell(0.0,2.0*h,0.5*h)
+    for j in 0..n {
+        let face = start+3*g.slab*j
+        let phase = std.f64.PI*(j.to_f64()+0.5)/n.to_f64()
+        mode[j] = if fixed { std.f64.sin(phase) } else { std.f64.cos(phase) }
+        s.mass[face] = 1.0
+        s.velocity[face] = mode[j].to_f32()
+    }
+    for _ in 0..steps { apply_viscosity(mut s,a) }
+    // The discrete eigenvalue tests the stencil and time integrator
+    // independently of their expected truncation error against the PDE.
+    let mu = 2.0*(1.0-std.f64.cos(std.f64.PI/n.to_f64()))*a.to_f64()
+    let gain = if implicit { 1.0/(1.0+mu) } else { 1.0-mu }
+    let expected = std.f64.pow(gain,steps.to_f64())
+    let exact = std.f64.exp(-std.f64.PI*std.f64.PI/32.0)
+    let sum = 0.0f64
+    for j in 0..n {
+        let actual = s.velocity[start+3*g.slab*j].to_f64()
+        assert std.f64.abs(actual-expected*mode[j]) < 3.0e-6
+        let diff = actual-exact*mode[j]
+        sum += diff*diff
+    }
+    std.f64.sqrt(2.0*sum/n.to_f64())
+}
+
+test "shear diffusion follows the analytic decay with grid refinement and both wall laws" {
+    for implicit in [false,true] {
+        for fixed in [false,true] {
+            if fixed && !implicit { continue }
+            let previous = 1.0f64
+            for n in [8u64,16,32,64] {
+                let error = shear_mode_error(n,implicit,fixed)
+                assert error < 0.28*previous
+                if n == 64 { assert error < (if implicit { 1.85e-4f64 } else { 1.4e-5f64 }) }
+                previous = error
+            }
+        }
+    }
+}
