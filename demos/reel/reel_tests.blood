@@ -1,0 +1,29 @@
+namespace reel
+
+test "the reel preserves every lobby exposure and opens onto that exact first frame" {
+    assert LENGTH == 64*24 && CARD == 4*24 && LOBBY == 24*24
+    assert STUDIES == 28*24 && END_CARD == 60*24
+    assert number(1) == "0001" && number(LENGTH) == "1536"
+    let plate = [80u8,90,100]
+    let mask = [0u8]
+    let first = title_pixel(cue(0,false),plate,mask,0,0)
+    let dry = title_pixel(cue(CARD-1,false),plate,mask,0,0)
+    let last = title_pixel(cue(CARD-1,true),plate,mask,0,0)
+    assert first.max() == 0.0 && last.max() == 0.0
+    assert dry.x == 80.0 && dry.y == 90.0 && dry.z == 100.0
+    for f in 1..CARD { assert cue(f,false).open >= cue(f-1,false).open }
+}
+
+test "comparison labels change on the same frames as the two render wipes" {
+    assert scene_name(0) == "tension" && scene_name(7) == "aov"
+    let (a,b) = comparison(2,44)
+    assert a == "Carreau" && b == "Bingham"
+    let hdr = ["Clamp","Reinhard","ACES fit",""]
+    let aov = ["Normals","Depth","Raw",""]
+    for n in 0..CARD {
+        let (l,r) = comparison(6,n)
+        let (x,y) = comparison(7,n)
+        assert l == hdr[n/24] && r == "AgX"
+        assert x == aov[n/24] && y == "Filtered"
+    }
+}

@@ -1,0 +1,84 @@
+namespace reel
+
+priv fn scene_name(index: u64) -> str {
+    let shots = ["tension","rigid","rheology","multiphase","whitewater","caustics","hdr","aov"]
+    shots[index].clone()
+}
+
+priv fn comparison(index: u64,f: u64) -> (str,str) {
+    if index == 2 { return ("Carreau","Bingham") }
+    if index == 6 {
+        let modes = ["Clamp","Reinhard","ACES fit",""]
+        return (modes[f/24].clone(),"AgX")
+    }
+    if index == 7 {
+        let guides = ["Normals","Depth","Raw",""]
+        return (guides[f/24].clone(),"Filtered")
+    }
+    ("","")
+}
+
+priv fn tag(mut img: optics.Image,masks: str,label: str,cx: u64,alpha: f32)
+    needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    if label.is_empty() { return }
+    let text = read_image("$masks/$label.png",300,78,1)?
+    let lo = 300u64
+    let hi = 0u64
+    for i in 0..text.pixels.len() {
+        if text.pixels[i] > 0 {
+            lo = std.num.min(lo,i%300)
+            hi = std.num.max(hi,i%300)
+        }
+    }
+    if hi < lo || lo < 19 || hi >= 281 { fail std.Malformed { at:0 } }
+    let start = cx-150
+    for y in 0..78u64 {
+        for x in lo-18..hi+19 {
+            let i = 3*((48+y)*WIDTH+start+x)
+            let base = read_rgb(img.pixels,i)
+            let color = base.mix(optics.v3(13.0,10.0,12.0),0.79*alpha)
+            let glyph = text.pixels[y*300+x].to_f32()/255.0
+            color = color.mix(IVORY,glyph*alpha)
+            if y < 3 { color = color.mix(BRASS,alpha) }
+            put(mut img.pixels,i,color)
+        }
+    }
+}
+
+priv fn note(mut img: optics.Image,mask: optics.Image,alpha: f32) {
+    let dark = optics.v3(10.0,7.0,10.0)
+    let offset = (14.0*(1.0-alpha)).to_u64()
+    let top = HEIGHT-210+offset
+    for y in HEIGHT-354..HEIGHT {
+        let fade = 0.95*ramp(y.to_f32(),726.0,1002.0)*alpha
+        for x in 0..WIDTH {
+            let i = (y*WIDTH+x)*3
+            let c = read_rgb(img.pixels,i).mix(dark,fade)
+            if y >= top {
+                let v = y-top
+                let opacity = mask.pixels[v*WIDTH+x].to_f32()*(alpha/255.0)
+                let accent = x < 216 || v < 90
+                let ink = if accent { BRASS.mix(IVORY,0.27) } else { optics.v3(253.0,247.0,236.0) }
+                c = c.mix(ink,opacity)
+                if (x == 211 || x == 212) && v >= 47 && v < 149 { c = c.mix(BRASS,0.84*alpha) }
+            }
+            put(mut img.pixels,i,c)
+        }
+    }
+}
+
+priv fn study(masks: str,dir: str,n: u64) -> optics.Image
+    needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let index = (n-STUDIES)/CARD
+    let f = (n-STUDIES)%CARD
+    let name = scene_name(index)
+    let img = read_image("$dir/$name/${number(f+1)}.png",WIDTH,HEIGHT,3)?
+    let text = read_image("$masks/$name.png",WIDTH,210,1)?
+    let alpha = ramp(f.to_f32(),0.0,7.0)*ramp(f.to_f32(),95.0,90.0)
+    note(mut img,text,alpha)
+    let (left,right) = comparison(index,f)
+    let x = if index == 2 { WIDTH/4 } else { 176u64 }
+    tag(mut img,masks,left,x,1.0)?
+    tag(mut img,masks,right,WIDTH-x,1.0)?
+    img
+}

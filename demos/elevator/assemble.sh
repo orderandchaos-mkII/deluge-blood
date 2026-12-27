@@ -15,13 +15,18 @@ fi
 i=1
 while [ "$i" -le 36 ]; do
     file=$frames/$(printf '%04d' "$i").png
-    if [ ! -e "$file" ]; then ln "$frames/0037.png" "$file"; fi
+    if [ ! -e "$file" ]; then
+        ln "$frames/0037.png" "$file"
+    elif ! cmp -s "$frames/0037.png" "$file"; then
+        echo "Unexpected exposure in the opening hold at $file" >&2
+        exit 1
+    fi
     i=$((i+1))
 done
 out=${OUTPUT:-output/Deluge.mp4}
 mkdir -p "$(dirname "$out")"
 cut=$(mktemp -d "$take/encode.XXXXXXXX")
-set -- -y -nostdin -hide_banner -xerror -loglevel error -framerate 24 -start_number 1 -i "$frames/%04d.png"
+set -- -y -nostdin -hide_banner -xerror -loglevel error -framerate 24 -start_number 1 -start_number_range 1 -i "$frames/%04d.png"
 if [ -n "$audio" ]; then
     [ -f "$audio" ] || { echo 'A local WAV file is required.' >&2; exit 1; }
     set -- "$@" -protocol_whitelist file -f wav -i "$audio" -map 0:v:0 -map 1:a:0 -c:a aac -b:a 256k
@@ -29,7 +34,7 @@ else
     set -- "$@" -map 0:v:0 -an
 fi
 "$ffmpeg" "$@" -t 24 -map_metadata -1 \
-    -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p' \
+    -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p,setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709' \
     -c:v libx264 -crf 14 -preset medium -color_primaries bt709 -colorspace bt709 \
     -color_trc iec61966_2_1 -movflags +faststart "$cut/Deluge.mp4"
 "$ffmpeg" -v error -xerror -i "$cut/Deluge.mp4" -map 0:v:0 -f framemd5 "$cut/decoded.md5"

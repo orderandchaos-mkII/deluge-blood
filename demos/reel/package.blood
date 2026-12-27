@@ -1,0 +1,9 @@
+Package {
+    name: "reel"
+    entry: "reel.main"
+    caps: [.Env, .Stdio, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
+    ]
+}

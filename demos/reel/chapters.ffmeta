@@ -1,0 +1,70 @@
+;FFMETADATA1
+title=Deluge + Optics | The Shinning Elevator
+artist=orderandchaos-mkII
+comment=Fluid simulation and rendering in Blood. github.com/orderandchaos-mkII/deluge-blood
+
+[CHAPTER]
+TIMEBASE=1/24
+START=0
+END=96
+title=Deluge
+
+[CHAPTER]
+TIMEBASE=1/24
+START=96
+END=672
+title=The Shinning Elevator
+
+[CHAPTER]
+TIMEBASE=1/24
+START=672
+END=768
+title=Surface tension
+
+[CHAPTER]
+TIMEBASE=1/24
+START=768
+END=864
+title=Buoyancy
+
+[CHAPTER]
+TIMEBASE=1/24
+START=864
+END=960
+title=Viscosity
+
+[CHAPTER]
+TIMEBASE=1/24
+START=960
+END=1056
+title=Two liquids
+
+[CHAPTER]
+TIMEBASE=1/24
+START=1056
+END=1152
+title=Whitewater
+
+[CHAPTER]
+TIMEBASE=1/24
+START=1152
+END=1248
+title=Caustics
+
+[CHAPTER]
+TIMEBASE=1/24
+START=1248
+END=1344
+title=Dynamic range
+
+[CHAPTER]
+TIMEBASE=1/24
+START=1344
+END=1440
+title=Denoising
+
+[CHAPTER]
+TIMEBASE=1/24
+START=1440
+END=1536
+title=Deluge + Optics

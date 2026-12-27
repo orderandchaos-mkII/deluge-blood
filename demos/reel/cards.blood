@@ -1,0 +1,164 @@
+// The dial, brass inlay, door leaves and timing are procedural. Coverage
+// masks come from locally installed fonts. All colours here are display RGB.
+namespace reel
+
+priv const IVORY: optics.V3 = optics.V3 { x:249.0,y:231.0,z:199.0 }
+priv const BRASS: optics.V3 = optics.V3 { x:214.0,y:161.0,z:91.0 }
+priv const SCARLET: optics.V3 = optics.V3 { x:255.0,y:68.0,z:34.0 }
+
+@inline(always)
+priv fn ramp(x: f32,a: f32,b: f32) -> f32 { deluge.ease((x-a)/(b-a)) }
+
+@inline(always)
+priv fn stroke(d: f32,half: f32) -> f32 { optics.saturate(half+0.5-std.f32.abs(d)) }
+
+@inline(always)
+priv fn byte(x: f32) -> u8 { deluge.cap(x+0.5,0.0,255.0).to_u8() }
+
+@inline(always)
+priv fn read_rgb(p: [u8],i: u64) -> optics.V3 {
+    optics.v3(p[i].to_f32(),p[i+1].to_f32(),p[i+2].to_f32())
+}
+
+@inline(always)
+priv fn put(mut dst: [u8],i: u64,c: optics.V3) {
+    dst[i] = byte(c.x)
+    dst[i+1] = byte(c.y)
+    dst[i+2] = byte(c.z)
+}
+
+@derive(Copy)
+priv struct Cue {
+    frame: u64
+    closing: bool
+    open: f32
+    fade: f32
+    needle: f32
+    light: f32
+    glint: f32
+    type: f32
+    sub: f32
+}
+
+priv fn cue(frame: u64,closing: bool) -> Cue {
+    let t = frame.to_f32()/24.0
+    let turn = ramp(t,0.0,2.58)
+    let angle = if closing { 0.0f32 } else {
+        -1.32*(1.0-turn)+0.039*ramp(t,2.39,2.63)*(1.0-ramp(t,2.63,2.86))
+    }
+    let open = if closing { 0.0f32 } else { 966.0*ramp(t,3.08,3.95) }
+    let fade = if closing { ramp(t,0.0,0.26)*ramp(t,3.94,3.23) } else { ramp(t,0.0,0.48) }
+    let light = if closing { 0.8f32 } else { ramp(t,2.42,2.65) }
+    let title = if closing { ramp(t,0.05,0.42) } else { ramp(t,0.23,0.86)*ramp(t,3.19,2.91) }
+    let sub = if closing { ramp(t,0.23,0.67) } else { ramp(t,0.65,1.11)*ramp(t,3.12,2.86) }
+    Cue { frame,closing,open,fade,needle:angle,light,glint:1470.0*ramp(t,0.03,3.05)-720.0,type:title,sub }
+}
+
+@inline(always)
+priv fn bell(x: f32) -> f32 { 1.0/(1.0+x*x) }
+
+// Enamel panels have a recessed centre joint and asymmetric light from
+// above. The rubbed metal edges move with their respective door leaves.
+priv fn panel(x: f32,y: f32,cue: Cue) -> optics.V3 {
+    let u = std.f32.abs(x)-cue.open
+    let top = bell((y-296.0)/532.0)
+    let key = bell((u-269.0+0.17*y)/402.0)*top
+    let ambient = optics.v3(8.0,5.0,7.0)
+    let c = ambient.mad(optics.v3(53.0,6.0,6.4),key)
+    let rail = ramp(u,681.0,734.0)
+    let grooves = 0.42+0.34*std.f32.cos((u-722.0)*0.102)
+    c = c.mad(optics.v3(26.0,4.2,3.4),rail*grooves*top)
+    let edge = 0.38*stroke(u-719.0,1.1)+0.21*stroke(u-728.0,0.65)
+    c = c.mad(BRASS,top*edge)
+    c = c.scale(1.0-0.68*bell(u/5.5))
+    c = c.mad(BRASS,stroke(u-4.0,0.8)*(0.15+0.22*cue.light)*top)
+    c.mad(SCARLET,cue.light*bell(u/15.0)*top*0.21)
+}
+
+// Articulated indicator above the lettering. Tick distances are measured
+// in tangent coordinates to keep their width constant through the sweep.
+priv fn dial(base: optics.V3,x: f32,y: f32,cue: Cue) -> optics.V3 {
+    let a = std.f32.abs(x)
+    if a > 574.0 || y > 201.0 || y < -57.0 { return base }
+    let r = std.f32.sqrt(x*x+y*y)
+    let sheen = bell((x-cue.glint)/78.0)
+    let gold = BRASS.mix(IVORY,0.81*sheen)
+    let c = base
+    let gate = ramp(y,-1.0,0.5)
+    if r < 180.0 && y >= -1.0 {
+        c = c.mix(optics.v3(9.0,6.0,7.0),0.79*gate)
+        let rim = stroke(r-172.0,1.6)+0.57*stroke(r-164.0,0.8)+0.45*stroke(r-103.0,0.75)
+        c = c.mix(gold,gate*rim*(0.64+0.2*sheen))
+        if r > 108.0 && r < 162.0 {
+            let theta = std.f32.atan2(x,y)
+            let slot = std.f32.round(theta/0.11)
+            let d = (theta-0.11*slot)*r
+            let index = std.f32.abs(slot).to_u64()
+            let major = index%4 == 0
+            let half = if major { 2.1f32 } else { 0.85f32 }
+            let low = if major { 116.0f32 } else { 128.0f32 }
+            let mark = stroke(d,half)*ramp(r,low,low+1.0)*ramp(r,144.0,143.0)
+            let lit = bell((cue.needle-slot*0.11)*11.0)
+            let intensity = if major { 0.76f32 } else { 0.40f32 }
+            c = c.mix(gold.mix(IVORY,lit),mark*(intensity+0.22*lit))
+            if major {
+                let spot = std.f32.sqrt(d*d+(r-152.0)*(r-152.0))
+                c = c.mix(gold.mix(SCARLET,lit),ramp(spot,3.9,2.7))
+                c = c.mad(SCARLET,0.48*lit*bell(spot/5.0))
+            }
+        }
+    }
+    let rods = stroke(y,1.2)*ramp(a,19.0,21.0)*ramp(a,381.0,379.0)
+    let step = stroke(y+6.0,0.7)*ramp(a,56.0,58.0)*ramp(a,286.0,284.0)
+    let end = ramp(std.f32.abs(a-394.0)+std.f32.abs(y),6.6,5.2)
+    c = c.mix(gold,0.77*rods+0.43*step+0.83*end)
+    if r > 128.0 { return c }
+    let (sn,cs) = std.f32.sin_cos(cue.needle)
+    let along = sn*x+cs*y
+    let across = cs*x-sn*y
+    let needle = stroke(across,6.1-0.047*along)*ramp(along,-23.0,-21.0)*ramp(along,119.0,117.5)
+    c = c.mix(BRASS.mix(IVORY,ramp(across,-0.75,0.75)),needle)
+    c = c.mix(BRASS,ramp(r,15.0,13.6)).mix(optics.v3(32.0,14.0,11.0),ramp(r,11.5,10.1))
+    c = c.mix(SCARLET.mix(IVORY,0.54*cue.light),ramp(r,6.8,5.6))
+    c.mad(SCARLET,0.49*cue.light*bell(r/12.0))
+}
+
+
+@overflow(wrap)
+priv fn title_pixel(t: Cue,plate: [u8],mask: [u8],px: u64,py: u64) -> optics.V3 {
+    let i = py*WIDTH+px
+    let x = px.to_f32()+0.5-960.0
+    let y = py.to_f32()+0.5
+    let a = std.f32.abs(x)
+    let reveal = if t.open == 0.0 { 0.0f32 } else { ramp(t.open-a,-3.0,3.0) }
+    if reveal >= 1.0 { return read_rgb(plate,3*i) }
+    let c = panel(x,y,t)
+    let shift = if x > 0.0 { -t.open } else { t.open }
+    c = dial(c,x+shift,348.0-y,t)
+    let divider = if t.closing { 614.0f32 } else { 643.0f32 }
+    let rule = stroke(y-divider,0.83)*ramp(a,172.0,170.0)*ramp(a,15.0,17.0)
+    let gem = ramp(std.f32.abs(y-divider)+a,6.5,5.0)
+    c = c.mix(BRASS,0.8*t.type*rule).mix(SCARLET,t.type*gem)
+    let coverage = mask[i].to_f32()/255.0
+    if coverage > 0.0 {
+        let detail = if py >= 780 { IVORY } else { BRASS.mix(IVORY,0.5) }
+        let ink = if y < divider { IVORY.mad(optics.ONE,14.0*bell((x-t.glint)/82.0)) } else { detail }
+        let opacity = if y < divider { t.type } else { t.sub }
+        c = c.mix(ink,coverage*opacity)
+    }
+    let f = deluge.advance((i*2971+t.frame*127841)%2147483646+1)
+    let grain = 4.3*(deluge.uniform(deluge.advance(f))-0.5)
+    c = c.mad(optics.ONE,grain).scale(t.fade)
+    if reveal > 0.0 { return c.mix(read_rgb(plate,3*i),reveal) }
+    c
+}
+
+priv fn card_image(mask: optics.Image,plate: optics.Image,frame: u64,closing: bool) -> optics.Image
+    needs { std.tasks.Tasks } {
+    let c = cue(frame,closing)
+    let image = optics.Image.black(WIDTH,HEIGHT,3)
+    std.tasks.par_for_chunks_mut(mut image.pixels,WIDTH*3) { y,mut row =>
+        for x in 0..WIDTH { put(mut row,x*3,title_pixel(c,plate.pixels,mask.pixels,x,y)) }
+    }
+    image
+}
