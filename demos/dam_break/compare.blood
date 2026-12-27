@@ -1,0 +1,124 @@
+// Martin & Moyce (1952), DOI 10.1098/rsta.1952.0006. Printed mean
+// observations for n² = 2, a = 2¼ in. Use only the observations within
+// this channel and before the leading marker reaches the end wall.
+// Table 2, p. 317. The authors normalized all times at Z = 1.44.
+namespace dam
+
+priv const FRONT_Z: [f64;16] = [1.11,1.22,1.44,1.67,1.89,2.11,2.33,2.56,2.78,3.00,3.22,3.44,3.67,3.89,4.11,5.00]
+priv const FRONT_T: [f64;16] = [0.41,0.84,1.19,1.43,1.63,1.83,1.98,2.20,2.32,2.51,2.65,2.83,2.97,3.11,3.33,4.02]
+// Table 6, p. 320. The time origin is independent of Table 2.
+priv const TOP_TAU: [f64;12] = [0.56,0.77,0.93,1.08,1.28,1.46,1.66,1.84,2.00,2.21,2.45,2.70]
+priv const TOP_H: [f64;12] = [0.94,0.89,0.83,0.78,0.72,0.67,0.61,0.56,0.50,0.44,0.39,0.33]
+
+@derive(Copy)
+priv struct Reading {
+    at: f64
+    observed: f64
+    predicted: f64
+}
+
+priv fn compare_samples(front: [f64],height: [f64]) -> Vec<Reading> {
+    let data = Vec.with_capacity<Reading>(FRONT_Z.len()+TOP_TAU.len())
+    let anchor = arrival(front,FRONT_Z[2])
+    for i in 0..FRONT_Z.len() {
+        data.push(Reading { at:FRONT_Z[i],observed:FRONT_T[i]-FRONT_T[2],predicted:arrival(front,FRONT_Z[i])-anchor })
+    }
+    for i in 0..TOP_TAU.len() {
+        let t = TOP_TAU[i]*40.0
+        let lo = t.to_u64()
+        let w = t-lo.to_f64()
+        let h = if w == 0.0 { height[lo] } else { height[lo]*(1.0-w)+height[lo+1]*w }
+        data.push(Reading { at:TOP_TAU[i],observed:TOP_H[i],predicted:h })
+    }
+    data
+}
+
+priv fn error_stats(rows: [Reading]) -> [f64;4] {
+    assert !rows.is_empty()
+    let sum = 0.0f64
+    let absolute = 0.0f64
+    let square = 0.0f64
+    let peak = 0.0f64
+    for r in rows {
+        let d = r.predicted-r.observed
+        assert std.f64.is_finite(d)
+        sum += d
+        absolute += std.f64.abs(d)
+        square += d*d
+        peak = std.num.max(peak,std.f64.abs(d))
+    }
+    let n = rows.len().to_f64()
+    [sum/n,absolute/n,std.f64.sqrt(square/n),peak]
+}
+
+priv fn compare_run(cells: u64,water: bool,affine: bool) -> Vec<Reading> needs { std.tasks.Tasks } {
+    let sim = column(cells,affine,0.98,water,8)
+    let front = Vec.filled<f64>(109,0.0)
+    let height = Vec.filled<f64>(109,0.0)
+    let scale = std.f64.sqrt(BASE.to_f64()/9.81)
+    for frame in 0..109u64 {
+        sample_until(mut sim,frame.to_f64()/40.0*scale,true)
+        let m = measure(sim,BASE)
+        assert m.z < 5.5
+        front[frame] = m.z.to_f64()
+        height[frame] = m.column.to_f64()
+    }
+    compare_samples(front,height)
+}
+
+priv fn print_errors(name: str,rows: [Reading]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "$name,${rows.len()}"
+    for e in error_stats(rows) { line.push(","); line.push(std.text.fmt_f64_fixed(e,10)) }
+    std.sys.Stdio.write_err_bytes("$line\n")?
+}
+
+priv fn compare_column(cells: u64,chart: str) needs { std.tasks.Tasks,std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("cells,model,transfer,quantity,station,observed,predicted,error\n")?
+    std.sys.Stdio.write_err_bytes("cells,model,transfer,quantity,n,bias,mae,rmse,max_abs\n")?
+    let runs = Vec.new<Vec<Reading>>()
+    for water in [true,false] {
+        let model = if water { "water" } else { "inviscid" }
+        for affine in [true,false] {
+            let mode = if affine { "APIC" } else { "FLIP" }
+            let id = "$cells,$model,$mode"
+            let data = compare_run(cells,water,affine)
+            let split = FRONT_Z.len()
+            for i in 0..data.len() {
+                let r = data[i]
+                let q = if i < split { "delta_T" } else { "H" }
+                let printed = std.text.fmt_f64_fixed(r.observed,2)
+                let result = std.text.fmt_f64_fixed(r.predicted,10)
+                let error = std.text.fmt_f64_fixed(r.predicted-r.observed,10)
+                std.sys.Stdio.write_out("$id,$q,${r.at},$printed,$result,$error\n")?
+            }
+            // Keep early travel separate and exclude the zero by construction.
+            print_errors("$id,before_anchor",data[..2])?
+            print_errors("$id,after_anchor",data[3..split])?
+            print_errors("$id,H",data[split..])?
+            runs.push(data)
+        }
+    }
+    if chart != "" { write_chart(chart,cells,runs)? }
+}
+
+test "comparison preserves the time anchor and interpolates height at printed times" {
+    let front = Vec.filled<f64>(109,0.0)
+    let h = Vec.filled<f64>(109,0.0)
+    for i in 0..109u64 {
+        front[i] = 1.0+i.to_f64()/25.0
+        h[i] = 1.0-i.to_f64()/160.0
+    }
+    let probes = compare_samples(front,h)
+    assert probes.len() == 28 && probes[2].at == 1.44
+    assert probes[2].observed == 0.0 && probes[2].predicted == 0.0
+    assert std.f64.abs(probes[9].observed-REFERENCE[0]) < 1.0e-12
+    assert std.f64.abs(probes[14].observed-REFERENCE[1]) < 1.0e-12
+    assert probes[24].at == 2.0 && probes[24].observed == REFERENCE[3]
+    for i in 0..probes.len() {
+        let r = probes[i]
+        let ideal = if i < 16 { (r.at-1.44)*std.f64.sqrt(2.0)/1.6 } else { 1.0-r.at*0.25 }
+        assert std.f64.abs(r.predicted-ideal) < 1.0e-12
+    }
+    let e = error_stats([Reading { at:0.0,observed:1.0,predicted:2.0 }, Reading { at:1.0,observed:5.0,predicted:2.0 }])
+    assert e[0] == -1.0 && e[1] == 2.0 && e[2] == std.f64.sqrt(5.0) && e[3] == 3.0
+}

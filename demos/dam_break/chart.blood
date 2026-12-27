@@ -1,0 +1,91 @@
+// Plot signed differences at the actual observation coordinates. Axes
+// are shared across transfers and fixed across all three resolutions.
+namespace dam
+
+priv fn coordinate(x: f64) -> str { std.text.fmt_f64_fixed(x,2) }
+
+priv fn trace(rows: [Reading],front: bool,water: bool) -> str {
+    let path = ""
+    let points = ""
+    let style = if water { "stroke='#006a7f'" } else { "stroke='#b84528' stroke-dasharray='8 6'" }
+    let symbol = if water { "water" } else { "control" }
+    for r in rows {
+        let d = r.predicted-r.observed
+        let x = if front { (r.at-1.0)*116.0 } else { (r.at-0.5)*200.0 }
+        let y = if front { (0.4-d)*280.0 } else { (0.03-d)*2450.0 }
+        assert x >= 0.0 && x <= 464.0 && y >= 0.0 && y <= 196.0
+        let px = coordinate(x)
+        let py = coordinate(y)
+        path.push("$px,$py ")
+        points.push("<use xlink:href='#$symbol' x='$px' y='$py'/>")
+    }
+    "<polyline points='$path' $style stroke-width='3' stroke-linejoin='round' fill='none'/>$points\n"
+}
+
+priv fn panel(water: [Reading],control: [Reading],front: bool,mode: str) -> str {
+    let label = if front { "Front arrival  ΔT" } else { "Column height  H" }
+    let out = "<text y='-23' class='panel'>$label</text><text x='464' y='-23' text-anchor='end' class='mode'>$mode</text>\n"
+    let levels = if front { [-0.2f64,0.0,0.2,0.4] } else { [-0.04f64,-0.02,0.0,0.02] }
+    for value in levels {
+        let y = if front { (0.4-value)*280.0 } else { (0.03-value)*2450.0 }
+        let line = if value == 0.0 { "#62696a" } else { "#dcdcd7" }
+        let tick = if value == 0.0 { "0" } else { std.text.fmt_f64_fixed(value,if front { 1u64 } else { 2u64 }) }
+        let py = coordinate(y)
+        out.push("<path d='M0 $py h464' stroke='$line' stroke-width='1.4'/><text x='-14' y='${coordinate(y+6.0)}' text-anchor='end'>$tick</text>\n")
+    }
+    let steps = if front { [1.0f64,2.0,3.0,4.0,5.0] } else { [0.5f64,1.0,1.5,2.0,2.5] }
+    for v in steps {
+        let x = if front { (v-1.0)*116.0 } else { (v-0.5)*200.0 }
+        let tick = std.text.fmt_f64_fixed(v,if front { 0u64 } else { 1u64 })
+        out.push("<text x='${coordinate(x)}' y='218' text-anchor='middle'>$tick</text>")
+    }
+    if front {
+        out.push("<path d='M51.04 0 v196' stroke='#9e9d97' stroke-dasharray='4 5'/><text x='51.04' y='218' text-anchor='middle'>1.44</text>")
+    }
+    out.push("\n")
+    out.push(trace(control,front,false))
+    out.push(trace(water,front,true))
+    out
+}
+
+priv fn chart_svg(cells: u64,runs: [Vec<Reading>]) -> str {
+    assert runs.len() == 4
+    let out = "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='0 0 1192 748' width='1192' height='748' role='img' aria-labelledby='title desc'>\n"
+    out.push("<title id='title'>Collapsing column at $cells cells per base length</title>\n")
+    out.push("<desc id='desc'>Simulation minus experiment at the stations of Martin and Moyce, 1952. Timing is relative to the front crossing 1.44. Positive differences mean a later arrival or a taller column. APIC above, 98 percent FLIP below.</desc>\n")
+    out.push("<style>text{font-family:Arial,Helvetica,sans-serif;font-size:18px;fill:#484e50}.title{font-size:31px;font-weight:bold;fill:#171b1d}.panel{font-size:22px;font-weight:bold;fill:#171b1d}.mode{font-weight:bold;fill:#484e50}</style>\n")
+    out.push("<defs><circle id='water' r='4.5' fill='#006a7f'/><path id='control' d='M-6 0 L0 -6 L6 0 L0 6 Z' fill='#faf9f6' stroke='#b84528' stroke-width='2.4'/></defs>\n")
+    out.push("<rect width='1192' height='748' fill='#faf9f6'/><text x='38' y='49' class='title'>Simulation minus experiment</text>\n")
+    out.push("<text x='39' y='80'>Martin &amp; Moyce (1952)  ·  $cells cells per base length  ·  Positive values mean later arrival or greater height</text>\n")
+    out.push("<path d='M782 41 h54' stroke='#006a7f' stroke-width='3'/><use xlink:href='#water' x='809' y='41'/><text x='848' y='47'>Water</text>\n")
+    out.push("<path d='M934 41 h54' stroke='#b84528' stroke-width='3' stroke-dasharray='8 6'/><use xlink:href='#control' x='961' y='41'/><text x='1000' y='47'>Inviscid control</text>\n")
+    out.push("<path d='M38 101 H1154' stroke='#c7c6c1'/>\n")
+    let split = FRONT_Z.len()
+    for i in 0..2u64 {
+        let mode = if i == 0 { "APIC" } else { "98% FLIP" }
+        let y = 169+290*i
+        out.push("<g transform='translate(88,$y)'>\n")
+        out.push(panel(runs[i][..split],runs[i+2][..split],true,mode))
+        out.push("</g><g transform='translate(675,$y)'>\n")
+        out.push(panel(runs[i][split..],runs[i+2][split..],false,mode))
+        out.push("</g>\n")
+    }
+    out.push("<g text-anchor='middle'><text x='320' y='719'>Station Z  ·  Times relative to Z = 1.44</text><text x='907' y='719'>Dimensionless time τ</text></g>\n</svg>\n")
+    out
+}
+
+test "column chart places both zero levels and preserves the sign of differences" {
+    let a = trace([Reading { at:3.0,observed:1.32,predicted:1.32 },
+                   Reading { at:5.0,observed:2.83,predicted:2.93 }],true,true)
+    assert a.contains("232.00,112.00 464.00,84.00")
+    let b = trace([Reading { at:1.0,observed:0.80,predicted:0.80 },
+                   Reading { at:2.0,observed:0.50,predicted:0.46 }],false,false)
+    assert b.contains("100.00,73.50 300.00,171.50")
+}
+
+priv fn write_chart(path: str,cells: u64,runs: [Vec<Reading>]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let svg = chart_svg(cells,runs)
+    let bytes = Vec.with_capacity<u8>(svg.len())
+    bytes.push_str(svg)
+    std.sys.Fs.write_atomic(path,bytes)?
+}
