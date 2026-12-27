@@ -32,11 +32,17 @@ detail=${DETAIL:-2.14}
 cell=${CELL_MM:-38}
 ppm=${COAT_PPM:-315}
 # Fail before the solve if these settings cannot make a 16:9 4:2:0 film.
-case "$width:$samples:$cell:$ppm" in
-    *[!0-9:]*) echo 'Expected integer WIDTH, SAMPLES, CELL_MM and COAT_PPM.' >&2; exit 2 ;;
-esac
-if ! awk -v w="$width" -v n="$samples" -v d="$detail" -v h="$cell" -v p="$ppm" 'BEGIN {
-    exit !(w >= 32 && w <= 8192 && w % 32 == 0 && n > 0 &&
+for value in "$width" "$samples" "$cell" "$ppm"; do
+    case "$value" in
+        ''|*[!0-9]*) echo 'Expected integer WIDTH, SAMPLES, CELL_MM and COAT_PPM.' >&2; exit 2 ;;
+    esac
+done
+if ! LC_ALL=C awk -v w="$width" -v n="$samples" -v d="$detail" -v h="$cell" -v p="$ppm" 'BEGIN {
+    # The first sequence invocation parses SAMPLES as a u64 after the solve.
+    # Use strings at the upper limit so floating point cannot round it up.
+    sub(/^0+/, "", n)
+    valid = length(n) > 0 && (length(n) < 20 || (length(n) == 20 && ("n" n) <= "n18446744073709551615"))
+    exit !(w >= 32 && w <= 8192 && w % 32 == 0 && valid &&
         d ~ /^[0-9]+([.][0-9]+)?$/ && d >= 1 && d <= 8 &&
         h >= 12 && h <= 120 && p >= 32 && p <= 1080)
 }'; then
