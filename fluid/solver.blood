@@ -50,7 +50,7 @@ pub struct Options {
     pub vorticity: f32 = 0.0
     /// Kinematic surface tension gamma/rho in m³/s² (e.g. 0.0000728 for water).
     pub surface_tension: f32 = 0.0
-    /// Ghost-fluid free-surface diagonal tightening from local fill fraction.
+    /// Use marker volume to locate active pressure nodes and subcell air boundaries.
     pub ghost_surface: bool = false
     /// Kinematic viscosity in m²/s. Zero disables diffusion unless rheology is non-Newtonian.
     pub viscosity: f32 = 0.0
@@ -231,6 +231,10 @@ pub fn Solver.speed(s: Solver) -> f32 {
     s.particles.max_speed()
 }
 
+/// Ordered cell indices used by the last pressure solve, before advection.
+/// Empty after initialization, checkpoint load or a step without particles.
+pub fn Solver.pressure_cells(s: Solver) -> [u32] { s.active[..s.wet] }
+
 pub fn Solver.step_bound(s: Solver, speed: f32, cfl: f32) -> f32 {
     let h = s.grid.h
     let a = s.config.acceleration
@@ -410,6 +414,7 @@ priv fn assemble_pressure(mut s: Solver, dt: f32) {
     if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) || has_phase_viscosity(s) {
         apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt)
     }
+    if s.config.ghost_surface || s.config.surface_tension > 0.0 { pressure_domain(mut s) }
     let drift = s.config.compression * g.h / dt
     s.wet = if multiphase {
         rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,

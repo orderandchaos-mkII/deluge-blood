@@ -70,10 +70,14 @@ priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
     let (s,centre) = make_drop(n,placement,1.0,true)
     let g = s.grid
     let wet = Vec.filled<u8>(g.size,0)
-    // The pressure solve precedes advection. Sample its original wet cells
-    // once each even if a particle subsequently crosses a grid plane.
+    // The pressure solve precedes advection. Check its footprint against
+    // the original markers, including cells cut by the free surface.
     let p = s.particles.view_of()
-    for i in 0..p.x.len() { wet[g.cell(p.x[i],p.y[i],p.z[i])] = 1u8 }
+    let marked = 0u64
+    for i in 0..p.x.len() {
+        let k = g.cell(p.x[i],p.y[i],p.z[i])
+        if wet[k] == 0 { marked += 1; wet[k] = 1u8 }
+    }
     let dt = 0.2*safe_step(s)
     s.step(dt)
     let goal = scaled_jump(g.h,dt)
@@ -81,23 +85,25 @@ priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
     let mean = 0.0f64
     let worst = 0.0f64
     let cells = 0u64
-    for i in 0..g.size {
-        if wet[i] == 0 { continue }
+    for index in s.pressure_cells() {
+        let i = index.to_u64()
+        assert wet[i] == 1
+        wet[i] = 2u8
         let v = s.pressure[i].to_f64()/goal
         assert std.f64.is_finite(v)
         mean += v
         worst = std.num.max(worst,std.f64.abs(v-1.0))
         cells += 1
     }
-    assert cells == s.wet && cells > 0
+    assert cells == s.wet && cells > 0 && cells <= marked && wet[centre] == 2
     mean /= cells.to_f64()
     let (rms,peak) = speed_ratios(s)
     if check {
-        assert std.f64.abs(ratio-1.0) < 0.02 && std.f64.abs(mean-1.0) < 0.02
-        assert worst < 0.35 && rms < 0.001 && peak < 0.012
+        assert std.f64.abs(ratio-1.0) < 0.01 && std.f64.abs(mean-1.0) < 0.01
+        assert worst < 0.26 && rms < 0.001 && peak < 0.01
         return
     }
-    std.sys.Stdio.write_out("$n,$placement,$ratio,$mean,$worst,$rms,$peak,${s.stats.final_rms}\n")?
+    std.sys.Stdio.write_out("$n,$placement,$ratio,$mean,$worst,$rms,$peak,${s.stats.final_rms},$marked,$cells\n")?
 }
 
 priv fn rest(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -206,7 +212,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.
         return
     }
     if what == "jump" {
-        std.sys.Stdio.write_out("radius_cells,placement,centre_ratio,mean_cell_ratio,max_cell_error,rms_speed,peak_speed,residual\n")?
+        std.sys.Stdio.write_out("radius_cells,placement,centre_ratio,mean_cell_ratio,max_cell_error,rms_speed,peak_speed,residual,marker_cells,pressure_cells\n")?
     } else if what == "rest" {
         std.sys.Stdio.write_out("radius_cells,placement,steps,mean_centre_ratio,max_centre_error,max_rms_speed,peak_speed\n")?
     } else if what == "oscillate" {

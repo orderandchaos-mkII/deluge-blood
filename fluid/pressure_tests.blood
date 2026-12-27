@@ -160,8 +160,10 @@ test "capillary curvature is even across a neutral contact plane" {
     full.seed { x,y,z =>
         if x*x+(y-0.5)*(y-0.5)+(z-0.5)*(z-0.5) < 0.0625 { .Some([0.0,0.0,0.0]) } else { .None }
     }
-    smooth_surface(mut half.surface_pressure,half.particles,[],half.solid,g)
-    smooth_surface(mut full.surface_pressure,full.particles,[],full.solid,g)
+    pressure_domain(mut half)
+    pressure_domain(mut full)
+    smooth_surface(mut half.surface_pressure,half.solid,g)
+    smooth_surface(mut full.surface_pressure,full.solid,g)
     for axis in 0..8u64 {
         let x = (axis.to_f32()+0.5)*g.h
         let y = 0.5+std.f32.sqrt(0.0625-x*x)
@@ -237,5 +239,146 @@ test "offset capillary drops retain the Young-Laplace jump with small parasitic 
         let observed = s.pressure[g.cell(x0,y0,z0)]
         assert std.f32.abs(observed/expected-1.0) < 0.015
         assert s.speed()*std.f32.sqrt(r/sigma) < 0.004
+    }
+}
+
+test "ghost pressure in a level pool matches the half-cell hydrostatic head up to every wall" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let dt = 0.005f32
+    for axis in 0..3u64 {
+        for sign in [-1.0f32,1.0] {
+            let a = [0.0f32;3]
+            a[axis] = 9.81*sign
+            let opt = Options { transfer:.Apic,advection:.Midpoint,gravity:0.0,acceleration:a,
+                ghost_surface:true,preconditioner:.Multigrid,relative_tolerance:1.0e-6,
+                absolute_tolerance:1.0e-9,max_iterations:160 }
+            let s = Solver.new(g,0,opt)
+            s.seed { x,y,z =>
+                let p = [x,y-0.5,z-0.5]
+                if sign*p[axis] > 0.0 { .Some([0.0,0.0,0.0]) } else { .None }
+            }
+            let steps = if axis == 2 && sign < 0.0 { 32u64 } else { 3u64 }
+            for _ in 0..steps {
+                s.step(dt)
+                assert s.wet == 2048 && s.stats.final_rms < 0.000001
+                for index in s.pressure_cells() {
+                    let i = index.to_u64()
+                    let (x,y,z) = g.center(i)
+                    let p = [x,y-0.5,z-0.5]
+                    let exact = sign*p[axis]*9.81*dt/g.h
+                    assert std.f32.abs(s.pressure[i]-exact) < 0.000002
+                }
+                assert s.speed() < 0.000001
+            }
+        }
+    }
+}
+
+// A half-cell crest, a very sparse closed cell and a free sheet probe
+// three different classifications. Removing a pressure unknown must
+// never remove or reweight the markers.
+test "subcell markers keep their volume and a sealed cavity keeps every pressure node" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let opt = Options { gravity:0.0,ghost_surface:true,transfer:.Apic }
+    let s = Solver.new(g,0,opt.clone())
+    assert s.pressure_cells().is_empty()
+    s.seed { _,_,z => if z < 0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    s.add(0.0625,0.4375,0.5001,0.0,0.0,0.0)
+    let v = s.volume()
+    let count = s.particles.len()
+    s.step(0.002)
+    let first = s.pressure_cells()
+    assert first.len() == 256 && s.volume() == v && count == 2049 && s.particles.len() == count
+    let crest = g.cell(0.0625,0.4375,0.5001)
+    for i in 0..first.len() {
+        assert first[i].to_u64() != crest
+        if i > 0 { assert first[i-1] < first[i] }
+    }
+    assert s.speed() == 0.0
+    let tank = Solver.new(g,0,opt.clone())
+    tank.seed { _,_,_ => .Some([0.0,0.0,0.0]) }
+    let p = tank.particles.view_of()
+    for i in 0..p.x.len() {
+        let light = p.x[i] > 0.0 && p.x[i] < 0.125 && p.y[i] < 0.125 && p.z[i] < 0.125
+        tank.particle_weights.push(if light { 0.01f32 } else { 1.0f32 })
+    }
+    tank.step(0.002)
+    assert tank.pressure_cells().len() == 512 && tank.stats.sealed_regions == 1
+    let sheet = Solver.new(g,0,opt)
+    sheet.add(0.0,0.5,0.5,0.0,0.0,0.0)
+    sheet.step(0.002)
+    assert sheet.pressure_cells().len() == 1 && sheet.speed() == 0.0
+}
+
+test "a ghost pressure surface translates in uniform free fall with no induced pressure" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let dt = 0.002f32
+    let s = Solver.new(g,0,Options { gravity:9.81,ghost_surface:true,transfer:.Apic,
+        advection:.Midpoint,relative_tolerance:0.00001,absolute_tolerance:0.0000001 })
+    s.seed { x,y,z =>
+        let r2 = x*x+(y-0.5)*(y-0.5)+(z-0.5)*(z-0.5)
+        if r2 < 0.045 { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    for k in 1..=32u64 {
+        s.step(dt)
+        let expected = -9.81*dt*k.to_f32()
+        let p = s.particles.view_of()
+        for i in 0..p.x.len() {
+            assert std.f32.abs(p.vx[i])+std.f32.abs(p.vy[i]) < 0.00001
+            assert std.f32.abs(p.vz[i]-expected) < 0.00001
+        }
+        for i in s.pressure_cells() { assert std.f32.abs(s.pressure[i.to_u64()]) < 0.00001 }
+    }
+}
+
+test "air extension averages the two impulses at a narrow gap and never changes a solid face" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let i = g.cell(-0.1875,0.3125,0.3125)
+    let strides = [1u64,g.nx,g.slab]
+    for a in 0..3u64 {
+        let d = strides[a]
+        let s = Solver.new(g,0,Options { ghost_surface:true })
+        let w = [0.0f32;3]
+        w[a] = 2.0
+        for k in [i,i+3*d] {
+            s.occupied[k] = 1u8
+            s.pressure[k] = if k == i { 0.75f32 } else { 0.25f32 }
+            s.surface_pressure.rows.push(SurfaceRow { cell:k.to_u32(),slot:0,total:4.0,w,jump:0.125 })
+        }
+        let face = 3*(i+2*d)+a
+        s.mass[face] = 1.0
+        project_surface(mut s)
+        assert s.velocity[face] == 0.5
+        s.solid[i+d] = 1u8
+        s.velocity[face] = 0.125
+        project_surface(mut s)
+        assert s.velocity[face] == 0.125
+    }
+}
+
+test "binomial filtering mirrors repeatedly in channels one to five cells wide" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let first = g.cell(-0.4375,0.0625,0.0625)
+    let weights = [1.0f32,8.0,28.0,56.0,70.0,56.0,28.0,8.0,1.0]
+    for d in [1u64,g.nx,g.slab] {
+        for length in 1..=5u64 {
+            let mask = Vec.filled<u8>(g.size,1u8)
+            let src = Vec.filled<f32>(g.size,0.0)
+            let dst = Vec.filled<f32>(g.size,0.0)
+            for i in 0..length {
+                mask[first+i*d] = 0u8
+                src[first+i*d] = (1+i*i).to_f32()
+            }
+            smooth_indicator(src,mut dst,mask,d,g.slab)
+            for i in 0..length {
+                let total = 0.0f32
+                for j in 0..9u64 {
+                    let k = (i+j+8*length-4)%(2*length)
+                    let m = if k < length { k } else { 2*length-k-1 }
+                    total += weights[j]*src[first+m*d]
+                }
+                assert dst[first+i*d] == total/256.0
+            }
+        }
     }
 }
