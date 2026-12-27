@@ -35,10 +35,13 @@ take=$(mktemp -d .work/reel.XXXXXXXX)
 echo "Compositing in $take"
 tools/blood build reel.main --opt 3 -o "$take/reel"
 FFMPEG="$ffmpeg" demos/reel/type.sh "$take/masks"
-"$take/reel" "$take/masks" "$lobby" "$studies" "$take/frames"
-
-set -- -nostdin -v error -xerror -framerate 24 -start_number 1 -start_number_range 1 \
-    -i "$take/frames/%04d.png" -f ffmetadata -i demos/reel/chapters.ffmeta \
+if [ "${KEEP_CACHE:-0}" = 1 ]; then
+    "$take/reel" "$take/masks" "$lobby" "$studies" "$take/frames"
+    set -- -framerate 24 -start_number 1 -start_number_range 1 -i "$take/frames/%04d.png"
+else
+    set -- -f image2pipe -framerate 24 -c:v png -i pipe:0
+fi
+set -- "$@" -f ffmetadata -i demos/reel/chapters.ffmeta \
     -f webvtt -i demos/reel/description.vtt
 if [ -n "$audio" ]; then
     set -- "$@" -protocol_whitelist file -f wav -i "$audio" -map 0:v:0 -map 3:a:0 \
@@ -47,13 +50,22 @@ else
     set -- "$@" -map 0:v:0 -an
 fi
 # Descriptions are optional, so players can leave the image unobscured.
-"$ffmpeg" "$@" -map 2:s:0 -c:s mov_text -disposition:s:0 0 \
+set -- "$@" -map 2:s:0 -c:s mov_text -disposition:s:0 0 \
     -metadata:s:s:0 language=eng -metadata:s:s:0 handler_name="Visual descriptions" \
     -map_metadata 1 -map_chapters 1 -t 64 \
     -vf 'scale=in_range=full:out_range=tv:out_color_matrix=bt709,format=yuv420p,setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=bt709' \
     -c:v libx264 -crf 15 -preset slow -g 96 -force_key_frames chapters \
     -color_primaries bt709 -colorspace bt709 -color_trc iec61966_2_1 \
     -movflags +faststart "$take/showreel.mp4"
+if [ "${KEEP_CACHE:-0}" = 1 ]; then
+    "$ffmpeg" -nostdin -v error -xerror "$@"
+else
+    # POSIX sh reports just the last exit code of a pipeline. FFmpeg can
+    # accept a shortened input, so also require a successful Blood producer.
+    { "$take/reel" "$take/masks" "$lobby" "$studies" - && touch "$take/stream.done"; } |
+        "$ffmpeg" -nostdin -v error -xerror "$@"
+    [ -f "$take/stream.done" ] || { echo 'The frame producer failed.' >&2; exit 1; }
+fi
 "$ffmpeg" -nostdin -v error -xerror -i "$take/showreel.mp4" -map 0:v:0 -f framemd5 "$take/video.md5"
 grep -q '^#dimensions 0: 1920x1080' "$take/video.md5"
 grep -q '^#tb 0: 1/24' "$take/video.md5"
@@ -83,6 +95,5 @@ cmp "$take/expected" "$take/actual"
 mv "$take/showreel.mp4" "$output"
 echo "Verified $output. Decode reports in $take"
 if [ "${KEEP_CACHE:-0}" != 1 ]; then
-    # Only remove the new intermediate copies after verifying the movie.
-    rm -r "$take/frames" "$take/masks"
+    rm -r "$take/masks"
 fi

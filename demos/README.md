@@ -165,7 +165,9 @@ done
 demos/reel/encode.sh "$take/frames" .work/studies
 ```
 
-The encoder accepts an optional third argument for a local WAV mix. The default output is `output/showcase/Deluge-v1.1.0-Showreel.mp4` at 24 fps. Set `OUTPUT` to change it. The script decodes all 1,536 frames, checks all sixteen subtitle cues and verifies the audio length if present before installing the result.
+The encoder accepts an optional third argument for a local WAV mix. The default output is `output/showcase/Deluge-v1.1.0-Showreel.mp4` at 24 fps. Set `OUTPUT` to change it. Blood streams the edited frames directly to FFmpeg to save disk space. Set `KEEP_CACHE=1` for this command if you need a second set of PNGs with the titles and notes baked in.
+
+The script checks that Blood completed the edit, decodes all 1,536 frames, checks all sixteen subtitle cues and verifies the audio length if present before installing the result.
 
 ### Denoising check
 

@@ -24,7 +24,7 @@ pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio }
     fails { std.sys.IoError,std.Malformed,std.Overflow } {
     let args = std.os.args()
     if args.len() < 4 || args.len() > 7 {
-        std.sys.Stdio.eprintln("Usage: reel MASKS LOBBY STUDIES OUT [begin [end [stride]]]")
+        std.sys.Stdio.eprintln("Usage: reel MASKS LOBBY STUDIES OUT|- [begin [end [stride]]]")
         fail std.Malformed { at:0 }
     }
     let first = if args.len() < 5 { 0u64 } else { std.num.parse_u64(args[4])? }
@@ -32,27 +32,34 @@ pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio }
     let stride = if args.len() < 7 { 1u64 } else { std.num.parse_u64(args[6])? }
     if first >= end || end > LENGTH || stride == 0 || stride > LENGTH { fail std.Malformed { at:4 } }
     let out = args[3]
+    let stream = out == "-"
     let mask = args[0]
     let plate = read_image("${args[1]}/0037.png",WIDTH,HEIGHT,3)?
     let intro = read_image("$mask/intro.png",WIDTH,HEIGHT,1)?
     let outro = read_image("$mask/outro.png",WIDTH,HEIGHT,1)?
     let sc = optics.PngScratch.new()
     let buf = Vec.new<u8>()
-    std.sys.Fs.make_dir_all(out)?
+    let source = std.bytes.Bytes.new()
+    if !stream { std.sys.Fs.make_dir_all(out)? }
     let n = first
     provide { std.tasks.PoolTasks } {
         while n < end {
-            let path = "$out/${number(n+1)}.png"
-            if n >= CARD && n < STUDIES {
+            let data = if n >= CARD && n < STUDIES {
                 let from = "${args[1]}/${number(n-CARD+1)}.png"
-                std.sys.Fs.write_atomic(path,std.sys.Fs.read(from)?)?
+                source.clear()
+                std.sys.Fs.read_into(from,mut source)?
+                source.view_of()
             } else {
                 let img = if n < CARD { card_image(intro,plate,n,false) }
                     else if n >= END_CARD { card_image(outro,plate,n-END_CARD,true) }
                     else { study(mask,args[2],n)? }
                 optics.png_encode_into(img.pixels,WIDTH,HEIGHT,3,mut sc,mut buf)
-                std.sys.Fs.write_atomic(path,buf)?
+                buf.view_of()
             }
+            // PNG is self-delimiting. Send the exact same bytes to the
+            // encoder or the optional cache, one exposure at a time.
+            if stream { std.sys.Stdio.write_out(data)? }
+            else { std.sys.Fs.write_atomic("$out/${number(n+1)}.png",data)? }
             n += stride
         }
     }
