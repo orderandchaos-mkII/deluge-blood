@@ -307,3 +307,52 @@ test "all solid masks, travel octants and timing orders at a voxel corner" {
     }
     assert checks == 27648
 }
+
+// A seeded point close to a wall is still a valid point. Padding an
+// interior marker on every step adds displacement without velocity and
+// can trap a slow marker just inside an open outlet forever.
+test "resting markers stay at their supplied positions even next to a wall" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let d = g.h/1024.0
+    for mode in [Advection.Euler,.Midpoint] {
+        let s = Solver.new(g,0,Options { gravity:0.0,advection:mode })
+        for x in [-0.5+d,0.5-d] {
+            for y in [d,1.0-d] {
+                for z in [d,1.0-d] { s.add_checked(x,y,z,0.0,0.0,0.0)? }
+            }
+        }
+        let before = s.snapshot()
+        s.step(0.001)
+        assert s.speed() == 0.0 && s.wet == 8
+        assert s.snapshot().xyz == before.xyz
+    }
+}
+
+test "arbitrarily short steps can drain across every open face" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let dt = g.h/512.0
+    for mode in [Advection.Euler,.Midpoint] {
+        for face in [Face.MinX,.MaxX,.MinY,.MaxY,.MinZ,.MaxZ] {
+            let s = Solver.new(g,0,Options { gravity:0.0,transfer:.Pic,advection:mode })
+            let (dof,cell,sign) = boundary_face(g,face,3,3)
+            let (x,y,z) = g.center(cell)
+            let p = [x,y,z]
+            let v = [0.0f32;3]
+            let a = dof%3
+            v[a] = -sign
+            p[a] -= sign*(0.5*g.h-2.5*dt)
+            s.add_checked(p[0],p[1],p[2],v[0],v[1],v[2])?
+            s.add_outflow(face)
+            for _ in 0..2u64 {
+                s.step(dt)
+                assert s.particles.len() == 1
+                let q = s.particles.at(0)
+                let pos = [q.x,q.y,q.z]
+                p[a] -= sign*dt
+                assert std.f32.abs(pos[a]-p[a]) < 0.000001
+            }
+            s.step(dt)
+            assert s.particles.is_empty() && s.solid == g.boundary()
+        }
+    }
+}

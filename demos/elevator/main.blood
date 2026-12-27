@@ -22,6 +22,25 @@ pub fn read_angle(folder: str,index: u64) -> f32 needs { std.sys.Fs } fails { st
     angle
 }
 
+// The lobby shot uses a finite marker clearance to keep the reconstructed
+// meniscus and wall deposits aligned with the plates. This is applied to
+// the closed set only. Point markers in the library can approach any wall.
+priv fn lobby_clearance(mut particles: deluge.Particle.SoA, g: deluge.Grid) {
+    let inv = 1.0/g.h
+    let pad = 0.005/inv
+    let half_x = (0.5*(g.nx-4).to_f32())/inv-pad
+    let depth = (g.ny-4).to_f32()*g.h-pad
+    let height = (g.nz-4).to_f32()/inv-pad
+    let floor = 0.165/inv
+    for i in 0..particles.len() {
+        let p = particles.at(i)
+        p.x = deluge.cap(p.x,-half_x,half_x)
+        p.y = deluge.cap(p.y,pad,depth)
+        p.z = deluge.cap(p.z,floor,height)
+        particles.put(i,p)
+    }
+}
+
 priv fn bake(dest: str, mm: u64, frames: u64, detail: f32) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
     if mm < 12 || mm > 120 || frames == 0 || frames > 216 { fail std.Malformed { at:2 } }
     std.sys.Fs.make_dir_all(dest)?
@@ -71,6 +90,7 @@ priv fn bake(dest: str, mm: u64, frames: u64, detail: f32) needs { std.tasks.Tas
             }
             seat.place(mut sim)
             sim.step_parallel(dt)
+            lobby_clearance(mut sim.particles,g)
             seat.advance(sim,dt)
             momentum += seat.last_impulse
             steps += 1

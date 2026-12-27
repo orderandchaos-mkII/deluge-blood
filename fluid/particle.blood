@@ -1,8 +1,8 @@
 namespace deluge
 
 /// Positions in metres, velocities in metres per second. The index in the
-/// solver's Structure-of-Arrays store is a stable identity across steps and
-/// append operations.
+/// solver's Structure-of-Arrays store stays stable while appending. Draining,
+/// pruning and reseeding can compact, remove or split markers.
 @derive(Copy, std.SoA)
 pub struct Particle {
     pub x: f32
@@ -103,11 +103,11 @@ priv fn soa_gather(mut pts: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: 
     if cfg.advection is .Midpoint {
         transport_midpoint_soa(mut pts.x, mut pts.y, mut pts.z, mut pts.vx, mut pts.vy, mut pts.vz,
                                v, old, walls, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
-                               cfg.residual_advection, (g.ny - 4).to_f32() * g.h, cfg.floor_drag, cfg.restitution)
+                               cfg.residual_advection, cfg.floor_drag, cfg.restitution)
     } else {
         transport_soa(mut pts.x, mut pts.y, mut pts.z, mut pts.vx, mut pts.vy, mut pts.vz,
                       v, old, walls, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
-                      cfg.residual_advection, (g.ny - 4).to_f32() * g.h, cfg.floor_drag, cfg.restitution)
+                      cfg.residual_advection, cfg.floor_drag, cfg.restitution)
     }
 }
 
