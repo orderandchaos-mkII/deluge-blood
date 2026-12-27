@@ -3,13 +3,18 @@
 [![CI](https://github.com/orderandchaos-mkII/deluge-blood/actions/workflows/ci.yml/badge.svg)](https://github.com/orderandchaos-mkII/deluge-blood/actions/workflows/ci.yml)
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
 
-Deluge is a native 3D fluid simulation and raytracing library for [Blood](https://blood-lang.org/), built with zero external dependencies across two core packages: **`deluge`** (`fluid/`, PIC/FLIP/APIC free-surface fluid physics) and **`optics`** (`render/`, our own dielectric raytracer, caustic photon mapper, volumetric whitewater shader, AOV/SVGF denoiser, and HDR/PNG pipeline).
+Deluge simulates 3D liquids in [Blood](https://blood-lang.org/). [Optics](render/) reconstructs and ray traces the surface. Use the [solver](fluid/) on its own or render particles from another source. Both libraries use only the Blood standard library at runtime.
 
-### v1.0.0 Showreel
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/elevator-mobile.jpg">
+  <img src="docs/elevator.jpg" width="100%" alt="Twelve frames from the elevator render. A dark red surge erupts beside two elevator doors, curls across the lobby, strikes a chair and washes over the lens.">
+</picture>
 
-[![Deluge + Optics v1.0.0 Showreel — click to download/watch Deluge-v1.0-Showreel.mp4 (960x540 @ 24fps, 30.5s)](docs/v1-showreel-contact.jpg)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.1/Deluge-v1.0-Showreel.mp4)
+**[Watch the 64-second showreel](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4)** · 1080p at 24 fps · [Silent elevator scene](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) · [12 full-size PNGs](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Stills.zip) · [Render the scene](demos/README.md#elevator)
 
-**[Download / Watch `Deluge-v1.0-Showreel.mp4` (30.5 s, 960×540 @ 24 fps, H.264 BT.709)](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.0.1/Deluge-v1.0-Showreel.mp4)** — every frame simulated by `deluge` and raytraced + SVGF-denoised + `AgX`/`ACES`-tonemapped natively by `optics`.
+*The Shinning Elevator* starts at 0:04. At 0:28, eight short studies show surface tension, buoyancy, viscosity, two liquids, whitewater, caustics, tone mapping and denoising. See the [render notes](demos/README.md#showreel) or turn on the film’s English subtitles for [timed visual descriptions](demos/reel/description.vtt).
+
+[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
 
 | Clear water | Amber liquid | Thick black oil |
 | :---: | :---: | :---: |
@@ -18,71 +23,43 @@ Deluge is a native 3D fluid simulation and raytracing library for [Blood](https:
 
 Each image shows the same initial drop and pool after **146 ms**. Kinematic viscosity controls the motion. Absorption, scattering, refraction and roughness control the appearance. These are illustrative settings.
 
-[Getting started](#getting-started) · [API Guide](API.md) · [Path to v1.0](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Solver](#use-the-solver-independently) · [Rendering](#render-a-particle-cloud) · [Quality settings](#control-cost-and-appearance) · [Numerical methods](#2-numerical-methods) · [Validation](#3-validation-against-a-collapsing-column) · [Performance](#4-performance-and-related-work) · [License](#license)
-
-<details>
-<summary>v1.0.0 clips contact sheet: refractive caustics & glass tank, 6-DOF SDF whitewater, multi-phase TriMesh monolith, and live AOV/SVGF breakdown</summary>
-
-![Twelve rendered frames showing refractive floor caustics in a dielectric glass aquarium, a plunging 6-DOF SDF sphere with unified whitewater, two-phase flow around a faceted TriMesh monolith, and an open-outflow waterfall with World Normal, Linear Depth, and SVGF AgX wipes.](docs/v1-clips-contact.jpg)
-
-</details>
-
-<details>
-<summary>Earlier showcase contact sheet: 6-DOF rigid splash, non-Newtonian rheology, surface tension and HDR SkyMap / AgX tonemapping</summary>
-
-![Twelve rendered frames showing 6-DOF rigid-body splash coupling, Carreau vs Bingham rheology, surface-tension crown breakup, and HDR sunset SkyMap tonemap wipes.](docs/showcase-contact.jpg)
-
-</details>
-
-<details>
-<summary>Contact sheet of a free-surface flow with spray and wall deposits</summary>
-
-![Nine rendered frames showing a liquid sheet breaking into droplets, spreading over a floor and splashing against walls.](docs/contact-sheet.jpg)
-
-</details>
-
 ## Getting started
 
-Add `deluge` (and optionally `optics`) directly from GitHub with `blood pkg add`, download the standalone library archive from [Releases](https://github.com/orderandchaos-mkII/deluge-blood/releases), or clone the repository. Use [Blood 0.0.22](https://github.com/anomalyco/blood) and Clang. See [API.md](API.md) for the recommended v1-track API and [ROADMAP.md](ROADMAP.md) for the path to `v1.0.0`.
+Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later. Inside an existing Blood package, add `deluge` first. Add `optics` if you need the renderer. Give your package the `.Scheduler` capability if it has an explicit capability list. Rendering to a file also needs `.Fs`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.0.1 --name optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.0 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.0 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
-Or declare them directly in `package.blood`:
+You can also add these dependencies to `package.blood` and run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.0.1", path: "fluid" }, caps: [.Scheduler] }
-    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.0.1", path: "render" }, caps: [.Scheduler] }
+    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.0", path: "fluid" }, caps: [.Scheduler] }
+    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.0", path: "render" }, caps: [.Scheduler] }
 ]
 ```
 
-Run the workspace verification gate from the repository root:
+The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/deluge-blood-1.1.0.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
 
 ```sh
+tools/blood pkg fetch
 tools/blood check
-tools/blood lint
 tools/blood test --engine native
-tools/verify-release.sh
 ```
 
-The [launcher](tools/blood) selects the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes the Darwin stack probe in a temporary LLVM module to resolve the `_inline-asm` link error. It leaves the installed toolchain intact.
-
-The [standalone demos and run instructions](demos/README.md) come with the full repository. The library archive contains the two packages, their tests, the workspace manifest and the compiler launcher.
+The [demos](demos/README.md), [optional bindings](extras/cabi/) and [GPU previews](extras/gpu/) live in the full repository. Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test the workspace, numerical checks, standalone archive, README examples and bindings. It also uses `zip`, `unzip` and Python 3 for packaging and the optional SDK check. See the [audit](docs/AUDIT.md) for the measured results and limitations.
 
 ## 1. Library packages
 
-| Package | Provides | Dependencies |
-| --- | --- | --- |
-| [`deluge`](fluid/) | Native `Particle.SoA` PIC/FLIP/APIC + support-adaptive APIC, parallel Z-slab deposition & Red-Black Multigrid/MIC(0) projection, multi-phase buoyancy/viscosity/color transport, narrow-band adaptive reseeding, Newtonian & non-Newtonian strain viscosity, surface tension, vorticity confinement, open outflows, unified `Whitewater` (spray/foam/bubbles), 1-DOF `Pivot` & 6-DOF analytic/CSG/mesh `ShapeSdf` `RigidBody` coupling, OBJ/PLY I/O, `DLG2`/`WET2`/`CKP2` zstd codecs and typed field-level errors/effects | Blood standard library (`verify` test-only) |
-| [`optics`](render/) | Exact hierarchical integer DDA volume traversal, 4-ray SIMD `Ray4` packet BVH/Volume tracing, AABB & `TriMesh` BVH, dielectric liquid & glass transport, light-traced refractive caustics, native volumetric whitewater foam shading, `.pfm`/`.hdr` equirectangular `SkyMap`, AOV buffers (beauty/albedo/normal/depth/variance), SVGF variance-guided A-Trous denoiser, `RenderWorkspace`, `Clamp`/`Reinhard`/`Aces`/`AgX` tonemapping, 8/16-bit PNG & HDR PFM | `deluge` and the Blood standard library (`verify` test-only) |
-| [`deluge.cabi`](extras/cabi/) | Frozen v1.0 C11 (`0x0100_0000`, `--emit cdylib --emit-header`) & Wasm32 ABI surface + zero-dep Python `ctypes` wrapper (`deluge.py`) | `deluge`, `optics`, `abi` |
-| [`deluge.gpu`](extras/gpu/) | Single-source Metal/WGSL/HLSL GPU layouts (`@derive(abi.*)`), fixed-point `atomic<i32>` WebGPU P2G shader, MSL/WGSL real-time dielectric raymarcher, `gpu.Gpu` compute host, WebGPU HTML5 exporter & native Apple Metal harness | `deluge`, `optics`, `abi`, `gpu` |
-
-Deluge models incompressible free-surface flows on a uniform Cartesian grid with optional ghost free-surface tightening, capillary surface tension (`surface_tension`), RK2 midpoint advection (`Advection.Midpoint`), geometric V-cycle multigrid preconditioning (`Preconditioner.Multigrid`), support-adaptive APIC (`adaptive_apic`), narrow-band particle reseeding (`Solver.reseed`), vorticity confinement (`vorticity`), open outflow faces (`add_outflow`), multi-phase variable-density buoyancy/viscosity transport (`add_phase` / `fill_phase`), unified secondary `Whitewater` (spray/foam/bubbles), and Newtonian or non-Newtonian (`PowerLaw`, `Carreau`, `Bingham`) rheology in the coupled strain solver. Set rheology and viscosity independently of colour or opacity. A liquid with a known dynamic viscosity μ and density ρ has kinematic viscosity ν = μ/ρ.
+| Package | What it does |
+| --- | --- |
+| [`deluge`](fluid/) | PIC, FLIP and APIC transfers on a 3D staggered grid, pressure projection, viscosity and surface tension. Includes moving bodies, multiphase flow, secondary particles, mesh extraction and restart files. |
+| [`optics`](render/) | Particle surfaces, dielectric ray tracing, HDR environments, floor lighting, caustics, foam, camera guides, denoising and PNG or PFM output. Depends on `deluge` for geometry and math. |
+| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-WebGPU.html). |
+| [`deluge.cabi`](extras/cabi/) | Optional Blood entry points for native and Wasm hosts. Blood emits the C11 header. A Python `ctypes` wrapper is included. |
 
 ### Use the solver independently
 
@@ -94,6 +71,7 @@ Copy `fluid/` into a Blood workspace next to a client directory named `tank/`. A
 Package {
     name: "tank"
     entry: "tank.main"
+    caps: [.Scheduler]
     deps: [Dep { name: "deluge", caps: [.Scheduler] }]
 }
 ```
@@ -103,13 +81,10 @@ Package {
 ```blood
 namespace tank
 
-priv fn simulate() -> deluge.Frame {
-    let grid = deluge.Grid.new(0.20, 0.60, 0.30, 0.01)
-    let options = deluge.Options {
-        transfer: .Apic, viscosity: 0.000001,
-        seeding: .Stratified { seed: 723, jitter: 0.72 }
-    }
-    let water = deluge.Solver.new(grid, grid.capacity(0.004), options)
+priv fn simulate() -> deluge.Frame fails { deluge.Error } {
+    let grid = deluge.Grid.from_dimensions(0.20, 0.60, 0.30, 0.01)?
+    let options = deluge.Options.water()
+    let water = deluge.Solver.from_options(grid, grid.capacity_checked(0.004)?, options)?
     let column = deluge.bounds(0.0, 0.05, 0.10, 0.20, 0.10, 0.20)
     water.fill(column, 0.0, 0.0, 0.0)
     let initial = water.volume()
@@ -121,13 +96,13 @@ priv fn simulate() -> deluge.Frame {
     water.snapshot()
 }
 
-pub fn main() {
-    let frame = simulate()
+pub fn main() fails { deluge.Error } {
+    let frame = simulate()?
     assert frame.number == 96
 }
 ```
 
-Run `blood run --release tank.main` in the new workspace. If you use the compiler launcher above, copy `tools/` too and run `tools/blood run --release tank.main`. The example releases four litres of water into a tank with 1 cm cells. It checks the count of 32,000 markers and the nominal volume after 96 steps.
+Run `blood pkg lock` and `blood run --release tank.main` in the new workspace. If you use the compiler launcher above, copy `tools/` too and run `tools/blood run --release tank.main`. The example uses the [tested water preset](#3-validation-against-a-collapsing-column) to release four litres into a tank with 1 cm cells. It checks the count of 32,000 markers and the nominal volume after 96 steps.
 
 [Grid](fluid/domain.blood) dimensions are in metres. The x axis is centred on zero, y starts at the back wall and z increases upwards from the floor. `deluge.bounds` takes a centre followed by three full extents. Set static obstacles with `grid.obstacle(mut water.solid, box)` before filling.
 
@@ -137,17 +112,19 @@ Run `blood run --release tank.main` in the new workspace. If you use the compile
 | --- | --- | --- |
 | `seeding` | `.Lattice` | Regular placement or `.Stratified { seed, jitter }` with a repeatable seed and jitter from 0 to 1 |
 | `transfer` | `.Flip { fraction: 0.98 }` | Blend 98% FLIP with 2% PIC. Select `.Pic` or `.Apic` for the other transfer modes. |
+| `adaptive_apic` | `false` | Fade the affine contribution in cells with fewer than four markers |
 | `advection` | `.Euler` | First-order particle advection or `.Midpoint` (RK2) |
 | `preconditioner` | `.Mic` | Modified incomplete Cholesky or `.Multigrid` (3D geometric V-cycle) |
 | `gravity` | `9.81` | Downward acceleration in m/s² |
 | `acceleration` | `[0, 0, 0]` | Additional body acceleration along x, y and z in m/s² |
 | `restitution` | `[0, 0, 0]` | Fraction of normal marker speed retained on rebound along each axis |
 | `surface_tension` | `0.0` | Kinematic surface tension $\gamma/\rho$ in m³/s² |
-| `ghost_surface` | `false` | Ghost-fluid free-surface diagonal tightening from local fill fraction |
+| `ghost_surface` | `false` | Locate the liquid boundary from deposited marker volume |
 | `viscosity` | `0.0` | Uniform kinematic viscosity in m²/s |
 | `viscosity_model` | `.Component` | Independent velocity diffusion or `.Strain` for a coupled implicit solve |
 | `rheology` | `.Newtonian` | Non-Newtonian constitutive model (`.PowerLaw`, `.Carreau`, `.Bingham`) for `.Strain` |
 | `wall_friction` | `0.0` | Tangential stationary-wall penalty from free slip (0) to a fixed wall (1) during diffusion |
+| `vorticity` | `0.0` | Strength of the optional curl confinement force |
 | `compression` | `0.0` | Strength of the density correction in the pressure solve |
 | `residual_advection` | `0.0` | Fraction of the subgrid velocity residual used for advection |
 | `floor_drag` | `0.0` | Additional damping near the floor |
@@ -155,34 +132,49 @@ Run `blood run --release tank.main` in the new workspace. If you use the compile
 | `relative_tolerance` | `0.001` | Residual tolerance relative to the initial RMS |
 | `absolute_tolerance` | `0.000001` | Absolute RMS residual tolerance |
 
-Use `step_bound` to limit the next time step. Include the fastest planned inlet velocity when estimating peak speed. Inspect `water.stats.iterations` and `water.stats.final_rms` after each step to monitor pressure convergence.
+The table describes `Options {}`. The [liquid presets](fluid/error.blood) set several parameters together. For example, `Options.water()` selects APIC, midpoint advection, multigrid, stratified seeding, a ghost surface, viscosity and surface tension. Use `advance` to subdivide a frame or `step_bound` to limit the next manual time step. Include the fastest planned inlet velocity when estimating peak speed. The displacement fraction is capped at 0.93 cells. For a single manual step with input validation, call `step_checked` or `step_parallel_checked`. Inspect `water.stats.iterations` and `water.stats.final_rms` after each step to monitor pressure convergence.
 
-The serial `step` call mutates only the solver. For parallel execution call `water.step_parallel(dt)` inside `provide { std.tasks.PoolTasks } { ... }`. The solver uses the serial path below 16,384 markers or with a single worker. APIC stores one gradient per particle index. Appending particles is safe. Call `water.reset_affine()` after externally reordering or replacing particles. Switching to PIC or FLIP discards the gradients automatically.
+The serial `step` call mutates only the solver. For parallel execution call `water.step_parallel(dt)` inside `provide { std.tasks.PoolTasks } { ... }`. The solver uses the serial path below 16,384 markers or with a single worker. Use `add_checked`, `try_add`, `add_phased_checked` or the seeding helpers to keep parallel arrays aligned. If you reorder `particles` directly, apply the same permutation to any populated `particle_weights`, `particle_phase` and `particle_color` arrays. Call `reset_affine()` after replacing or reordering markers. Switching to PIC or FLIP clears the stored gradients on the next step.
 
-Use `solver.seed` for custom marker regions with spatially varying velocities and `grid.voxelize` for static obstacle predicates. A rectangular [inflow](fluid/boundary.blood) accepts any of the six domain faces. Clear the previous fluxes with `solver.clear_boundary()` before calling each source’s `emit(mut solver, speed, dt)` once per substep. For manual injection, pair `solver.prescribe(face, u, v, inward)` with marker insertion. Prescriptions persist until cleared. Repeated writes to a face cell update its speed in place. Coordinates are zero-based interior cell indices along the two remaining axes in x, y, z order. Positive velocity points inward.
+Use `solver.seed` for custom marker regions with spatially varying velocities and `grid.voxelize` for static obstacle predicates. A rectangular [inflow](fluid/boundary.blood) accepts any of the six domain faces. Clear the previous fluxes with `solver.clear_boundary()` before calling each source’s `emit_checked(mut solver, speed, dt)?` once per substep. Retain the source between calls so fractional flow carries forward. For manual injection, pair `solver.prescribe_checked(face, u, v, inward)?` with marker insertion. Prescriptions persist until cleared. Repeated writes to a face cell update its speed in place. Coordinates are zero-based interior cell indices along the two remaining axes in x, y, z order. Positive velocity points inward.
 
 ### Render a particle cloud
 
-Copy `render/` alongside `fluid/`. Set the workspace members to `["fluid", "render", "tank"]` and the dependencies in `tank/package.blood` to `[Dep { name: "deluge", caps: [.Scheduler] }, Dep { name: "optics", caps: [.Scheduler] }]`. Keep `simulate` and replace only `main` with the function below. Run the same command to write `tank.png`.
+Copy `render/` alongside `fluid/`. Set the workspace members to `["fluid", "render", "tank"]`. Update `tank/package.blood` with the dependencies and file capability.
 
 ```blood
-pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, deluge.SurfaceError } {
-    let frame = simulate()
+Package {
+    name: "tank"
+    entry: "tank.main"
+    caps: [.Scheduler, .Fs]
+    deps: [
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
+    ]
+}
+```
+
+Keep `simulate` and replace only `main` in `tank/main.blood`. Run `blood pkg lock` and `blood run --release tank.main` again to write `tank.png`.
+
+```blood
+pub fn main() needs { std.sys.Fs }
+    fails { std.sys.IoError, deluge.Error, deluge.SurfaceError, optics.Error } {
+    let frame = simulate()?
     let settings = optics.RenderSettings.new(.Standard, 640, 400)
     settings.surface.floor = true
     settings.surface.radius = 1.5
-    let lens = optics.Lens.look_at(optics.v3(0.54, -0.40, 0.38),
-        optics.v3(0.0, 0.18, 0.04), optics.v3(0.0, 0.0, 1.0), 855.0, 320.0, 200.0)
+    let lens = optics.Lens.from_look_at(optics.v3(0.54, -0.40, 0.38),
+        optics.v3(0.0, 0.18, 0.04), optics.v3(0.0, 0.0, 1.0), 855.0, 320.0, 200.0)?
     let projection = optics.Projection { lens, frame_width: 640.0, frame_height: 400.0 }
     let scene = optics.Environment { projection, sky: optics.rgb8(57, 87, 118) }
     let floor = deluge.bounds(0.0, 0.3, -0.01, 8.0, 8.0, 0.02)
     scene.objects.push(optics.block(floor, optics.rgb8(210, 225, 232)))
     scene.cards.push(optics.card(optics.v3(-0.4, 0.6, 0.55), optics.v3(0.5, 0.0, 0.0),
         optics.v3(0.0, 0.2, 0.0), optics.ONE.scale(2.5), 0.2))
-    let liquid = optics.Liquid.from_transmission(optics.v3(0.27, 0.68, 0.85), 0.05)
+    let liquid = optics.Liquid.from_linear_transmission(optics.v3(0.27, 0.68, 0.85), 0.05)?
     let view = settings.prepare_serial(frame.xyz, frame.h, liquid, scene, [])?
-    let pixels = view.expose_serial(settings.exposure)
-    let image = optics.develop(pixels, 640, 400)
+    let pixels = settings.render_serial(view)
+    let image = optics.develop_with(pixels, 640, 400, .AgX)
     std.sys.Fs.write_atomic("tank.png", image.png())?
 }
 ```
@@ -190,33 +182,33 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError, deluge.SurfaceError 
 The renderer also accepts a flat array of world positions from any particle source. Each triple holds x, y and z in metres. `frame.h` is the simulation cell width, with eight markers per full cell. For lower-level control, the same pipeline splits into three stages.
 
 1. Pass the `f32` position array, cell width and `deluge.SurfaceOptions {}` to [`deluge.reconstruct`](fluid/field.blood). The result is a scalar field. Invalid coordinates or options return `.InvalidInput`. A field exceeding the size limit returns `.TooLarge`.
-2. Move that field into [`optics.Volume.new(field)`](render/volume.blood). Use `volume.intersect(ray, near, far)` to query the first surface crossing. The result includes the ray parameter, surface normal and whether the ray enters the liquid.
+2. Move that field into [`optics.Volume.new(field)`](render/volume.blood). Use `volume.intersect(ray, near, far)` to query the first surface crossing. The result includes the ray parameter, surface normal and whether the ray enters the liquid. For an external scalar lattice, use `Volume.from_field(field)?`. Call `volume.rebuild()?` after editing the lattice or threshold.
 3. Combine the volume, a liquid material and an environment in [`optics.View`](render/light.blood). Call [`view.expose(settings)`](render/camera.blood) with a task provider to obtain linear RGB values. Convert them with `optics.develop(linear, width, height)` and call [`image.png()`](render/png.blood) for encoded bytes.
 
-Use `solver.snapshot()` for full-precision positions, or fill a reusable `Vec<f32>` with `solver.positions(mut xyz)`. For parallel reconstruction and tracing, use `settings.prepare(...)` and `view.expose(...)` inside a `std.tasks.PoolTasks` provider. The serial and parallel paths use the same sample sequence. Custom [textures](render/instance.blood) work with `expose_serial_with` or `expose_with`. Parallel shaders must implement `std.Shareable`.
+Use `solver.snapshot()` for full-precision positions or fill a reusable `Vec<f32>` with `solver.positions(mut xyz)`. If you reseed, pass `solver.particle_weights` after `xyz` to `prepare_weighted_serial` or `prepare_weighted`. An empty weights array means equal volumes. For parallel reconstruction and tracing, use `settings.prepare(...)` and `view.expose(...)` inside a `std.tasks.PoolTasks` provider. The serial and parallel paths use the same sample sequence. Custom [textures](render/instance.blood) work with `expose_serial_with` or `expose_with`. Parallel shaders must implement `std.Shareable`.
 
 ### Control cost and appearance
 
-Start with an editable [render preset](render/settings.blood). All three accept arbitrary output dimensions. A change to rendering quality leaves the simulation untouched.
+Choose an editable [preset](render/settings.blood). Width and height must be positive, with at most 268,435,456 pixels. Call `settings.exposure.validate()?` and `view.validate()?` before exposing user-supplied settings. Plan the memory for the scene, image and filter buffers separately.
 
-| Preset | Surface samples per cell edge | Voxel cap | Samples per pixel | Interface limit | Spray and shadow grid |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `.Preview` | 1 | 32 million | 1 | 4 | Off |
-| `.Standard` | 2 | 128 million | 4 | 10 | On |
-| `.Final` | 3 | 512 million | 16 | 16 | On |
+| Preset | Samples per cell edge | Voxel cap | Rays per pixel | Noise limit | Interfaces | Filter passes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `.Preview` | 1 | 32 million | 1 | Off | 4 | 0 |
+| `.Standard` | 2 | 128 million | 4–8 | 0.025 | 10 | 2 |
+| `.Final` | 3 | 512 million | 8–24 | 0.008 | 16 | 3 |
 
-- For **surface resolution**, set `settings.surface.samples_per_cell` to a value from 1 to 8. Doubling the linear resolution costs roughly eight times as many voxels. Call `deluge.plan_surface(xyz, h, settings.surface)?` before allocation to inspect `voxels()` and `work_bytes()`. Set `surface.memory_limit` in bytes to cap the estimated reconstruction arrays. This excludes input positions, the ray index, lighting, pixels and runtime overhead.
-- Control **ray sampling** by setting `settings.exposure.samples` to the maximum per pixel. A positive `noise_limit` allows early termination when every linear RGB channel meets the estimated standard error threshold. Checks run every four samples starting at or above `min_samples` (default 8). Zero disables early termination.
-- Bound the **transmitted light path** with `settings.transport.interfaces` and `cutoff`. Set `settings.scatter` to `.None` to skip the lighting grid. The [camera](render/camera.blood) accepts a world-space eye, target and up vector. Focal length and principal point use projection pixels. `scene.far_clip` limits each ray segment in metres.
-- For the **optical material**, `optics.Liquid {}` gives a clear dielectric with refractive index 1.333. `Liquid.from_transmission(rgb, depth)` takes linear RGB fractions in [0, 1] measured through a thickness in metres. Zero transmission maps to one part per million. Edit `ior`, `roughness` and `return_color` separately. Reuse a prepared view by changing `view.liquid` and exposing it again.
-
-For repeated rendering, [`pack_frame`](fluid/frames.blood) (`DLG1`) and `pack_frame_zstd` (`DLG2`, zstd + CRC32) record particle positions at 16 bits per axis; `unpack_frame` decodes both transparently. A [separate cache](fluid/wet_cache.blood) (`WET1`/`WET2`) stores wall coverage and airborne droplets. Reuse [`deluge.SurfaceWorkspace`](fluid/field.blood) (`RenderSettings.prepare_into`) and [`optics.PngScratch`](render/png.blood) (`png_encode_into`) for zero-allocation frame pipelines, [`deluge.extract_mesh`](fluid/mesh.blood) for watertight Marching Tetrahedra OBJ export, and [`optics.develop_with`](render/tonemap.blood) / `develop_16` / `encode_pfm` for filmic `Clamp`/`Reinhard`/`Aces`/`AgX` tonemapping, 16-bit PNGs and lossless IEEE-754 HDR output. [Interpolation](fluid/interpolate.blood) operates before surface reconstruction. `sample_frame` interpolates append-only markers with birth positions on any axis-aligned plane or at the first recorded location. `sample_spray` matches drops by increasing ID.
+- **Geometry** — Increasing `surface.samples_per_cell` from 2 to 4 needs roughly eight times as many voxels. Set `surface.smoothing` to 0–32 for optional curvature smoothing. Use `deluge.plan_surface(xyz, h, settings.surface)?` to inspect `voxels()` and `work_bytes()`. The `surface.memory_limit` budget covers estimated reconstruction storage, including smoothing scratch.
+- **Sampling** — `exposure.samples` sets the maximum. Every four rays, starting at or above `min_samples`, the sampler checks each linear RGB channel’s estimated standard error. Set `noise_limit` to zero to use every ray. Use `render_serial` or `render_parallel` to include the preset’s spatial filter. Calling `view.expose` returns the raw exposure.
+- **Lighting** — `transport.interfaces` and `cutoff` bound transmission. Standard and Final enable spray and an incident-light grid. Set `scatter` to `.None` to skip that grid. The [camera](render/camera.blood) takes a world-space eye, target and up vector. Focal length and principal point use projection pixels. `scene.far_clip` limits each ray segment in metres.
+- **Material** — `Liquid.from_linear_transmission(rgb, depth)?` takes linear fractions from 0 to 1 measured through a thickness in metres. Edit `ior`, `roughness` and `return_color` independently. Use [`Pigment.from_particles`](render/pigment.blood) for spatially varying transmission.
+- **Sequences** — Reuse a [`RenderWorkspace`](render/workspace.blood) and `View` with `refresh_serial` or `refresh_parallel`. Refresh replaces the field and clears per-frame effects. Restore pigment, drops, foam and lighting maps before exposure. After `settings.render_png_serial(mut rws, view, .AgX)?` the byte stream is in `rws.png_bytes`. [Tests](render/workspace_tests.blood) check for zero Blood heap allocations and buffer copies on the warmed serial path at sufficient capacity.
+- **Output** — Use [`develop_with`](render/tonemap.blood) or `develop_16` for display images and `encode_pfm` for a linear floating-point master. [`extract_mesh`](fluid/mesh.blood) exports indexed marching tetrahedra. [DLG frames](fluid/frames.blood) retain quantized positions. [WET files](fluid/wet_cache.blood) store coating and airborne droplets. [Interpolation](fluid/interpolate.blood) assumes append-only primary markers and increasing spray IDs. Use a [checkpoint](fluid/checkpoint.blood) to restart a simulation.
 
 ## 2. Numerical methods
 
 ### 2.1 Momentum transfer and projection
 
-Each initially full cell contains eight equal-volume markers. Following [Bridson and Müller-Fischer, §6.1](https://www.cs.ubc.ca/~rbridson/fluidsimulation/fluids_notes.pdf#page=61), the optional stratified sampler perturbs one marker per octant before evaluating the seed predicate. At maximum jitter the range spans 98% of the octant width. This breaks up regular rows in thin sheets. A partially filled cell can receive different marker counts for different seeds. Positions and velocities are single precision. The clock and dot-product accumulation use double precision. The [staggered grid](fluid/grid.blood) stores normal velocities on faces, with pressure and occupancy at cell centres. For each component, trilinear weights transfer particle momentum to grid faces. Empty faces next to liquid receive extrapolated values where possible. Solid faces carry prescribed normal speeds and tangential ghost samples impose free slip.
+A full cell starts with eight markers of volume $h^3/8$ each. [Reseeding](fluid/reseed.blood) splits or merges these volumes within a phase. The optional narrow-band `trim_interior` deliberately discards volume. Following [Bridson and Müller-Fischer, §6.1](https://www.cs.ubc.ca/~rbridson/fluidsimulation/fluids_notes.pdf#page=61), the optional stratified sampler perturbs one marker per octant before evaluating the seed predicate. At maximum jitter the range spans 98% of the octant width. This breaks up regular rows in thin sheets. A partially filled cell can receive different marker counts for different seeds. Positions and velocities are single precision. The clock and dot-product accumulation use double precision. The [staggered grid](fluid/grid.blood) stores normal velocities on faces, with pressure and occupancy at cell centres. For each component, trilinear weights transfer particle momentum to grid faces. Empty faces next to liquid receive extrapolated values where possible. Solid faces carry prescribed normal speeds and tangential ghost samples impose free slip.
 
 Let $I_p$ interpolate the grid at marker $p$, $u^0$ denote the grid velocity before forcing, and $u^+$ the projected field. With FLIP fraction $b$ the velocity update is
 
@@ -224,11 +216,13 @@ $$
 v_p^+ = (1-b) I_p u^+ + b \left[v_p^0 + I_p(u^+ - u^0)\right].
 $$
 
-A small PIC component damps particle noise. The `floor_drag` option reduces the effective blend near the floor. The solver limits component travel to 0.97 cells per step and advects with the interpolated grid velocity plus an optional fraction of the subgrid residual. The [affine transfer](fluid/affine.blood) instead carries three velocity gradients per marker, evaluating the local affine field at each face and differentiating the interpolant on return. Its basis follows [Jiang et al., 2015](https://www.math.ucdavis.edu/~jteran/papers/JSSTS15.pdf) and [Jiang, Schroeder and Teran, 2017](https://arxiv.org/abs/1603.06188). A reproduced linear field is a narrower test than global angular-momentum conservation with boundaries.
+A small PIC component damps particle noise. The `floor_drag` option reduces the effective blend near the floor. The solver limits component travel to 0.97 cells per step and advects with the interpolated grid velocity plus an optional fraction of the subgrid residual. Midpoint advection applies this residual at both stages. [Voxel contact](docs/AUDIT.md#advection-and-solid-contact) follows the order in which the trajectory crosses grid faces. The [affine transfer](fluid/affine.blood) instead carries three velocity gradients per marker, evaluating the local affine field at each face and differentiating the interpolant on return. Its basis follows [Jiang et al., 2015](https://www.math.ucdavis.edu/~jteran/papers/JSSTS15.pdf) and [Jiang, Schroeder and Teran, 2017](https://arxiv.org/abs/1603.06188). With `adaptive_apic`, a cell holding $n$ markers scales the affine contribution by $\min(1,n/4)$. The [affine tests](fluid/affine_tests.blood) verify reproduction of a linear field in the interior. Boundary contacts and merging can change angular momentum.
 
-The [pressure solve](fluid/pressure.blood) uses the scaled unknown $q=\Delta t\,p/(\rho h)$. Each row has the number of open faces on the diagonal and $-1$ for each liquid neighbour. Air takes zero pressure. Prescribed wall flux enters the right-hand side. By default the projection cancels the unscaled sum of outgoing face velocities. Positive `compression` adds a bounded expansion term where the density estimate exceeds 1.045 times its nominal value. This changes the target divergence locally.
+The [pressure solve](fluid/pressure.blood) uses the scaled unknown $q=\Delta t\,p/(\rho_{ref} h)$. Each liquid row sums the conductances of its open faces on the diagonal. Its off-diagonal entries are the negative conductances to liquid neighbours. In a uniform liquid each interior conductance is one. With [multiple phases](fluid/phase.blood), let $r_i$ be the volume-weighted density relative to phase zero, with density ratios clamped to 0.05–20. The face shared by two liquid cells uses $2/(r_i+r_j)$. All phases share one velocity field.
 
-Following [Bridson’s fluid simulation notes and PCG reference](https://www.cs.ubc.ca/~rbridson/fluidsimulation/), a warm-started conjugate-gradient iteration uses modified incomplete Cholesky with modification factor 0.97. It stops at the greater of absolute RMS tolerance and relative tolerance times initial RMS, on breakdown, or at the iteration limit. The reported final RMS measures the recursively updated linear residual. The solver identifies [sealed regions](fluid/pressure_tests.blood) from the pressure stencil. For each region, it fixes a reference pressure in the first cell and subtracts the mean right-hand side. This removes the constant null mode and distributes any incompatible flux evenly. A filled, closed tank cannot accept a net inflow without changing volume. Inspect `stats.sealed_regions` and `stats.flux_mismatch` alongside `stats.final_rms`. The mismatch is the largest absolute mean removed across all sealed regions, in m/s. The residual measures convergence of the corrected system.
+At air, the base conductance is $1/r_i$. The optional [ghost surface](fluid/capillary.blood) uses deposited marker volume to decide which centres need a pressure solve. It divides the conductance by a directional distance to the surface, clamped to 0.05–1 cell. Surface tension adds a curvature-dependent pressure jump. The linear system and the final face correction use the same conductance and jump. The [level-pool and wave tests](docs/AUDIT.md#level-pool-and-standing-waves) check hydrostatic balance and wave speed. [Free drops](docs/AUDIT.md#free-drops) expose local pressure errors, spurious currents and the effect of grid resolution on the oscillation period.
+
+The warm-started conjugate-gradient solve uses modified incomplete Cholesky or a geometric multigrid V-cycle for uniform density. The variable-density solve uses diagonal preconditioning. Each [sealed component](fluid/pressure_tests.blood) has one pressure reference. To handle incompatible fluxes, the solver subtracts each component’s mean right-hand side. Check `stats.sealed_regions` and `stats.flux_mismatch` alongside `stats.final_rms`. The mismatch reports the largest absolute mean removed, in m/s. The residual tracks convergence of the corrected system.
 
 The [component solver](fluid/viscosity.blood) uses a face-centred Laplacian. With $a=\nu\Delta t/h^2$, it uses forward Euler for $a\le 0.162$ at free slip. Larger steps and wall friction select backward Euler. Both schemes skip unsupported air samples. The displacement bound in `step_bound` controls advection. Refining the step also improves temporal accuracy.
 
@@ -242,15 +236,17 @@ This implementation estimates volume fractions from deposited marker weights, us
 
 ### 2.2 Reconstructing and tracing liquid
 
-The [field builder](fluid/surface.blood) sorts positions into spatial bins while preserving source IDs. Weighted neighbourhood covariance estimates the orientation of thin sheets. Regularization limits degeneracy and determinant normalization preserves individual kernel volume. The method adapts [Yu and Turk’s anisotropic reconstruction](https://faculty.cc.gatech.edu/~turk/my_papers/particle_surfaces_tog.pdf). The sampled density is a sum of compact kernels proportional to $\max(0,1-r^2)^3$. The level is relative to the expected density of eight markers per cell. Kernel normalization alone cannot conserve the volume enclosed by a thresholded surface.
+The [field builder](fluid/surface.blood) sorts positions into spatial bins while preserving source IDs. Weighted neighbourhood covariance estimates the orientation of thin sheets. Regularization limits degeneracy and determinant normalization preserves individual kernel volume. The method adapts [Yu and Turk’s anisotropic reconstruction](https://faculty.cc.gatech.edu/~turk/my_papers/particle_surfaces_tog.pdf). The sampled density is a sum of compact kernels proportional to $\max(0,1-r^2)^3$. The level is relative to the expected density of eight markers per cell. Optional [smoothing](fluid/fairing.blood) reduces ripples, then adjusts the field to recover its pre-filter mesh volume. The [thin-sheet measurements](docs/AUDIT.md#reconstruction-and-optics) distinguish this quantity from the physical volume of the markers.
 
 The [volume index](render/volume.blood) skips empty regions at 16, 4 and 1 cell scales. Restriction of a trilinear field to a ray is cubic. Splitting the interval at stationary points exposes two crossings even when the endpoints have the same sign. The renderer searches in increasing distance for the first crossing. Relevant precedents include [Marmitt et al., 2004](https://www.sci.utah.edu/~wald/Publications/2004/iso/IsoIsec_VMV2004.pdf) on voxel roots and [Wald et al., 2005](https://www.sci.utah.edu/~wald/Publications/2005/IsoSurfaceRT/download/wald_TVCG05.pdf) on traversal. Our index uses regular blocks.
 
-The [optics kernel](render/light.blood) samples a GGX micro-normal, evaluates unpolarized Fresnel reflection and Snell refraction, and follows the transmitted path through successive liquid and dielectric glass interfaces. Total internal reflection redirects the ray. For a homogeneous path of length $d$, each channel transmits $T_c(d)=\exp(-\sigma_c d)$. See [PBRT on specular interfaces](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission) and [transmittance](https://www.pbr-book.org/4ed/Volume_Scattering/Transmittance). An estimate of incident light along two or arbitrary 3D directions modulates a single in-scattering term, influenced by [Lokovic and Veach’s deep shadow maps](https://lightfield.stanford.edu/papers/deepshadows/). Optional directional photon tracing ([`CausticMap.trace_parallel`](render/caustics.blood)) splats refractive floor caustics onto receiver planes, [`trace_foam`](render/foam.blood) composites energy-conserving volumetric whitewater, and [`View.expose_aov_with`](render/aov.blood) plus [`denoise_atrous_svgf`](render/denoise.blood) drive variance-guided wavelet denoising. Reflection samples the scene with a short occlusion query; full recursive path-traced multiple scattering remains out of scope.
+The [optics kernel](render/light.blood) samples a visible GGX micro-normal, evaluates unpolarized Fresnel reflection and Snell refraction, and follows the transmitted path through successive liquid and dielectric glass interfaces. Total internal reflection redirects the ray. For a homogeneous path of length $d$, each channel transmits $T_c(d)=\exp(-\sigma_c d)$. See [PBRT on specular interfaces](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission) and [transmittance](https://www.pbr-book.org/4ed/Volume_Scattering/Transmittance). [Pigment](render/pigment.blood) integrates a varying extinction along the ray while keeping a shared index of refraction. An incident-light grid modulates single scattering. [Area lights](render/floor_light.blood) sample visibility from a horizontal receiver. A separate [photon map](render/caustics.blood) estimates refractive caustics. Reflections and shadow queries have finite budgets.
+
+For [denoising](render/denoise.blood), `View.expose_aov` records per-pixel guides, sample counts and variance. `denoise_atrous_svgf` filters one frame. Create one [`SvgfHistory.new()`](render/temporal.blood) per camera. Supply motion vectors to reproject earlier samples and reset history on cuts. The [eight-frame comparison](docs/AUDIT.md#temporal-reconstruction) measures colour error, flicker and how the filter handles newly revealed pixels.
 
 ### 2.3 Spray, spreading and retained pigment
 
-[Spray](fluid/spray.blood) samples the fast interface, advances secondary droplets under drag and gravity and resolves the first crossing of a finite receiver. A camera-space tile index bounds candidate droplets for [moving sphere intersections](render/droplets.blood). Entering and exiting a spherical bead gives an analytic optical chord. The bulk field is sampled once per frame. Shutter sampling applies to the moving beads.
+[Spray](fluid/spray.blood) samples the fast interface, advances secondary droplets under drag and gravity and resolves the first crossing of a finite receiver. A camera-space tile index bounds candidate droplets for [moving sphere intersections](render/droplets.blood). Large projected footprints automatically use coarser tiles, keeping at most 16,777,216 references or one per droplet for larger inputs. Entering and exiting a spherical bead gives an analytic optical chord. The bulk field is sampled once per frame. Shutter sampling applies to the moving beads.
 
 [Wall contacts](fluid/walls.blood) also track primary marker arrivals. Each footprint expands over four samples with an oblique stretch and satellite spots. A subcycled finite-volume pass drains mobile liquid down the panel, while a persistent mask records the retained stain. The representation draws on [surface droplet flow](https://faculty.cc.gatech.edu/~turk/my_papers/shallow_water_drops.pdf) and [structured surface wetting](https://ep.liu.se/en/conference-article.aspx?Article_No=3&issue=7&series=ecp). Spray and pigment are one-way visual models. Their mass is not subtracted from the bulk.
 
@@ -266,77 +262,37 @@ $$
 \ell_f = \big[(x_f-x_0)\times n_f\big]_z ,
 $$
 
-where $x_0$ is the pivot, $x_f$ is the face centre and $n_f$ points from liquid to solid. The integrator applies dry friction, angular damping and travel limits. The next placement updates the occupied cells and moves trapped markers outside the solid.
+where $x_0$ is the pivot, $x_f$ is the face centre and $n_f$ points from liquid to solid. The pressure at the face is extrapolated from cell centres where a second liquid sample of matching density is available. The integrator applies dry friction, angular damping and travel limits. The next placement updates the occupied cells and moves trapped markers outside the solid.
 
 For several independent pivots, call `deluge.place_pivots(mut bodies, mut water)` before the pressure solve and advance each body afterward. For full 3D translation and quaternion rotation, [`deluge.RigidBody`](fluid/rigid.blood) couples fluid pressure forces, torques, buoyancy, particle evacuation and wetted added-mass stabilization to `optics.Instance.from_quat`. [Tests](fluid/body_tests.blood) and [physics tests](fluid/physics_tests.blood) cover signed torque, opposing tractions, prescribed face speed, static cells, friction and 6-DOF buoyancy. For a variational treatment of joint fluid and rigid-body dynamics, see [Batty, Bertails and Bridson, 2007](https://uwspace.uwaterloo.ca/items/f5cb877f-1b56-4ff5-81d9-f7473a5e7f1a).
 
 ## 3. Validation against a collapsing column
 
-We repeat the rectangular plane-symmetric case of [Martin and Moyce, 1952, Part IV, Tables 2 and 6](https://www.math.ntu.edu.tw/~shyue/orch08/benchmarks/lowmach/broken-dam/91519.pdf). The station choices and reference reduction follow [FieldCraft’s independent benchmark protocol](https://github.com/tangency-labs/fieldcraft/tree/develop/tests/oracle/dam-break-martin-moyce). Deluge uses its own three-dimensional solver. The column has base $a=57.15$ mm, initial height $2a$, gravity 9.81 m/s², a dry bed and an eight-cell span with slip walls. Span changes with resolution. This study approximates a planar release.
+We tested the water preset against [Martin and Moyce’s collapsing column](https://doi.org/10.1098/rsta.1952.0006) with a 57.15 mm base and twice that height. The table gives dimensionless travel times from the 1.44 station and the height remaining at two instants. The last column is the fall between those instants. The [full results](docs/AUDIT.md#collapsing-column-experiment) include both transfers, all three resolutions, the inviscid control, the measurement definitions and the comparison bands.
 
-Define $Z=y_{tip}/a$, $H=z_{top}/(2a)$, $\tau=t\sqrt{g/a}$ and $T=\sqrt{2}\,\tau$. Release-time ambiguity motivates measuring travel between stations. Interpolate the first crossing of each station linearly in the sampled $(Z,T)$ trajectory. Subtract $T(1.44)$ from $T(3.00)$ and $T(4.11)$. The reference for $H(1)$ is interpolated from the experimental height series.
-
-| Transfer | Cells per $a$ | Markers | ΔT to 3.00 | ΔT to 4.11 | H(1) | H(2) |
+| Model | Cells across base | ΔT to 3.00 | ΔT to 4.11 | H(1) | H(2) | Fall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Experiment | | | **1.320** | **2.140** | **0.806** | **0.500** |
-| FLIP 0.98 | 12 | 18,432 | 1.274 | 2.026 | 0.801 | 0.483 |
-| FLIP 0.98 | 24 | 73,728 | 1.346 | 2.110 | 0.800 | 0.474 |
-| FLIP 0.98 | 48 | 294,912 | 1.391 | 2.144 | 0.801 | 0.467 |
-| APIC | 12 | 18,432 | 1.295 | 2.054 | 0.800 | 0.488 |
-| APIC | 24 | 73,728 | 1.378 | 2.139 | 0.800 | 0.472 |
-| APIC | 48 | 294,912 | 1.385 | 2.136 | 0.801 | 0.467 |
+| Experiment | | 1.320 | 2.140 | 0.806 | 0.500 | 0.306 |
+| Water, APIC | 12 | 1.370 | 2.177 | 0.804 | 0.497 | 0.307 |
+| Water, APIC | 24 | 1.471 | 2.288 | 0.801 | 0.496 | 0.305 |
+| Water, APIC | 48 | 1.440 | 2.204 | 0.802 | 0.497 | 0.305 |
+| Water, 98% FLIP | 48 | 1.451 | 2.233 | 0.802 | 0.497 | 0.305 |
+| Inviscid, APIC | 48 | 1.385 | 2.137 | 0.801 | 0.467 | 0.334 |
 
-At 24 cells, FLIP arrival errors were +1.95% and −1.40%. APIC was closer on the longer interval, with −0.03% error, while its shorter interval was 4.40% late. Neither transfer converged monotonically across all four measurements. The front statistic uses the leading marker plus a quarter-cell offset, making it sensitive to a single detached particle. The column measurement averages per-strip maxima in the first cell next to the back wall. The CSV includes alternative bulk-front and mass-depth estimates. Constant particle count fixes nominal volume by construction and cannot diagnose local compression.
+All six water runs met the [FieldCraft comparison bands](https://tangency-labs.github.io/fieldcraft/oracle.html). At 48 cells with APIC, the water preset took 9.10% longer than measured to reach 3.00 and 2.97% longer to reach 4.11.
 
-The [reproduction commands](demos/README.md#dam-break) regenerate all six series. The [measurement code](demos/dam_break/main.blood) samples every 0.025 units of $\tau$. The [station calculation](demos/dam_break/summary.blood) uses `Z_tip` and `T` for crossings, and `H` at `tau=1` and `tau=2`. It rounds to three decimals after subtracting the initial crossing time.
+The inviscid control’s final height was 6.60% low with APIC and 6.55% low with FLIP. In a [controlled comparison](docs/AUDIT.md#inviscid-control-settings), changing only the initial marker placement to stratified sampling brought both of those height errors below 1%.
 
-The [analytic optics tests](render/light_tests.blood) cover Beer attenuation, a slab illuminated from two directions, Fresnel limits, moving droplets and localized wall tint. [Intersection tests](render/volume_tests.blood) compare sphere chords against geometry and exercise roots hidden between same-sign endpoints.
+Refining the grid did not consistently improve arrival times. The leading marker can detach and the eight-cell span changes physical width with resolution. All [48 square-reservoir trials](docs/AUDIT.md#sensitivity-to-marker-placement) met the bands across eight paired seeds per resolution. They also compare a median front across twelve strips and check [local marker counts](docs/AUDIT.md#square-reservoir).
 
-## 4. Performance and related work
+The [station plots](docs/AUDIT.md#station-by-station-comparison) show where the model deviates from the observations. [Download the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) or [run the benchmark](demos/README.md#dam-break) to reproduce the CSV series and compare serial with pooled execution. The [research audit](docs/AUDIT.md) also covers buoyancy, optics, surface quality, GPU dispatch and image error.
 
-Blood’s tagged transfer modes keep incompatible parameters out of the same value. `Particle` and pressure `Row` use `@derive(std.SoA)`, hot reconstruction and linear-algebra kernels use `std.simd.f32x4` (`u8x16` in PNG Sub filtering), and work-stealing `std.tasks.par_map_dynamic` drives 16×16 tiled camera exposure, parallel irradiance and Z-slab grid projection with cooperative cancellation. The [regression](fluid/concurrency_tests.blood), [workspace](fluid/workspace_tests.blood) and [`verify`](fluid/verify_tests.blood) suites check zero-allocation `@budget` bounds on warmed solver steps, surface workspaces and PNG encoding alongside randomized property, differential and exhaustive state-space model tests (`141` native tests total). On Apple Silicon (`tools/blood bench --samples 7`, `-O3`), the native `Particle.SoA`, SIMD, and trap-elimination passes lowered `deluge.bench_apic` from `4.33 ms` to `2.82 ms` (**−34.8%**) and `deluge.bench_flip` from `3.65 ms` to `2.65 ms` (**−27.3%**) while raising hot-kernel loop-proof coverage from `45.9%` to `67.8%`.
+## 4. Performance
 
-### 4.1 Parallel execution
+[Particle transfers](fluid/concurrency_tests.blood) preserve the order of contributions to a given face across worker counts. Parallel work includes particle updates, grid operations, reconstruction, irradiance and tiled exposure. The checks compare serial and pooled results within a build. Floating-point results may vary by compiler, hardware and particle order.
 
-Two trials measured the effect of parallel work on the same Apple Silicon machine with 12 workers and Blood 0.0.22 at `--opt 3`. The [earlier revision](https://github.com/orderandchaos-mkII/deluge-blood/tree/ff5414e) provides the rendering baseline. The [parallel implementation](https://github.com/orderandchaos-mkII/deluge-blood/tree/04454bc) partitions particle updates into batches of up to 4,096 and field construction into slabs.
-
-| Workload | Baseline median | Revised median | Trials |
-| --- | ---: | ---: | ---: |
-| 24-cell dam break through sample 64, serial vs pooled gathering | 1,101 ms | 884 ms | 7 |
-| Frame 86, field load and construction | 2,300 ms | 382 ms | 5 |
-| Frame 86, volume indexing | 423 ms | 28 ms | 5 |
-| Frame 86, complete exposure | 4,123 ms | 1,799 ms | 5 |
-
-Pooled gathering reduced elapsed time by 19.7% for 73,728 markers over 104 substeps. All numerical CSV columns agreed. The pressure iteration and initial scatter remain serial. The rendering trial used a separate 26 mm simulation with 1,477,000 markers, a 409 × 521 × 353 field and four primary samples per pixel at 960 × 540. Each pair produced byte-identical PNGs. Both scheduling and SIMD changed in the indexing test, so it does not isolate the contribution of either one.
-
-### 4.2 Rendering cost
-
-We measured the same water surface at 146 ms with 167,280 markers on a 1 cm grid. The output was 640 × 400 pixels in all three cases. Measurements are median wall times over three runs on Apple Silicon with 12 workers and Blood 0.0.22 at `--opt 3`. Construction includes reconstruction, indexing and the optional lighting grid. Tracing includes camera sampling. Both exclude simulation, image encoding and file I/O.
-
-| Preset | Voxels | Construction | Tracing |
-| --- | ---: | ---: | ---: |
-| Preview | 520,905 | 25 ms | 24 ms |
-| Standard | 3,793,473 | 43 ms | 177 ms |
-| Final | 12,398,265 | 70 ms | 802 ms |
-
-The [measurement client](demos/README.md#materials) keeps the camera and liquid fixed. More surface samples increase memory use. More rays reduce sampling noise but cannot recover geometry missing from a coarse field. Timings depend on the scene and hardware.
-
-### 4.3 Related work
-
-| Research | Relation to the library |
-| --- | --- |
-| [Wētā, Loki, 2022](https://www.wetafx.co.nz/assets/Uploads/PDFs/2022-Loki-A-Unified-Multiphysics-Simulation-Framework-for-Production.pdf) | Production reference for separating physical scales and rendering data. This implementation uses a uniform grid and a one-way spray pass. |
-| [Ando and Tsuruno, 2011](https://ryichando.graphics/sheetflip/index.html) | Thin-sheet retention motivates Deluge's anisotropic kernels alongside narrow-band adaptive particle reseeding (`Solver.reseed`). |
-| [Zhao, Shinar and Schroeder, 2024](https://doi.org/10.1111/cgf.15181) | Their learned signed-distance reconstruction tackles surface noise and temporal coherence. The current renderer traces a density level directly and requires no training data. |
-| [Adaptive Phase-Field-FLIP, 2025](https://animation.rwth-aachen.de/media/papers/94/2025-Siggraph-Adaptive_Phase_Field_FLIP.pdf) | An alternative for large two-phase domains. Air in this version enters as a pressure boundary. |
-| [Braun et al., ST-FLIP, 2026](https://www.vci.rwth-aachen.de/publication/05101/) | Spatiotemporal transfer can reduce the number of pressure solves. Deluge uses displacement-limited substeps and spatial transfers. |
-| [Wretborn, Stomakhin and Batty, 2026](https://alexey.stomakhin.com/research/unifluids.html) | A unified treatment of bulk and dispersed phases supplies a comparison for the separate spray model and its missing feedback. |
-| Yao and Zhao, *Compressible APIC/FLIP with Conservative Resampling*, 2026 | Support-adaptive APIC/PIC soft-switch blending and conservative resampling directly inspire `Options.adaptive_apic` and `Solver.reseed` to eliminate thin-sheet and spike-head particle depletion. |
-| Wang et al., *Vortex Particle Flow Maps (VPFM)*, SIGGRAPH 2025 | Vortex particle flow maps motivate Deluge's vorticity confinement (`Options.vorticity`), RK2 midpoint advection, and affine velocity-gradient preservation. |
-| [Ihmsen et al., 2012](https://cg.informatik.uni-freiburg.de/publications/2012_EG_unifiedSprayFoamBubbles.pdf) | Unified spray, foam and air bubble classification from local neighbourhood density drives `deluge.Whitewater` and `optics` volumetric foam shading. |
-| [Schied et al., SVGF, HPG 2017](https://research.nvidia.com/publication/2017-07_spatiotemporal-variance-guided-filtering-real-time-reconstruction-path-traced) | Variance-guided A-Trous wavelet filtering with geometry-stopping normal/depth/albedo AOVs directly informs `View.expose_aov` and `denoise_atrous_svgf`. |
-| [Li et al., projected specular manifolds, 2026](https://doi.org/10.1145/3842514) | Differentiable specular manifold sampling points toward real-time SDS caustics; Deluge currently implements directional photon-traced floor caustics (`CausticMap.trace_parallel`). |
+Run `tools/blood bench --samples 9` for the solver, reconstruction, volume, exposure and encoding microbenchmarks. For a complete scene, [render the materials study](demos/README.md#materials) and compare the reported construction and tracing times separately. Increasing field resolution changes the reconstructed geometry. More camera rays reduce sampling noise.
 
 ## License
 
-Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, source-available). Free to use, copy, modify, merge, publish, distribute, sublicense and sell for all non-Excluded parties; see [LICENSE](LICENSE) for full terms.
+Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, source-available). Free to use, copy, modify, merge, publish, distribute, sublicense and sell for all non-Excluded parties. See [LICENSE](LICENSE) for full terms.

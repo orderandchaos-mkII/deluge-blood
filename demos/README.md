@@ -130,6 +130,8 @@ take=.work/your-take
 demos/elevator/frontpiece.sh "$take/frames" output/stills.zip
 ```
 
+To rebuild the README layouts without rendering the scene, extract the [twelve release stills](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Stills.zip) and pass the extracted `elevator/` directory to `demos/elevator/frontpiece.sh`. Keep the original frame numbers.
+
 ## Showreel
 
 [Download the 64-second film](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4). A brass dial opens the title at 0:00, then the full elevator take plays from 0:04. Each study lasts four seconds. The closing card starts at 1:00. Select the optional English subtitle track for [timed visual descriptions](reel/description.vtt).
