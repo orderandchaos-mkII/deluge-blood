@@ -1,0 +1,10 @@
+Package {
+    name: "preview"
+    entry: "preview.main"
+    caps: [.Env, .Fs, .Scheduler]
+    deps: [
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
+        Dep { name: "deluge.gpu", caps: [.Scheduler] }
+    ]
+}

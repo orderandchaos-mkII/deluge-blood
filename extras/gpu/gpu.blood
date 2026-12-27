@@ -1,7 +1,5 @@
-// Single-source-of-truth GPU buffer layouts (C11, Metal, WGSL, HLSL) via
-// Blood's `abi` derivers, fixed-point atomic WebGPU P2G + MSL/WGSL compute
-// & real-time dielectric raymarch shaders, pipelined FrameRing/LeaseTracker
-// GPU preview host (`gpu.Gpu`), and standalone WebGPU HTML5 live preview export.
+// GPU buffer layouts derived in Blood, blocking dispatch and readback.
+// Device execution is provided by the caller's gpu.Gpu implementation.
 namespace deluge.gpu
 
 @repr(C)
@@ -99,45 +97,6 @@ pub fn hlsl_shader_header() -> str {
     ])
 }
 
-/// Complete WGSL compute shader for 4x4x4 volume surface-cell bitmask
-/// classification, using the exact Blood-generated `GpuVolumeHeader` layout.
-pub fn wgsl_classify_shader() -> str {
-    let hdr = wgsl_shader_header()
-    let body = "\n@group(0) @binding(0) var<uniform> vol: GpuVolumeHeader;\n@group(0) @binding(1) var<storage, read> density: array<f32>;\n@group(0) @binding(2) var<storage, read_write> leaf: array<u32>;\n@compute @workgroup_size(4, 4, 4)\nfn classify_leaf(@builtin(global_invocation_id) gid: vec3<u32>) {\n  if (gid.x + 1u >= vol.nx || gid.y + 1u >= vol.ny || gid.z + 1u >= vol.nz) { return; }\n  let i = gid.x + gid.y * vol.nx + gid.z * vol.plane;\n  let s = density[i] >= vol.iso;\n  let mix_ = ((density[i + 1u] >= vol.iso) != s) || ((density[i + vol.nx] >= vol.iso) != s) || ((density[i + vol.plane] >= vol.iso) != s);\n  if (mix_) {\n    let lrow = (vol.nx + 2u) / 4u;\n    let lslab = lrow * ((vol.ny + 2u) / 4u);\n    let li = (gid.x / 4u) + (gid.y / 4u) * lrow + (gid.z / 4u) * lslab;\n    leaf[li] = 1u;\n  }\n}\n"
-    let out = hdr.clone()
-    out.push(body)
-    out
-}
-
-/// Frontier WebGPU fixed-point `atomic<i32>` Particle-to-Grid (P2G) scatter
-/// compute shader avoiding float-atomic extension limits across WebGPU devices.
-pub fn wgsl_p2g_fixedpoint_shader() -> str {
-    let hdr = wgsl_shader_header()
-    let body = "\nconst FP_SCALE: f32 = 65536.0;\n@group(0) @binding(0) var<uniform> vol: GpuVolumeHeader;\n@group(0) @binding(1) var<storage, read> particles: array<GpuParticle>;\n@group(0) @binding(2) var<storage, read_write> grid_mass: array<atomic<i32>>;\n@group(0) @binding(3) var<storage, read_write> grid_mom_z: array<atomic<i32>>;\n@compute @workgroup_size(64, 1, 1)\nfn p2g_scatter(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let idx = gid.x;\n  if (idx >= arrayLength(&particles)) { return; }\n  let p = particles[idx];\n  let fx = (p.x - vol.x0) / vol.dx;\n  let fy = (p.y - vol.y0) / vol.dx;\n  let fz = (p.z - vol.z0) / vol.dx;\n  if (fx < 0.0 || fy < 0.0 || fz < 0.0) { return; }\n  let ix = u32(fx); let iy = u32(fy); let iz = u32(fz);\n  if (ix + 1u >= vol.nx || iy + 1u >= vol.ny || iz + 1u >= vol.nz) { return; }\n  let cell = ix + iy * vol.nx + iz * vol.plane;\n  atomicAdd(&grid_mass[cell], i32(FP_SCALE));\n  atomicAdd(&grid_mom_z[cell], i32(clamp(p.vz, -32.0, 32.0) * FP_SCALE));\n}\n"
-    let out = hdr.clone()
-    out.push(body)
-    out
-}
-
-/// Real-time WebGPU dielectric liquid raymarcher writing RGBA8 preview pixels.
-pub fn wgsl_raymarch_shader() -> str {
-    let hdr = wgsl_shader_header()
-    let body = "\n@group(0) @binding(0) var<uniform> vol: GpuVolumeHeader;\n@group(0) @binding(1) var<uniform> liq: GpuLiquid;\n@group(0) @binding(2) var<uniform> cam: GpuCamera;\n@group(0) @binding(3) var<storage, read> density: array<f32>;\n@group(0) @binding(4) var<storage, read_write> rgba_out: array<u32>;\nfn sample_vol(p: vec3<f32>) -> f32 {\n  let l = (p - vec3<f32>(vol.x0, vol.y0, vol.z0)) / vol.dx;\n  if (l.x < 0.0 || l.y < 0.0 || l.z < 0.0 || l.x >= f32(vol.nx - 1u) || l.y >= f32(vol.ny - 1u) || l.z >= f32(vol.nz - 1u)) { return 0.0; }\n  let ix = u32(l.x); let iy = u32(l.y); let iz = u32(l.z);\n  let f = l - vec3<f32>(f32(ix), f32(iy), f32(iz));\n  let q = ix + iy * vol.nx + iz * vol.plane;\n  let c00 = mix(density[q], density[q + 1u], f.x);\n  let c10 = mix(density[q + vol.nx], density[q + vol.nx + 1u], f.x);\n  let c01 = mix(density[q + vol.plane], density[q + vol.plane + 1u], f.x);\n  let c11 = mix(density[q + vol.plane + vol.nx], density[q + vol.plane + vol.nx + 1u], f.x);\n  return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);\n}\n@compute @workgroup_size(8, 8, 1)\nfn raymarch_preview(@builtin(global_invocation_id) gid: vec3<u32>) {\n  if (gid.x >= cam.width || gid.y >= cam.height) { return; }\n  let u = (f32(gid.x) + 0.5 - 0.5 * f32(cam.width)) / cam.focal;\n  let v = (0.5 * f32(cam.height) - (f32(gid.y) + 0.5)) / cam.focal;\n  let eye = vec3<f32>(cam.eye_x, cam.eye_y, cam.eye_z);\n  let dir = normalize(vec3<f32>(cam.fwd_x, cam.fwd_y, cam.fwd_z) + u * vec3<f32>(cam.right_x, cam.right_y, cam.right_z) + v * vec3<f32>(cam.up_x, cam.up_y, cam.up_z));\n  let lo = vec3<f32>(vol.x0, vol.y0, vol.z0);\n  let hi = lo + vec3<f32>(f32(vol.nx - 1u), f32(vol.ny - 1u), f32(vol.nz - 1u)) * vol.dx;\n  let inv = 1.0 / (dir + vec3<f32>(1e-9));\n  let t0 = (lo - eye) * inv; let t1 = (hi - eye) * inv;\n  let tmin = max(0.001, max(min(t0.x, t1.x), max(min(t0.y, t1.y), min(t0.z, t1.z))));\n  let tmax = min(max(t0.x, t1.x), min(max(t0.y, t1.y), max(t0.z, t1.z)));\n  var col = mix(vec3<f32>(0.08, 0.14, 0.24), vec3<f32>(0.45, 0.65, 0.85), clamp(dir.z * 0.5 + 0.5, 0.0, 1.0));\n  if (tmax > tmin) {\n    var t = tmin;\n    let step = vol.dx * 0.5;\n    for (var s: u32 = 0u; s < 160u; s = s + 1u) {\n      if (t >= tmax) { break; }\n      let p = eye + dir * t;\n      if (sample_vol(p) >= vol.iso) {\n        let e = vol.dx;\n        let n = normalize(vec3<f32>(sample_vol(p - vec3<f32>(e,0.0,0.0)) - sample_vol(p + vec3<f32>(e,0.0,0.0)), sample_vol(p - vec3<f32>(0.0,e,0.0)) - sample_vol(p + vec3<f32>(0.0,e,0.0)), sample_vol(p - vec3<f32>(0.0,0.0,e)) - sample_vol(p + vec3<f32>(0.0,0.0,e))));\n        let ndv = clamp(dot(n, -dir), 0.0, 1.0);\n        let f0 = pow((1.0 - liq.ior) / (1.0 + liq.ior), 2.0);\n        let fres = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);\n        let sun = clamp(dot(n, normalize(vec3<f32>(-0.5, 0.4, 0.75))), 0.0, 1.0);\n        let tint = exp(-vec3<f32>(liq.ext_r, liq.ext_g, liq.ext_b) * 0.12);\n        col = mix(tint * (0.25 + 0.75 * sun) + vec3<f32>(liq.ret_r, liq.ret_g, liq.ret_b), vec3<f32>(0.95, 0.98, 1.0), fres);\n        break;\n      }\n      t = t + step;\n    }\n  }\n  let r = u32(clamp(pow(clamp(col.x, 0.0, 1.0), 0.4545) * 255.0, 0.0, 255.0));\n  let g = u32(clamp(pow(clamp(col.y, 0.0, 1.0), 0.4545) * 255.0, 0.0, 255.0));\n  let b = u32(clamp(pow(clamp(col.z, 0.0, 1.0), 0.4545) * 255.0, 0.0, 255.0));\n  rgba_out[gid.y * cam.width + gid.x] = r | (g << 8u) | (b << 16u) | (255u << 24u);\n}\n"
-    let out = hdr.clone()
-    out.push(body)
-    out
-}
-
-/// Complete native Apple Metal (MSL) compute shader for volume leaf classification
-/// and real-time dielectric fluid raymarching sharing exact Blood ABI structs.
-pub fn msl_preview_shader() -> str {
-    let hdr = metal_shader_header()
-    let body = "\nusing namespace metal;\nkernel void classify_leaf(constant GpuVolumeHeader& vol [[buffer(0)]], device const float* density [[buffer(1)]], device uint* leaf [[buffer(2)]], uint3 gid [[thread_position_in_grid]]) {\n  if (gid.x + 1u >= vol.nx || gid.y + 1u >= vol.ny || gid.z + 1u >= vol.nz) return;\n  uint i = gid.x + gid.y * vol.nx + gid.z * vol.plane;\n  bool s = density[i] >= vol.iso;\n  bool mix_ = ((density[i + 1u] >= vol.iso) != s) || ((density[i + vol.nx] >= vol.iso) != s) || ((density[i + vol.plane] >= vol.iso) != s);\n  if (mix_) {\n    uint lrow = (vol.nx + 2u) / 4u;\n    uint lslab = lrow * ((vol.ny + 2u) / 4u);\n    leaf[(gid.x / 4u) + (gid.y / 4u) * lrow + (gid.z / 4u) * lslab] = 1u;\n  }\n}\nstatic inline float sample_vol(constant GpuVolumeHeader& vol, device const float* d, float3 p) {\n  float3 l = (p - float3(vol.x0, vol.y0, vol.z0)) / vol.dx;\n  if (l.x < 0.0f || l.y < 0.0f || l.z < 0.0f || l.x >= float(vol.nx - 1u) || l.y >= float(vol.ny - 1u) || l.z >= float(vol.nz - 1u)) return 0.0f;\n  uint ix = uint(l.x), iy = uint(l.y), iz = uint(l.z);\n  float3 f = l - float3(float(ix), float(iy), float(iz));\n  uint q = ix + iy * vol.nx + iz * vol.plane;\n  float c00 = mix(d[q], d[q + 1u], f.x);\n  float c10 = mix(d[q + vol.nx], d[q + vol.nx + 1u], f.x);\n  float c01 = mix(d[q + vol.plane], d[q + vol.plane + 1u], f.x);\n  float c11 = mix(d[q + vol.plane + vol.nx], d[q + vol.plane + vol.nx + 1u], f.x);\n  return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);\n}\nkernel void raymarch_preview(constant GpuVolumeHeader& vol [[buffer(0)]], constant GpuLiquid& liq [[buffer(1)]], constant GpuCamera& cam [[buffer(2)]], device const float* density [[buffer(3)]], device uint* rgba_out [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {\n  if (gid.x >= cam.width || gid.y >= cam.height) return;\n  float u = (float(gid.x) + 0.5f - 0.5f * float(cam.width)) / cam.focal;\n  float v = (0.5f * float(cam.height) - (float(gid.y) + 0.5f)) / cam.focal;\n  float3 eye = float3(cam.eye_x, cam.eye_y, cam.eye_z);\n  float3 dir = normalize(float3(cam.fwd_x, cam.fwd_y, cam.fwd_z) + u * float3(cam.right_x, cam.right_y, cam.right_z) + v * float3(cam.up_x, cam.up_y, cam.up_z));\n  float3 lo = float3(vol.x0, vol.y0, vol.z0);\n  float3 hi = lo + float3(float(vol.nx - 1u), float(vol.ny - 1u), float(vol.nz - 1u)) * vol.dx;\n  float3 inv = 1.0f / (dir + float3(1e-9f));\n  float3 t0 = (lo - eye) * inv, t1 = (hi - eye) * inv;\n  float tmin = max(0.001f, max(min(t0.x, t1.x), max(min(t0.y, t1.y), min(t0.z, t1.z))));\n  float tmax = min(max(t0.x, t1.x), min(max(t0.y, t1.y), max(t0.z, t1.z)));\n  float3 col = mix(float3(0.08f, 0.14f, 0.24f), float3(0.45f, 0.65f, 0.85f), clamp(dir.z * 0.5f + 0.5f, 0.0f, 1.0f));\n  if (tmax > tmin) {\n    float t = tmin, step = vol.dx * 0.5f;\n    for (uint s = 0u; s < 160u && t < tmax; ++s, t += step) {\n      float3 p = eye + dir * t;\n      if (sample_vol(vol, density, p) >= vol.iso) {\n        float e = vol.dx;\n        float3 n = normalize(float3(sample_vol(vol, density, p - float3(e,0,0)) - sample_vol(vol, density, p + float3(e,0,0)), sample_vol(vol, density, p - float3(0,e,0)) - sample_vol(vol, density, p + float3(0,e,0)), sample_vol(vol, density, p - float3(0,0,e)) - sample_vol(vol, density, p + float3(0,0,e))));\n        float ndv = clamp(dot(n, -dir), 0.0f, 1.0f);\n        float f0 = pow((1.0f - liq.ior) / (1.0f + liq.ior), 2.0f);\n        float fres = f0 + (1.0f - f0) * pow(1.0f - ndv, 5.0f);\n        float sun = clamp(dot(n, normalize(float3(-0.5f, 0.4f, 0.75f))), 0.0f, 1.0f);\n        float3 tint = exp(-float3(liq.ext_r, liq.ext_g, liq.ext_b) * 0.12f);\n        col = mix(tint * (0.25f + 0.75f * sun) + float3(liq.ret_r, liq.ret_g, liq.ret_b), float3(0.95f, 0.98f, 1.0f), fres);\n        break;\n      }\n    }\n  }\n  uint r = uint(clamp(pow(clamp(col.x, 0.0f, 1.0f), 0.4545f) * 255.0f, 0.0f, 255.0f));\n  uint g = uint(clamp(pow(clamp(col.y, 0.0f, 1.0f), 0.4545f) * 255.0f, 0.0f, 255.0f));\n  uint b = uint(clamp(pow(clamp(col.z, 0.0f, 1.0f), 0.4545f) * 255.0f, 0.0f, 255.0f));\n  rgba_out[gid.y * cam.width + gid.x] = r | (g << 8u) | (b << 16u) | (255u << 24u);\n}\n"
-    let out = hdr.clone()
-    out.push(body)
-    out
-}
-
 priv fn pack_volume_header(f: deluge.Field) -> Vec<u8> {
     let out = Vec.with_capacity<u8>(48)
     out.push_u32_le(f.nx.to_u32())
@@ -195,28 +154,77 @@ priv fn pack_camera(cam: GpuCamera) -> Vec<u8> {
 
 /// Convert an `optics.Lens` and output resolution into a packed `GpuCamera`.
 pub fn GpuCamera.from_lens(lens: optics.Lens, width: u32, height: u32) -> GpuCamera {
+    // Fold the principal-point shift into the (unnormalized) centre
+    // direction. This keeps the existing 64-byte camera layout.
+    let dir = lens.forward.mad(lens.right,(0.5*width.to_f32()-lens.cx)/lens.focal)
+        .mad(lens.up,(lens.cy-0.5*height.to_f32())/lens.focal)
     GpuCamera {
         eye_x: lens.eye.x, eye_y: lens.eye.y, eye_z: lens.eye.z, focal: lens.focal,
-        fwd_x: lens.forward.x, fwd_y: lens.forward.y, fwd_z: lens.forward.z, width,
+        fwd_x: dir.x, fwd_y: dir.y, fwd_z: dir.z, width,
         right_x: lens.right.x, right_y: lens.right.y, right_z: lens.right.z, height,
         up_x: lens.up.x, up_y: lens.up.y, up_z: lens.up.z, pad0: 0.0,
     }
 }
 
-/// Capability-safe GPU compute dispatch host: uploads a `deluge.Field` into
-/// linear `gpu.Buffer` handles, compiles the WGSL classifier, binds all three
-/// buffers, dispatches workgroups, waits on the fence, and releases all linear
-/// handles deterministically via `defer`.
+priv fn validate_volume(f: deluge.Field) fails { gpu.Error } {
+    if f.nx < 2 || f.ny < 2 || f.nz < 2 || f.nx > 4294967295/f.ny ||
+       f.nx*f.ny != f.plane || f.plane > 4294967295/f.nz || f.density.len() != f.plane*f.nz ||
+       !(f.dx > 0.0 && std.f32.is_finite(f.dx) && f.iso > 0.0 && std.f32.is_finite(f.iso) &&
+          std.f32.is_finite(f.x0) && std.f32.is_finite(f.y0) && std.f32.is_finite(f.z0)) {
+        fail .InvalidDesc
+    }
+}
+
+priv fn pack_density(f: deluge.Field) -> Vec<u8> fails { gpu.Error } {
+    let den = Vec.with_capacity<u8>(f.density.len()*4)
+    for value in f.density {
+        if !std.f32.is_finite(value) { fail .InvalidDesc }
+        den.push_u32_le(std.f32.to_bits(value))
+    }
+    den
+}
+
+priv fn validate_camera(cam: GpuCamera,liq: optics.Liquid) fails { gpu.Error } {
+    let w = cam.width.to_u64()
+    let h = cam.height.to_u64()
+    let base = optics.v3(cam.right_x,cam.right_y,cam.right_z).cross(optics.v3(cam.up_x,cam.up_y,cam.up_z))
+    let det = base.dot(optics.v3(cam.fwd_x,cam.fwd_y,cam.fwd_z))
+    if w == 0 || h == 0 || w > 268435456/h || !(cam.focal > 0.0 && liq.ior > 0.0 &&
+        std.f32.is_finite(det) && std.f32.abs(det) > 0.000001 &&
+        liq.roughness >= 0.0 && liq.roughness <= 1.0 && liq.extinction.min() >= 0.0) { fail .InvalidDesc }
+    for f in [cam.focal,cam.eye_x,cam.eye_y,cam.eye_z,cam.fwd_x,cam.fwd_y,cam.fwd_z,
+              cam.up_x,cam.up_y,cam.up_z,cam.right_x,cam.right_y,cam.right_z,
+              liq.ior,liq.extinction.x,liq.extinction.y,liq.extinction.z,
+              liq.return_color.x,liq.return_color.y,liq.return_color.z] {
+        if !std.f32.is_finite(f) { fail .InvalidDesc }
+    }
+}
+
+/// Dispatch and wait for the WGSL classifier. Use classify_blocks for the flags.
 pub fn dispatch_classify(f: deluge.Field) -> gpu.Fence needs { gpu.Gpu } fails { gpu.Error } {
+    let (fence,_) = classify_blocks(f,.Wgsl)?
+    fence
+}
+
+/// One little-endian u32 per 4×4×4 block of cells, x fastest. A block
+/// is active if any cell has corner samples on both sides of the level.
+pub fn classify_blocks(f: deluge.Field,format: gpu.ShaderFormat) -> (gpu.Fence,Vec<u8>)
+    needs { gpu.Gpu } fails { gpu.Error } {
+    validate_volume(f)?
+    let src = match format {
+        .Wgsl => wgsl_classify_shader(),
+        .Msl => msl_preview_shader(),
+        _ => { fail .InvalidShader }
+    }
     let hdr_bytes = pack_volume_header(f)
-    let density_bytes = Vec.with_capacity<u8>(f.density.len() * 4)
-    for v in f.density { density_bytes.push_u32_le(std.f32.to_bits(v)) }
+    let density_bytes = pack_density(f)?
     let leaf_cells = ((f.nx + 2) / 4) * ((f.ny + 2) / 4) * ((f.nz + 2) / 4)
-    let leaf_bytes = std.num.max(16u64, leaf_cells * 8)
+    let leaf_bytes = leaf_cells * 4
 
     let uniform_usage = gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
     let storage_in = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
-    let storage_out = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC)
+    let storage_out = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC | gpu.BUF_COPY_DST)
+    let staging = gpu.BufferUsage.from_bits(gpu.BUF_MAP_READ | gpu.BUF_COPY_DST)
 
     let ubuf = gpu.Gpu.create_buffer(gpu.BufferDesc { size: hdr_bytes.len(), usage: uniform_usage, memory: .HostVisible })?
     defer gpu.Gpu.destroy_buffer(move ubuf)
@@ -224,14 +232,17 @@ pub fn dispatch_classify(f: deluge.Field) -> gpu.Fence needs { gpu.Gpu } fails {
     defer gpu.Gpu.destroy_buffer(move dbuf)
     let lbuf = gpu.Gpu.create_buffer(gpu.BufferDesc { size: leaf_bytes, usage: storage_out, memory: .DevicePrivate })?
     defer gpu.Gpu.destroy_buffer(move lbuf)
+    let read = gpu.Gpu.create_buffer(gpu.BufferDesc { size:leaf_bytes,usage:staging,memory:.HostVisible })?
+    defer gpu.Gpu.destroy_buffer(move read)
+    let output = Vec.filled<u8>(leaf_bytes,0)
+    gpu.Gpu.write_buffer(mut lbuf,0,output)?
 
     gpu.Gpu.write_buffer(mut ubuf, 0, hdr_bytes)?
     gpu.Gpu.write_buffer(mut dbuf, 0, density_bytes)?
 
-    let wgsl = wgsl_classify_shader()
-    let wgsl_bytes = Vec.with_capacity<u8>(wgsl.len())
-    wgsl_bytes.push_str(wgsl)
-    let shader = gpu.Gpu.compile_shader(.Wgsl, wgsl_bytes)?
+    let shader_bytes = Vec.with_capacity<u8>(src.len())
+    shader_bytes.push_str(src)
+    let shader = gpu.Gpu.compile_shader(format,shader_bytes)?
     defer gpu.Gpu.destroy_shader(move shader)
     let pipe = gpu.Gpu.create_compute_pipeline(shader, "classify_leaf")?
     defer gpu.Gpu.destroy_compute_pipeline(move pipe)
@@ -252,9 +263,9 @@ pub fn dispatch_classify(f: deluge.Field) -> gpu.Fence needs { gpu.Gpu } fails {
 
     let enc = gpu.Gpu.begin_encoder()?
     let pass = gpu.Gpu.begin_compute(move enc)?
-    let gx = ((f.nx + 3) / 4).to_u32()
-    let gy = ((f.ny + 3) / 4).to_u32()
-    let gz = ((f.nz + 3) / 4).to_u32()
+    let gx = ((f.nx + 2) / 4).to_u32()
+    let gy = ((f.ny + 2) / 4).to_u32()
+    let gz = ((f.nz + 2) / 4).to_u32()
     let pass_err: Option<gpu.Error> = try {
         gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
         gpu.Gpu.set_compute_bind_group(mut pass, 0, bg)?
@@ -266,20 +277,35 @@ pub fn dispatch_classify(f: deluge.Field) -> gpu.Fence needs { gpu.Gpu } fails {
         gpu.Gpu.discard_encoder(move enc2)
         fail err
     }
+    let copy_err: Option<gpu.Error> = try {
+        gpu.Gpu.copy_buffer(mut enc2,lbuf,0,read,0,leaf_bytes)?
+        Option.None
+    } catch { e => Option.Some(e) }
+    if copy_err is .Some(err) {
+        gpu.Gpu.discard_encoder(move enc2)
+        fail err
+    }
     let cmd = gpu.Gpu.finish(move enc2)?
     let fence = gpu.Gpu.submit(move cmd)?
     gpu.Gpu.wait_fence(fence)?
-    fence
+    if gpu.Gpu.read_buffer(read,0,mut output)? != leaf_bytes { fail .OutOfBounds }
+    (fence,output)
 }
 
-/// Pipelined real-time GPU raymarch dispatch with `RowLayout` staging readback
-/// and deterministic linear resource cleanup across `gpu.Gpu` backends.
+/// Blocking raymarch dispatch with tightly packed RGBA8 buffer readback.
+/// The returned fence is already complete. Resources are scoped to the call.
 pub fn dispatch_raymarch(f: deluge.Field, liq: optics.Liquid, cam: GpuCamera, format: gpu.ShaderFormat) -> (gpu.Fence, Vec<u8>) needs { gpu.Gpu } fails { gpu.Error } {
+    validate_volume(f)?
+    validate_camera(cam,liq)?
+    let src = match format {
+        .Msl => msl_preview_shader(),
+        .Wgsl => wgsl_raymarch_shader(),
+        _ => { fail .InvalidShader }
+    }
     let hdr_bytes = pack_volume_header(f)
     let liq_bytes = pack_liquid(liq)
     let cam_bytes = pack_camera(cam)
-    let density_bytes = Vec.with_capacity<u8>(f.density.len() * 4)
-    for v in f.density { density_bytes.push_u32_le(std.f32.to_bits(v)) }
+    let density_bytes = pack_density(f)?
     let out_bytes = cam.width.to_u64() * cam.height.to_u64() * 4
     let uniform_u = gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST)
     let storage_in = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
@@ -304,10 +330,6 @@ pub fn dispatch_raymarch(f: deluge.Field, liq: optics.Liquid, cam: GpuCamera, fo
     gpu.Gpu.write_buffer(mut b_cam, 0, cam_bytes)?
     gpu.Gpu.write_buffer(mut b_den, 0, density_bytes)?
 
-    let src = match format {
-        .Msl => msl_preview_shader(),
-        _ => wgsl_raymarch_shader(),
-    }
     let src_bytes = Vec.with_capacity<u8>(src.len())
     src_bytes.push_str(src)
     let shader = gpu.Gpu.compile_shader(format, src_bytes)?
@@ -358,16 +380,6 @@ pub fn dispatch_raymarch(f: deluge.Field, liq: optics.Liquid, cam: GpuCamera, fo
     let fence = gpu.Gpu.submit(move cmd)?
     gpu.Gpu.wait_fence(fence)?
     let rgba = Vec.filled<u8>(out_bytes, 0u8)
-    let _ = gpu.Gpu.read_buffer(b_read, 0, mut rgba)?
+    if gpu.Gpu.read_buffer(b_read,0,mut rgba)? != out_bytes { fail .OutOfBounds }
     (fence, rgba)
-}
-
-/// Export a self-contained HTML5 + WebGPU interactive preview page embedding
-/// the exact Blood-generated WGSL dielectric fluid raymarcher.
-pub fn export_webgpu_html(width: u32, height: u32) -> str {
-    let wgsl = wgsl_raymarch_shader()
-    let out = "<!doctype html>\n<html><head><meta charset='utf-8'><title>Deluge WebGPU Live Preview</title></head>\n<body style='margin:0;background:#111;display:grid;place-items:center;height:100vh'>\n<canvas id='c' width='${width}' height='${height}'></canvas>\n<script type='module'>\nconst WGSL = `\n".clone()
-    out.push(wgsl)
-    out.push("\n`;\nconst adapter = await navigator.gpu?.requestAdapter();\nif (!adapter) { document.body.innerText = 'WebGPU unavailable'; throw new Error('no webgpu'); }\nconst device = await adapter.requestDevice();\nconst shader = device.createShaderModule({ code: WGSL });\nconsole.log('Deluge WebGPU shader compiled:', shader);\n</script></body></html>\n")
-    out
 }

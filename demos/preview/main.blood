@@ -1,0 +1,31 @@
+// Export the exact shaders consumed by the Blood dispatch path.
+namespace preview
+
+priv fn save(path: str,source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.with_capacity<u8>(source.len())
+    bytes.push_str(source)
+    std.sys.Fs.write_atomic(path,bytes)?
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,deluge.Error,deluge.SurfaceError } {
+    let args = std.os.args()
+    let dir = if args.is_empty() { ".work/preview" } else { args[0] }
+    std.sys.Fs.make_dir_all(dir)?
+    save("$dir/classify.wgsl",deluge.gpu.wgsl_classify_shader())?
+    save("$dir/p2g.wgsl",deluge.gpu.wgsl_p2g_fixedpoint_shader())?
+    save("$dir/preview.wgsl",deluge.gpu.wgsl_raymarch_shader())?
+    save("$dir/preview.metal",deluge.gpu.msl_preview_shader())?
+    // Capture the fluid 180 ms after a column falls into a shallow pool.
+    let g = deluge.Grid.from_dimensions(0.84,0.58,0.55,0.02)?
+    let sim = deluge.Solver.from_options(g,g.capacity(0.12),deluge.Options.water())?
+    sim.fill(deluge.bounds(-0.25,0.29,0.22,0.26,0.50,0.42),0.52,0.0,0.0)
+    sim.fill(deluge.bounds(0.13,0.29,0.035,0.50,0.52,0.06),0.0,0.0,0.0)
+    let _ = sim.advance(0.18,0.72)?
+    let frame = sim.snapshot()
+    let f = deluge.reconstruct(frame.xyz,frame.h,deluge.SurfaceOptions { floor:true })?
+    let .Ok(page) = try deluge.gpu.export_webgpu_field_html(f,optics.Liquid.emerald(),800,450) else {
+        assert false
+        return
+    }
+    save("$dir/index.html",page)?
+}

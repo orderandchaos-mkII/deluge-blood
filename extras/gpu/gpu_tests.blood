@@ -1,6 +1,6 @@
 namespace deluge.gpu
 
-test "abi derivers emit Metal, WGSL and HLSL headers and frontier GPU shaders" {
+test "abi derivers emit Metal, WGSL and HLSL headers and preview shaders" {
     let msl = metal_shader_header()
     let wgsl = wgsl_shader_header()
     let hlsl = hlsl_shader_header()
@@ -16,6 +16,11 @@ test "abi derivers emit Metal, WGSL and HLSL headers and frontier GPU shaders" {
     assert preview_msl.contains("kernel void classify_leaf") && preview_msl.contains("kernel void raymarch_preview")
     let html = export_webgpu_html(320u32, 240u32)
     assert html.contains("navigator.gpu") && html.contains("raymarch_preview")
+    assert html.contains("dispatchWorkgroups") && html.contains("getCurrentTexture")
+    assert html.contains("show.draw(3)") && html.contains("onSubmittedWorkDone")
+    assert html.contains("canvas.onpointermove") && html.contains("canvas.onkeydown")
+    assert !html.contains("fetch(")
+    assert export_webgpu_html(0u32,1u32).contains("Invalid preview dimensions")
 }
 
 test "capability-safe GPU classify and raymarch dispatches execute cleanly with zero handle leaks" {
@@ -37,5 +42,35 @@ test "capability-safe GPU classify and raymarch dispatches execute cleanly with 
         assert gpu.SimGpuTape.live_shaders() == 0u64
         assert gpu.SimGpuTape.live_pipelines() == 0u64
         assert gpu.SimGpuTape.live_bind_groups() == 0u64
+    }
+}
+
+test "GPU readback handles partial leaves and rejects malformed fields before dispatch" {
+    // 9×6×10 samples = 8×5×9 cells, two full blocks along x.
+    let f = deluge.Field { nx:9,ny:6,nz:10,plane:54,dx:0.1,x0:0.0,y0:0.0,z0:0.0,
+        iso:0.5,density:Vec.filled<f32>(540,0.0),support:[] }
+    let lens = optics.Lens { eye:optics.ZERO, focal:120.0,cx:43.0,cy:22.0 }
+    let cam = GpuCamera.from_lens(lens,71u32,51u32)
+    let centre = optics.v3(cam.fwd_x,cam.fwd_y,cam.fwd_z).unit()
+    assert centre.dot(lens.pinhole(35.5,25.5).direction) > 0.99999
+    provide { gpu.Gpu.Sim } {
+        let (a,aa) = classify_blocks(f,.Wgsl)?
+        let (b,bb) = classify_blocks(f,.Msl)?
+        assert gpu.Gpu.poll_fence(a) && gpu.Gpu.poll_fence(b)
+        assert aa.len() == 2*2*3*4 && aa.len() == bb.len()
+        let (c,pixels) = dispatch_raymarch(f,optics.Liquid.water(),cam,.Wgsl)?
+        assert gpu.Gpu.poll_fence(c) && pixels.len() == 71*51*4
+        let bad = GpuCamera { width:0u32,..cam }
+        assert (try dispatch_raymarch(f,optics.Liquid.water(),bad,.Wgsl)) is .Err(.InvalidDesc)
+        let broken = GpuCamera { right_x:0.0,..cam }
+        assert (try dispatch_raymarch(f,optics.Liquid.water(),broken,.Wgsl)) is .Err(.InvalidDesc)
+        f.density[23] = std.f32.from_bits(0x7fc00000u32)
+        assert (try classify_blocks(f,.Msl)) is .Err(.InvalidDesc)
+        assert (try dispatch_raymarch(f,optics.Liquid.water(),cam,.Wgsl)) is .Err(.InvalidDesc)
+        assert (try export_webgpu_field_html(f,optics.Liquid.water(),17,17)) is .Err(.InvalidDesc)
+        f.plane = 8
+        assert (try classify_blocks(f,.Wgsl)) is .Err(.InvalidDesc)
+        assert gpu.SimGpuTape.live_buffers() == 0u64 && gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64 && gpu.SimGpuTape.live_bind_groups() == 0u64
     }
 }
