@@ -584,7 +584,7 @@ priv fn aov_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Env
 
 pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool, stride: u64)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
-    fails { std.sys.IoError, deluge.SurfaceError, optics.Error } {
+    fails { std.sys.IoError, deluge.Error, deluge.SurfaceError, optics.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
     let grid = deluge.Grid.new(1.18, 0.72, 0.60, 0.015)
     let opt = deluge.Options {
@@ -654,7 +654,7 @@ pub fn run_aov(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_onl
             let dt = std.num.min(rem, std.num.min(0.0035f32, bound))
             if dt <= 1.0e-7 { break }
             sim.clear_boundary()
-            inlet.emit(mut sim, 1.35, dt)
+            inlet.emit_checked(mut sim, 1.35, dt)?
             sim.step_parallel(dt)
             ww.step(sim, dt)
         }

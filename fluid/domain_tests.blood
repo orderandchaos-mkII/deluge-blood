@@ -166,3 +166,22 @@ test "checked solver APIs reject nonfinite and unrepresentable options without m
         assert more == 1 && s.time == 2.0e-8
     }
 }
+
+test "checked grid layouts and particle reservations reject overflow before allocation" {
+    let g = Grid.from_dimensions(1.0,0.75,0.5,0.125)?
+    let huge = 0xffffffffffffffffu64
+    for bad in [Grid { h:0.0,..g },Grid { nx:huge,..g },Grid { ny:0,..g },
+                Grid { nz:1,..g },Grid { slab:huge,..g },Grid { size:g.size-1,..g }] {
+        assert (try bad.validate()).is_err()
+        assert (try Solver.from_options(bad,0,Options {})).is_err()
+    }
+    assert (try Grid.from_dimensions(3.0e-18,3.0e-18,3.0e-18,1.0e-18)).is_err()
+    assert (try Grid.from_dimensions(3.0e18,3.0e18,3.0e18,1.0e18)).is_err()
+    assert (try Solver.from_options(g,huge,Options.water())).is_err()
+    assert g.capacity_checked(0.0)? == 0
+    assert g.capacity_checked(1.0)? == 4096
+    assert g.capacity_checked(0.00001)? == 1
+    for invalid in [-1.0f32,1.0e29,std.f32.from_bits(0x7f800000),std.f32.from_bits(0x7fc00000)] {
+        assert (try g.capacity_checked(invalid)).is_err()
+    }
+}

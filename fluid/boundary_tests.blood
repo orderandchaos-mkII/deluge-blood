@@ -131,3 +131,44 @@ test "open outlet accepts prescribed inflow in a full tank without a sealed pres
     s.step(0.01)
     assert s.stats.sealed_regions == 1 && s.stats.flux_mismatch > 0.0
 }
+
+test "inlet flux is independent of subdividing one emission into twelve substeps" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options {})
+    let source = Inflow.new(.MinY,2,2,1,1)
+    let dt = 0.0625f32/12.0
+    for cycle in 0..32u64 {
+        for _ in 0..12u64 { source.emit(mut s,1.0,dt) }
+        assert s.particles.len() == (cycle+1)*4
+        assert s.volume() == (cycle+1).to_f32()*g.h*g.h*g.h*0.5
+    }
+}
+
+test "invalid inflow and flux updates preserve the existing slot, source phase and markers" {
+    let g = Grid.from_dimensions(1.0,0.75,0.5,0.125)?
+    let huge = 0xffffffffffffffffu64
+    let nan = std.f32.from_bits(0x7fc00000)
+    for face in [Face.MinX,.MaxX,.MinY,.MaxY,.MinZ,.MaxZ] {
+        let s = Solver.from_options(g,0,Options {})?
+        let (w,h) = g.face_size(face)
+        let source = Inflow.new(face,w-1,h-1,1,1)
+        source.emit_checked(mut s,1.0,0.03125)?
+        assert s.particles.is_empty() && s.imposed.len() == 1
+        let old = s.imposed[0].speed
+        assert (try s.prescribe_checked(face,w,h-1,1.0)).is_err()
+        assert (try s.prescribe_checked(face,w-1,huge,1.0)).is_err()
+        assert (try s.prescribe_checked(face,w-1,h-1,nan)).is_err()
+        for bad in [Inflow.new(face,0,0,0,1),Inflow.new(face,w-1,0,2,1),
+                    Inflow.new(face,huge,h,1,1),Inflow.new(face,0,1,1,huge)] {
+            let other = bad
+            assert (try other.emit_checked(mut s,1.0,0.0625)).is_err()
+        }
+        for speed in [nan,-1.0f32,4.0] { assert (try source.emit_checked(mut s,speed,0.0625)).is_err() }
+        for dt in [nan,0.0f32,-0.03125] { assert (try source.emit_checked(mut s,1.0,dt)).is_err() }
+        assert s.imposed.len() == 1 && s.imposed[0].speed == old && s.particles.is_empty()
+        source.emit_checked(mut s,1.0,0.03125)?
+        assert s.particles.len() == 4 && s.imposed.len() == 1
+        s.prescribe_checked(face,w-1,h-1,-0.375)?
+        assert s.imposed[0].speed == -0.375*old
+    }
+}

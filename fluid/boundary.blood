@@ -95,7 +95,7 @@ pub struct Inflow {
     pub v: u64
     pub width: u64
     pub height: u64
-    priv phase: f32 = 0.0
+    priv phase: f64 = 0.0
 }
 
 pub fn Inflow.new(face: Face, u: u64, v: u64, width: u64, height: u64) -> Inflow {
@@ -105,13 +105,15 @@ pub fn Inflow.new(face: Face, u: u64, v: u64, width: u64, height: u64) -> Inflow
 pub fn Inflow.emit(mut source: Inflow,mut s: Solver,speed: f32,dt: f32) {
     let g = s.grid
     let (width,height) = g.face_size(source.face)
-    assert source.width > 0 && source.u+source.width <= width
-    assert source.height > 0 && source.v+source.height <= height
+    assert source.width > 0 && source.u < width && source.width <= width-source.u
+    assert source.height > 0 && source.v < height && source.height <= height-source.v
     assert speed >= 0.0 && dt > 0.0 && speed*dt <= g.h
     let half = 0.5*g.h
-    let incoming = source.phase + speed*dt/half
+    // Accumulate fractional stream spacing without rounding to f32 at
+    // each substep. For example twelve rounded twelfths can miss a batch.
+    let incoming = source.phase + speed.to_f64()*dt.to_f64()/half.to_f64()
     let count = incoming.to_u64()
-    source.phase = incoming-count.to_f32()
+    source.phase = incoming-count.to_f64()
     for v in source.v..source.v+source.height {
         for u in source.u..source.u+source.width {
             let (dof,cell,sign) = boundary_face(g,source.face,u,v)
@@ -122,7 +124,7 @@ pub fn Inflow.emit(mut source: Inflow,mut s: Solver,speed: f32,dt: f32) {
             let velocity = [0.0f32,0.0,0.0]
             velocity[axis] = sign*speed
             for k in 0..count {
-                let depth = cap(source.phase+k.to_f32(),0.05,1.95)*half
+                let depth = cap(source.phase.to_f32()+k.to_f32(),0.05,1.95)*half
                 for a in [-0.5f32,0.5] {
                     for b in [-0.5f32,0.5] {
                         let p = [x,y,z]
@@ -135,4 +137,34 @@ pub fn Inflow.emit(mut source: Inflow,mut s: Solver,speed: f32,dt: f32) {
             }
         }
     }
+}
+
+/// Checked flux updates validate both local indices before creating a slot.
+pub fn Solver.prescribe_checked(mut s: Solver,face: Face,u: u64,v: u64,inward: f32) fails { Error } {
+    let (width,height) = s.grid.face_size(face)
+    if u >= width || v >= height {
+        fail Error { kind:.OutOfBounds, field:"face", detail:"flux coordinates outside the interior face" }
+    }
+    if !std.f32.is_finite(inward) {
+        fail Error { kind:.InvalidInflow, field:"inward", detail:"normal speed must be finite" }
+    }
+    s.prescribe(face,u,v,inward)
+}
+
+/// A bad source or step leaves both the fractional phase and solver intact.
+pub fn Inflow.emit_checked(mut source: Inflow,mut s: Solver,speed: f32,dt: f32) fails { Error } {
+    let (width,height) = s.grid.face_size(source.face)
+    if source.width == 0 || source.u >= width || source.width > width-source.u {
+        fail Error { kind:.InvalidInflow, field:"width", detail:"source must fit the interior face" }
+    }
+    if source.height == 0 || source.v >= height || source.height > height-source.v {
+        fail Error { kind:.InvalidInflow, field:"height", detail:"source must fit the interior face" }
+    }
+    if !(speed >= 0.0 && std.f32.is_finite(speed)) {
+        fail Error { kind:.InvalidInflow, field:"speed", detail:"expected a finite nonnegative speed" }
+    }
+    if !(dt > 0.0 && std.f32.is_finite(dt) && speed*dt <= s.grid.h) {
+        fail Error { kind:.InvalidStep, field:"dt", detail:"expected a positive interval and at most one cell of travel" }
+    }
+    source.emit(mut s,speed,dt)
 }

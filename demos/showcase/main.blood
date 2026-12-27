@@ -595,7 +595,7 @@ priv fn run_hdr(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_on
 }
 
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
-    fails { std.sys.IoError, std.Malformed, std.Overflow, deluge.SurfaceError, optics.Error } {
+    fails { std.sys.IoError, std.Malformed, std.Overflow, deluge.Error, deluge.SurfaceError, optics.Error } {
     let args = std.os.args()
     if args.len() < 2 {
         std.sys.Stdio.eprintln("Usage: showcase <rigid|rheology|tension|hdr|caustics|whitewater|multiphase|aov|hero|hero_v1> <out_dir> [frames] [width] [height] [samples] [still|stride]")

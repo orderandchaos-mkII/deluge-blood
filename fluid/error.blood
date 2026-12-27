@@ -228,6 +228,35 @@ pub fn Options.validate(opt: Options) fails { Error } {
     }
 }
 
+/// Validate the public layout before allocating buffers or using its strides.
+/// Keep the two guard layers and the cell volume representable in f32.
+pub fn Grid.validate(g: Grid) fails { Error } {
+    let half = g.h*0.5
+    if !(half*half*half > 0.0 && std.f32.is_finite(g.h*g.h*g.h)) {
+        fail Error { kind:.InvalidGrid, field:"h", detail:"cell and marker volume must be finite and positive" }
+    }
+    if g.nx < 6 || g.ny < 6 || g.nz < 6 {
+        fail Error { kind:.InvalidGrid, field:"dimensions", detail:"expected two guard layers and at least two interior cells per axis" }
+    }
+    let limit = 4_294_967_294u64
+    if g.nx > limit/g.ny || g.nx*g.ny > limit/g.nz ||
+        g.slab != g.nx*g.ny || g.size != g.slab*g.nz {
+        fail Error { kind:.InvalidGrid, field:"size", detail:"inconsistent or unrepresentable grid strides" }
+    }
+}
+
+/// Compute a reservation from a physical volume. Particle indices in the
+/// spatial bins are u32. This checks representability, not available RAM.
+pub fn Grid.capacity_checked(g: Grid,cubic_metres: f32) -> u64 fails { Error } {
+    g.validate()?
+    let h = g.h.to_f64()
+    let slots = std.f64.ceil(cubic_metres.to_f64()*8.0/(h*h*h))
+    if !(cubic_metres >= 0.0 && slots <= 4294967295.0) {
+        fail Error { kind:.InvalidGrid, field:"cubic_metres", detail:"expected a nonnegative volume fitting u32 particle indices" }
+    }
+    slots.to_u64()
+}
+
 pub fn Grid.from_dimensions(width: f32, depth: f32, height: f32, h: f32) -> Grid fails { Error } {
     if !(h > 0.0 && std.f32.is_finite(h) && std.f32.is_finite(1.0/h)) {
         fail Error { kind: .InvalidGrid, field: "h", detail: "cell spacing must be finite and > 0" }
@@ -253,7 +282,9 @@ pub fn Grid.from_dimensions(width: f32, depth: f32, height: f32, h: f32) -> Grid
         fail Error { kind: .InvalidGrid, field: "size", detail: "voxel count exceeds u32 index limit" }
     }
     let size = slab * nz
-    Grid { h, nx, ny, nz, slab, size }
+    let grid = Grid { h, nx, ny, nz, slab, size }
+    grid.validate()?
+    grid
 }
 
 /// Construct a validated grid from a `Box3` extent specification.
@@ -314,6 +345,10 @@ pub fn Solver.advance_parallel(mut s: Solver, dt_frame: f64, cfl: f32) -> u64 ne
 }
 
 pub fn Solver.from_options(grid: Grid, capacity: u64, move config: Options) -> Solver fails { Error } {
+    grid.validate()?
+    if capacity > 4_294_967_295u64 {
+        fail Error { kind:.InvalidOptions, field:"capacity", detail:"marker reservation exceeds u32 particle indexing" }
+    }
     config.validate()?
     Solver.new(grid, capacity, move config)
 }
