@@ -1,0 +1,239 @@
+// Free drops in a vacuum. Compare pressure with Young-Laplace and
+// the period of a small quadrupole perturbation with Rayleigh-Lamb.
+// See docs/AUDIT.md for the definitions and limitations of each test.
+namespace drops
+
+priv const R: f32 = 0.25
+priv const SIGMA: f32 = 0.002  // gamma/rho, in m^3/s^2
+priv const STRETCH: f32 = 1.08
+
+priv fn period() -> f64 {
+    let r = R.to_f64()
+    2.0*std.f64.PI*std.f64.sqrt(r*r*r/(8.0*SIGMA.to_f64()))
+}
+
+// Four placements at every radius. Change the offset and the sampling
+// independently. Allow ten cells of air around the nominal sphere.
+priv fn make_drop(n: u64, placement: u64, stretch: f32, tight: bool) -> (deluge.Solver,u64) {
+    let h = R/n.to_f32()
+    let width = (2*n+20).to_f32()*h
+    let g = deluge.Grid.new(width,width,width,h)
+    let opt = deluge.Options {
+        gravity:0.0, transfer:.Apic, advection:.Midpoint, preconditioner:.Multigrid,
+        ghost_surface:true, surface_tension:SIGMA, max_iterations:160,
+        relative_tolerance:if tight { 1.0e-6f32 } else { 1.0e-4f32 },
+        absolute_tolerance:if tight { 1.0e-9f32 } else { 1.0e-8f32 }
+    }
+    if placement >= 2 { opt.seeding = .Stratified { seed:42,jitter:0.72 } }
+    let s = deluge.Solver.new(g,40*n*n*n,opt)
+    let delta = if placement%2 == 0 { 0.0f32 } else { h }
+    let x0 = 0.37*delta
+    let y0 = 0.5*width+0.22*delta
+    let z0 = 0.5*width-0.17*delta
+    // Scale the polar axis by S and the equatorial axes by 1/sqrt(S).
+    s.seed { x,y,z =>
+        let a = x-x0
+        let b = y-y0
+        let c = (z-z0)/stretch
+        if (a*a+b*b)*stretch+c*c < R*R { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    (move s,g.cell(x0,y0,z0))
+}
+
+// Set the capillary limit explicitly so the same program also measures
+// the 1.0.1 solver, which only exposed the advective step bound.
+priv fn safe_step(s: deluge.Solver) -> f32 {
+    let h = s.grid.h
+    let capillary = std.f32.sqrt(h*h*h/(2.0*std.f32.PI*SIGMA))
+    std.num.min(capillary,s.step_bound(s.speed(),0.75))
+}
+
+priv fn scaled_jump(h: f32, dt: f32) -> f64 {
+    (2.0*SIGMA*dt/(R*h)).to_f64()
+}
+
+priv fn speed_ratios(s: deluge.Solver) -> (f64,f64) {
+    let p = s.particles.view_of()
+    let sum = 0.0f64
+    let peak = 0.0f64
+    for i in 0..p.x.len() {
+        let d = (p.vx[i]*p.vx[i]+p.vy[i]*p.vy[i]+p.vz[i]*p.vz[i]).to_f64()
+        assert std.f64.is_finite(d)
+        peak = std.num.max(peak,d)
+        sum += d
+    }
+    let unit = SIGMA.to_f64()/R.to_f64()
+    (std.f64.sqrt(sum/p.x.len().to_f64()/unit),std.f64.sqrt(peak/unit))
+}
+
+priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (s,centre) = make_drop(n,placement,1.0,true)
+    let g = s.grid
+    let wet = Vec.filled<u8>(g.size,0)
+    // The pressure solve precedes advection. Sample its original wet cells
+    // once each even if a particle subsequently crosses a grid plane.
+    let p = s.particles.view_of()
+    for i in 0..p.x.len() { wet[g.cell(p.x[i],p.y[i],p.z[i])] = 1u8 }
+    let dt = 0.2*safe_step(s)
+    s.step(dt)
+    let goal = scaled_jump(g.h,dt)
+    let ratio = s.pressure[centre].to_f64()/goal
+    let mean = 0.0f64
+    let worst = 0.0f64
+    let cells = 0u64
+    for i in 0..g.size {
+        if wet[i] == 0 { continue }
+        let v = s.pressure[i].to_f64()/goal
+        assert std.f64.is_finite(v)
+        mean += v
+        worst = std.num.max(worst,std.f64.abs(v-1.0))
+        cells += 1
+    }
+    assert cells == s.wet && cells > 0
+    mean /= cells.to_f64()
+    let (rms,peak) = speed_ratios(s)
+    if check {
+        assert std.f64.abs(ratio-1.0) < 0.02 && std.f64.abs(mean-1.0) < 0.02
+        assert worst < 0.35 && rms < 0.001 && peak < 0.012
+        return
+    }
+    std.sys.Stdio.write_out("$n,$placement,$ratio,$mean,$worst,$rms,$peak,${s.stats.final_rms}\n")?
+}
+
+priv fn rest(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (s,centre) = make_drop(n,placement,1.0,false)
+    let count = s.particles.len()
+    // Include the step that reaches the nominal period. Clip its
+    // integration weight to the requested interval for the mean.
+    let limit = period()
+    let rms = 0.0f64
+    let peak = 0.0f64
+    let mean = 0.0f64
+    let worst = 0.0f64
+    while s.time < limit {
+        let dt = 0.5*safe_step(s)
+        s.step(dt)
+        assert s.particles.len() == count && s.tick < 10000
+        let v = s.pressure[centre].to_f64()/scaled_jump(s.grid.h,dt)
+        assert std.f64.is_finite(v)
+        worst = std.num.max(worst,std.f64.abs(v-1.0))
+        let weight = dt.to_f64()-std.num.max(0.0f64,s.time-limit)
+        mean += v*weight
+        let (u,m) = speed_ratios(s)
+        rms = std.num.max(rms,u)
+        peak = std.num.max(peak,m)
+    }
+    mean /= limit
+    if check {
+        assert worst < 0.02 && rms < 0.04 && peak < 0.15
+        return
+    }
+    std.sys.Stdio.write_out("$n,$placement,${s.tick},$mean,$worst,$rms,$peak\n")?
+}
+
+// Remove centre-of-mass motion before measuring the axial second moment.
+// All markers have equal volume in this experiment.
+priv fn quadrupole(s: deluge.Solver) -> f64 {
+    let p = s.particles.view_of()
+    let m = [0.0f64;3]
+    let v = [0.0f64;3]
+    for i in 0..p.x.len() {
+        let pos = [p.x[i],p.y[i],p.z[i]]
+        for j in 0..3u64 {
+            let x = pos[j].to_f64()
+            m[j] += x
+            v[j] += x*x
+        }
+    }
+    for k in 0..3u64 { v[k] -= m[k]*m[k]/p.x.len().to_f64() }
+    (v[2]-0.5*(v[0]+v[1]))/(v[0]+v[1]+v[2])
+}
+
+priv fn oscillate(n: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (s,_) = make_drop(n,0,STRETCH,false)
+    let count = s.particles.len()
+    let reference = period()
+    let initial = quadrupole(s)
+    assert initial > 0.0
+    let previous = 1.0f64
+    let times = [0.0f64;3]
+    let crossings = 0u64
+    let low = 1.0f64
+    let high = -1.0f64
+    while s.time < 2.0*reference && crossings < 3 {
+        let dt = 0.5*safe_step(s)
+        s.step(dt)
+        assert s.particles.len() == count && s.tick < 10000
+        let v = quadrupole(s)/initial
+        assert std.f64.is_finite(v)
+        let crossed = if crossings%2 == 0 { v <= 0.0 } else { v >= 0.0 }
+        if crossed {
+            let when = s.time-v/(v-previous)*dt.to_f64()
+            times[crossings] = when/reference
+            crossings += 1
+        }
+        if crossings == 1 { low = std.num.min(low,v) }
+        if crossings == 2 { high = std.num.max(high,v) }
+        previous = v
+    }
+    // Compare crossings in the same direction. An incomplete period
+    // must fail visibly instead of appearing as a negative frequency.
+    assert crossings == 3 && times[0] < times[1] && times[1] < times[2]
+    let ratio = times[2]-times[0]
+    if check {
+        // Regression band for an eight-cell radius. The period is
+        // biased high on coarse grids and is reported at all resolutions.
+        assert std.f64.abs(ratio-1.0) < 0.25
+        assert low < -0.75 && low > -1.1 && high > 0.8 && high < 1.1
+        return
+    }
+    std.sys.Stdio.write_out("$n,$count,${s.tick},$initial,${times[0]},${times[1]},${times[2]},$ratio,$low,$high\n")?
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() > 2 { fail std.Malformed { at:2 } }
+    let what = if args.is_empty() { "jump" } else { args[0] }
+    let only = if args.len() == 2 { std.num.parse_u64(args[1])? } else { 0u64 }
+    if what == "verify" {
+        if args.len() > 1 { fail std.Malformed { at:1 } }
+        for n in [4u64,6,8,12,16,24] {
+            for placement in 0..4u64 { jump(n,placement,true)? }
+        }
+        rest(8,3,true)?
+        oscillate(8,true)?
+        std.sys.Stdio.write_out("Passed 24 pressure jumps, one sustained rest and one oscillation.\n")?
+        return
+    }
+    if what == "jump" {
+        std.sys.Stdio.write_out("radius_cells,placement,centre_ratio,mean_cell_ratio,max_cell_error,rms_speed,peak_speed,residual\n")?
+    } else if what == "rest" {
+        std.sys.Stdio.write_out("radius_cells,placement,steps,mean_centre_ratio,max_centre_error,max_rms_speed,peak_speed\n")?
+    } else if what == "oscillate" {
+        std.sys.Stdio.write_out("radius_cells,markers,steps,initial_moment,first,second,third,period_ratio,negative_peak,return_peak\n")?
+    } else { fail std.Malformed { at:0 } }
+    let ran = false
+    for n in [4u64,6,8,12,16,24] {
+        if args.len() == 2 && n != only { continue }
+        if what != "jump" && n < 6 { continue }
+        if what == "oscillate" { oscillate(n,false)? }
+        else {
+            for placement in 0..4u64 {
+                if what == "jump" { jump(n,placement,false)? }
+                else { rest(n,placement,false)? }
+            }
+        }
+        ran = true
+    }
+    if !ran { fail std.Malformed { at:1 } }
+}
+
+test "drop perturbation has constant volume and the expected quadrupole" {
+    let (sphere,_) = make_drop(8,0,1.0,true)
+    let (stretched,_) = make_drop(8,0,STRETCH,true)
+    let cubic = STRETCH.to_f64()*STRETCH.to_f64()*STRETCH.to_f64()
+    assert std.f64.abs(quadrupole(sphere)) < 1.0e-6
+    assert std.f64.abs(quadrupole(stretched)-(cubic-1.0)/(cubic+2.0)) < 0.003
+    assert std.f32.abs(stretched.volume()/sphere.volume()-1.0) < 0.01
+    assert std.f64.abs(period()-6.2091177) < 0.000001
+}

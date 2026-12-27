@@ -16,24 +16,77 @@ priv struct SurfacePressure {
     scratch: Vec<f32> = []
 }
 
-// Smooth the liquid indicator with a separable binomial filter. Extend the
-// field at a solid by reflection (neutral contact angle), not by zero air.
+// Two passes of the order-six binomial kernel along each axis give
+// variance 3 h^2 in that direction. Reflect at each solid face, including
+// a second reflection for channels narrower than the three-tap reach.
 @overflow(wrap)
 priv fn smooth_indicator(src: [f32], mut dst: [f32], solid: [u8], step: u64, slab: u64) {
     for i in slab..src.len()-slab {
         if solid[i] != 0 { continue }
-        let lo = if solid[i-step] == 0 { src[i-step] } else { src[i] }
-        let hi = if solid[i+step] == 0 { src[i+step] } else { src[i] }
-        dst[i] = 0.25 * (lo + 2.0*src[i] + hi)
+        let l = if solid[i-step] == 0 { i-step } else { i }
+        let r = if solid[i+step] == 0 { i+step } else { i }
+        let ll = if l == i { r } else if solid[l-step] == 0 { l-step } else { l }
+        let rr = if r == i { l } else if solid[r+step] == 0 { r+step } else { r }
+        let lll = if l == i { rr } else if ll == l { i } else if solid[ll-step] == 0 { ll-step } else { ll }
+        let rrr = if r == i { ll } else if rr == r { i } else if solid[rr+step] == 0 { rr+step } else { rr }
+        dst[i] = (src[lll]+src[rrr]+6.0*(src[ll]+src[rr])+15.0*(src[l]+src[r])+20.0*src[i])/64.0
     }
 }
 
-priv fn smooth_surface(mut surface: SurfacePressure, occupied: [u8], solid: [u8], g: Grid) {
+@overflow(wrap)
+priv fn deposit_indicator(mut color: [f32], particles: Particle.SoA, weights: [f32], solid: [u8], g: Grid) {
+    std.slice.fill(mut color,0.0)
+    let p = particles.view_of()
+    let inv = 1.0/g.h
+    for j in 0..p.x.len() {
+        let x = p.x[j]*inv+0.5*g.nx.to_f32()
+        let y = p.y[j]*inv+2.0
+        let z = p.z[j]*inv+2.0
+        let a = x.to_u64()
+        let b = y.to_u64()
+        let c = z.to_u64()
+        let i = a+g.nx*b+g.slab*c
+        // Scatter h^3/8 times the relative marker volume onto cell
+        // centres. Never lose a weight through a solid. A wall rolls
+        // the stencil back onto the adjacent layer of liquid.
+        let fx = x-a.to_f32()-0.5
+        let fy = y-b.to_f32()-0.5
+        let fz = z-c.to_f32()-0.5
+        let px = if fx < 0.0 { i-1 } else { i+1 }
+        let py = if fy < 0.0 { i-g.nx } else { i+g.nx }
+        let pz = if fz < 0.0 { i-g.slab } else { i+g.slab }
+        let dx = if solid[px] == 0 { std.f32.abs(fx) } else { 0.0f32 }
+        let dy = if solid[py] == 0 { std.f32.abs(fy) } else { 0.0f32 }
+        let dz = if solid[pz] == 0 { std.f32.abs(fz) } else { 0.0f32 }
+        let w = if weights.is_empty() { 0.125f32 } else { 0.125*weights[j] }
+        let xy = px+py-i
+        let yz = py+pz-i
+        let zx = pz+px-i
+        let xyz = xy+pz-i
+        let corner = if (solid[xy] | solid[yz] | solid[zx] | solid[xyz]) == 0 { xyz } else { i }
+        let low = w-w*dz
+        let high = w*dz
+        let a0 = low-low*dy
+        let a1 = low*dy
+        let a2 = high-high*dy
+        let a3 = high*dy
+        color[i] += a0-a0*dx
+        color[px] += a0*dx
+        color[py] += a1-a1*dx
+        color[if solid[xy] == 0 { xy } else { i }] += a1*dx
+        color[pz] += a2-a2*dx
+        color[if solid[zx] == 0 { zx } else { i }] += a2*dx
+        color[if solid[yz] == 0 { yz } else { i }] += a3-a3*dx
+        color[corner] += a3*dx
+    }
+}
+
+priv fn smooth_surface(mut surface: SurfacePressure, particles: Particle.SoA, weights: [f32], solid: [u8], g: Grid) {
     if surface.color.len() != g.size {
         surface.color = Vec.filled<f32>(g.size,0.0)
         surface.scratch = Vec.filled<f32>(g.size,0.0)
     }
-    for i in 0..g.size { surface.color[i] = occupied[i].to_f32() }
+    deposit_indicator(mut surface.color,particles,weights,solid,g)
     for step in [1u64,g.nx,g.slab] {
         smooth_indicator(surface.color,mut surface.scratch,solid,step,g.slab)
         smooth_indicator(surface.scratch,mut surface.color,solid,step,g.slab)
@@ -42,8 +95,8 @@ priv fn smooth_surface(mut surface: SurfacePressure, occupied: [u8], solid: [u8]
 
 @inline(always)
 @overflow(wrap)
-priv fn outward_component(color: [f32], solid: [u8], i: u64, strides: [u64; 3], axis: u64) -> f32 {
-    if solid[i] != 0 { return 0.0 }
+priv fn outward_normal(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> [f32;4] {
+    if solid[i] != 0 { return [0.0,0.0,0.0,0.0] }
     let gradient = [0.0f32,0.0,0.0]
     let len2 = 0.0f32
     for a in 0..3u64 {
@@ -53,22 +106,45 @@ priv fn outward_component(color: [f32], solid: [u8], i: u64, strides: [u64; 3], 
         gradient[a] = lo - hi
         len2 += gradient[a]*gradient[a]
     }
-    if len2 <= 1.0e-12 { return 0.0 }
-    gradient[axis] / std.f32.sqrt(len2)
+    if len2 <= 1.0e-12 { return [0.0,0.0,0.0,0.0] }
+    let len = std.f32.sqrt(len2)
+    let inv = 1.0/len
+    [gradient[0]*inv,gradient[1]*inv,gradient[2]*inv,len]
 }
 
-// Dimensionless h*kappa = div_h(n). Outward normals give a positive pressure
-// jump inside a convex drop. A planar interface has zero curvature.
+// h*kappa = (I - n n^T) : Dn in cell units. The tangential projection
+// excludes changes of normal along itself, including a sign reversal
+// across a thin flat sheet. Convex drops have positive pressure jumps.
 @overflow(wrap)
 priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> f32 {
+    let n = outward_normal(color,solid,i,strides)
+    if n[3] == 0.0 { return 0.0 }
     let k = 0.0f32
     for a in 0..3u64 {
         let d = strides[a]
-        let lo = outward_component(color,solid,i-d,strides,a)
-        let hi = outward_component(color,solid,i+d,strides,a)
-        k += 0.5 * (hi - lo)
+        let lo = outward_normal(color,solid,i-d,strides)
+        let hi = outward_normal(color,solid,i+d,strides)
+        // Mirror the vector as well as the scalar. Reflection flips
+        // just the component perpendicular to the contact plane.
+        if solid[i-d] != 0 { lo = n; lo[a] = -n[a] }
+        if solid[i+d] != 0 { hi = n; hi[a] = -n[a] }
+        let dn = n[0]*(hi[0]-lo[0])+n[1]*(hi[1]-lo[1])+n[2]*(hi[2]-lo[2])
+        k += 0.5 * ((hi[a] - lo[a])-n[a]*dn)
     }
-    k
+    // Estimate the distance to the interface, positive inside. For
+    // a locally spherical boundary blurred with variance V, the planar
+    // inverse slope is sqrt(2*pi*V) and the first curvature shift is
+    // V*k/2. The trilinear hat adds 1/6 to the binomial variance.
+    let variance = 3.0f32+1.0/6.0
+    let slope = std.f32.sqrt(2.0*std.f32.PI*variance)
+    let distance = cap((color[i]-0.5)*slope+0.5*variance*k,-0.8660254,0.8660254)
+    // Transport the centre curvature to the concentric interface.
+    // Bound the distance by half a cell diagonal and the gain by two.
+    // Fade the jump when opposing gradients cancel. Small sampling
+    // errors otherwise produce a full-strength force on a single layer.
+    let t = cap(n[3]/0.2,0.0,1.0)
+    let mask = t*t*(3.0-2.0*t)
+    mask * k / std.num.max(0.5f32,1.0+0.5*k*distance)
 }
 
 @overflow(wrap)
@@ -78,7 +154,7 @@ priv fn apply_surface_terms(mut s: Solver, dt: f32) {
     let scale = s.config.surface_tension * dt / (g.h*g.h)
     let weighted = s.is_multiphase()
     s.surface_pressure.rows.clear()
-    if scale > 0.0 { smooth_surface(mut s.surface_pressure,s.occupied,s.solid,g) }
+    if scale > 0.0 { smooth_surface(mut s.surface_pressure,s.particles,s.particle_weights,s.solid,g) }
     for j in 0..s.wet {
         let i = s.active[j].to_u64()
         let air = 0.0f32

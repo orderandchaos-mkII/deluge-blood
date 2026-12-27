@@ -77,7 +77,7 @@ test "capillary pressure inside a resolved sphere tracks the Young-Laplace jump"
         s.step(dt)
         let expected = 2.0 * sigma * dt / (g.h * radius)
         let observed = s.pressure[g.cell(0.0,0.5,0.5)]
-        assert std.f32.abs(observed / expected - 1.0) < 0.10
+        assert std.f32.abs(observed / expected - 1.0) < 0.01
         assert s.stats.final_rms < 1.0e-7
         for cell in s.active[..s.wet] { assert std.f32.abs(mac_divergence(s,cell.to_u64())) < 1.0e-6 }
         let stable = s.step_bound(0.0,0.75)
@@ -132,4 +132,110 @@ test "an isolated wet voxel reports its entire unbalanced flux" {
     assert s.wet == 1 && s.stats.sealed_regions == 1
     assert s.stats.flux_mismatch == 0.75 && s.stats.final_rms == 0.0
     assert s.pressure[g.cell(-0.1875,0.0625,0.0625)] == 0.0
+}
+
+test "a flat free sheet has zero capillary pressure even when the two stencils overlap" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    for cells in 1..7u64 {
+        let s = Solver.new(g,0,Options { gravity:0.0,ghost_surface:true,surface_tension:0.002 })
+        let end = 0.375+cells.to_f32()*g.h
+        s.seed { _,_,z =>
+            if z >= 0.375 && z < end { .Some([0.0,0.0,0.0]) } else { .None }
+        }
+        s.step(0.005)
+        for q in s.pressure { assert std.f32.abs(q) < 1.0e-7 }
+        assert s.speed() < 1.0e-7
+    }
+}
+
+// A hemisphere meeting a slip wall at ninety degrees has the same
+// normal extension and local pressure jump as its reflected sphere.
+test "capillary curvature is even across a neutral contact plane" {
+    let g = Grid.new(1.0,1.0,1.0,0.03125)
+    let half = Solver.new(g,0,Options {})
+    let full = Solver.new(g,0,Options {})
+    half.seed { x,y,z =>
+        if x*x+(y-0.5)*(y-0.5)+z*z < 0.0625 { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    full.seed { x,y,z =>
+        if x*x+(y-0.5)*(y-0.5)+(z-0.5)*(z-0.5) < 0.0625 { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    smooth_surface(mut half.surface_pressure,half.particles,[],half.solid,g)
+    smooth_surface(mut full.surface_pressure,full.particles,[],full.solid,g)
+    for axis in 0..8u64 {
+        let x = (axis.to_f32()+0.5)*g.h
+        let y = 0.5+std.f32.sqrt(0.0625-x*x)
+        let i = g.cell(x,y,0.0)
+        let j = g.cell(x,y,0.5)
+        let a = surface_curvature(half.surface_pressure.color,half.solid,i,[1u64,g.nx,g.slab])
+        let b = surface_curvature(full.surface_pressure.color,full.solid,j,[1u64,g.nx,g.slab])
+        assert std.f32.abs(a-b) < 0.00001
+        assert std.f32.abs(b-0.25) < 0.02
+    }
+}
+
+test "capillary transfer preserves weighted volume at a solid corner" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options {})
+    let left = Vec.filled<f32>(g.size,0.0)
+    let right = Vec.filled<f32>(g.size,0.0)
+    for p in [[-0.484375f32,0.015625,0.03125],[0.03125,0.40625,0.28125],[0.09375,0.34375,0.34375]] {
+        s.add(p[0],p[1],p[2],0.0,0.0,0.0)
+    }
+    let block = g.cell(0.15625,0.4375,0.3125)
+    s.solid[block] = 1u8
+    deposit_indicator(mut left,s.particles,[1.5,0.5,1.0],s.solid,g)
+    for i in 0..3u64 { s.particles.push(s.particles.at(i)) }
+    deposit_indicator(mut right,s.particles,[0.75,0.25,0.5,0.75,0.25,0.5],s.solid,g)
+    let total = 0.0f32
+    for i in 0..g.size {
+        if s.solid[i] != 0 { assert left[i] == 0.0 }
+        assert left[i] == right[i]
+        total += left[i]
+    }
+    assert total == 3.0/8.0
+}
+
+test "unresolved capillary normals do not tear a jittered one-cell sheet" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let s = Solver.new(g,0,Options { transfer:.Apic,advection:.Midpoint,gravity:0.0,
+        seeding:.Stratified { seed:42,jitter:0.72 },preconditioner:.Multigrid,ghost_surface:true,
+        surface_tension:0.002,relative_tolerance:0.0001,absolute_tolerance:1.0e-8,max_iterations:160 })
+    s.seed { _,_,z => if z >= 0.25 && z < 0.3125 { .Some([0.0,0.0,0.0]) } else { .None } }
+    let count = s.particles.len()
+    for _ in 0..32u64 {
+        let dt = 0.5*s.step_bound(s.speed(),0.75)
+        s.step(dt)
+        assert s.speed()*std.f32.sqrt(g.h/0.002) < 0.001
+        assert s.particles.len() == count
+        for z in s.particles.view_of().z { assert z >= 0.25 && z < 0.3125 }
+    }
+}
+
+test "offset capillary drops retain the Young-Laplace jump with small parasitic speed" {
+    let r = 0.25f32
+    let sigma = 0.002f32
+    for cells in [4u64,8,12] {
+        let h = r/cells.to_f32()
+        let w = (2*cells+20).to_f32()*h
+        let g = Grid.new(w,w,w,h)
+        let s = Solver.new(g,40*cells*cells*cells,Options { transfer:.Apic,advection:.Midpoint,
+            seeding:.Stratified { seed:42,jitter:0.72 },gravity:0.0,preconditioner:.Multigrid,
+            ghost_surface:true,surface_tension:sigma,relative_tolerance:0.000001,absolute_tolerance:1.0e-9,max_iterations:160 })
+        let x0 = 0.37*h
+        let y0 = 0.5*w+0.22*h
+        let z0 = 0.5*w-0.17*h
+        s.seed { x,y,z =>
+            let a = x-x0
+            let b = y-y0
+            let c = z-z0
+            if a*a+b*b+c*c < r*r { .Some([0.0,0.0,0.0]) } else { .None }
+        }
+        let dt = 0.2*s.step_bound(0.0,0.75)
+        s.step(dt)
+        let expected = 2.0*sigma*dt/(r*h)
+        let observed = s.pressure[g.cell(x0,y0,z0)]
+        assert std.f32.abs(observed/expected-1.0) < 0.015
+        assert s.speed()*std.f32.sqrt(r/sigma) < 0.004
+    }
 }
