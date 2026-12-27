@@ -193,20 +193,17 @@ priv fn trace_photon<T: PhotonPath>(scene: T,vol: Volume, liquid: Liquid, pigmen
         throughput = throughput.hadamard(visibility)
         if throughput.max() <= 0.0 { return PhotonHit {} }
         if inside { throughput = throughput.hadamard(transmittance(medium_sigma(pigment,liquid.extinction,r,h.t),h.t)) }
-        let d = r.direction
-        let n = h.normal
-        if n.dot(d) > 0.0 { n = n.scale(-1.0) }
-        if n.dot(n) < 0.5 { return PhotonHit {} }
-        let ci = saturate(-n.dot(d))
         let eta = if inside { liquid.ior } else { 1.0/liquid.ior }
-        let (spec,ct) = fresnel(ci,eta)
-        if ct < 0.0 {
-            r = ray(pos,d.mad(n,2.0*ci).unit())
+        // The photon map uses a smooth interface and the same geometric
+        // side checks as the camera path.
+        let event = scatter_interface(h,r.direction,eta,0.0,mut st)
+        if event.total {
+            r = ray(pos,event.mirror)
             continue
         }
-        throughput = throughput.scale(1.0-spec)
+        throughput = throughput.scale(1.0-event.spec)
         if !inside { throughput = throughput.hadamard(liquid.haze) }
-        r = ray(pos,d.scale(eta).mad(n,eta*ci-ct).unit())
+        r = ray(pos,event.through)
         inside = !inside
         refracted = true
         if throughput.max() < 1.0e-7 { return PhotonHit {} }

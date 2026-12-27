@@ -80,6 +80,14 @@ pub fn transmittance(sigma: V3, distance: f32) -> V3 {
 /// transmitted IOR. A negative transmitted cosine denotes total reflection.
 pub fn fresnel(cos_i: f32,eta: f32) -> (f32,f32) {
     if eta == 1.0 { return (0.0f32,cos_i) }
+    // A ratio of two finite indices can overflow or underflow. Handle
+    // limiting cases before eta^2 can multiply a zero at normal incidence.
+    if !std.f32.is_finite(eta) { return (1.0,-1.0) }
+    if eta == 0.0 { return (1.0,1.0) }
+    if cos_i >= 1.0 {
+        let r = (1.0-eta)/(1.0+eta)
+        return (r*r,1.0)
+    }
     let cosine2 = 1.0-eta*eta*(1.0-cos_i*cos_i)
     if cosine2 <= 0.0 { return (1.0,-1.0) }
     let ct = std.f32.sqrt(cosine2)
@@ -96,22 +104,70 @@ pub fn random(mut state: u64) -> f32 {
     std.num.min(deluge.uniform(state),0.99999994f32)
 }
 
-// Sample a GGX micro-normal in a tangent frame. Reject normals pointing
-// beyond the visible horizon rather than sending a ray behind the surface.
-priv fn glossy(n: V3,d: V3,roughness: f32,mut state: u64) -> V3 {
-    if roughness <= 0.0 { return n }
-    let u = random(mut state)
-    let v = random(mut state)
-    let angle = 6.2831853*u
-    let width = roughness*roughness*std.f32.sqrt(v/(1.00001-v))
+// Isotropic visible GGX normals by spherical cap sampling (Dupuy and
+// Benyoub, 2023). Stretch the view into a unit hemisphere, choose a
+// uniform reflected direction on the cap, then map the bisector back.
+@inline
+priv fn visible_ggx(n: V3,d: V3,alpha: f32,u: f32,v: f32) -> V3 {
     let helper = if std.f32.abs(n.z) > 0.91 { v3(1.0,0.0,0.0) } else { v3(0.0,0.0,1.0) }
-    let tangent = n.cross(helper).unit()
-    let across = tangent.cross(n)
-    let (sa,ca) = std.f32.sin_cos(angle)
-    let perturbed = n.mad(tangent,width*ca).mad(across,width*sa).unit()
-    let incidence = perturbed.dot(d)
-    if incidence > -0.001 || d.mad(perturbed,-2.0*incidence).dot(n) <= 0.0 { return n }
-    perturbed
+    let t = n.cross(helper).unit()
+    let b = t.cross(n)
+    let eye = v3(-alpha*d.dot(t),-alpha*d.dot(b),saturate(-n.dot(d))).unit()
+    // Form cos(theta)+eye.z without cancellation at the cap boundary.
+    let height = (1.0-v)*(1.0+eye.z)
+    let z = height-eye.z
+    let radius = std.f32.sqrt(std.num.max(0.0f32,1.0-z*z))
+    let (sa,ca) = std.f32.sin_cos(2.0*std.f32.PI*u)
+    n.scale(height).mad(t,alpha*(eye.x+radius*ca)).mad(b,alpha*(eye.y+radius*sa)).unit()
+}
+
+@derive(Copy)
+priv struct InterfaceEvent {
+    mirror: V3
+    through: V3
+    spec: f32
+    total: bool
+}
+
+@inline(always)
+priv fn scatter_facet(d: V3,n: V3,eta: f32) -> InterfaceEvent {
+    let ci = saturate(-d.dot(n))
+    let (spec,ct) = fresnel(ci,eta)
+    let mirror = d.mad(n,2.0*ci).unit()
+    let total = ct < 0.0 || spec >= 1.0
+    let through = if total { ZERO } else { d.scale(eta).mad(n,eta*ci-ct).unit() }
+    InterfaceEvent { mirror,through,spec,total }
+}
+
+@inline(always)
+priv fn consistent_side(event: InterfaceEvent,g: V3) -> bool {
+    event.mirror.dot(g) > 0.0 && (event.total || event.through.dot(g) < 0.0)
+}
+
+// Both branches must leave on the correct side of the actual level set.
+// Rejecting only a bad reflection can put transmission back into liquid
+// while the tracer switches its medium to air. Keep this estimate bounded
+// even when the smooth normal is nearly tangent to a sharp voxel feature.
+priv fn scatter_interface(h: Crossing,d: V3,eta: f32,roughness: f32,mut state: u64) -> InterfaceEvent {
+    let g = if h.entering { h.geometric } else { h.geometric.scale(-1.0) }
+    let n = if h.entering { h.normal } else { h.normal.scale(-1.0) }
+    if g.dot(g) < 0.5 || g.dot(d) >= 0.0 {
+        g = if n.dot(n) > 0.5 && n.dot(d) < 0.0 { n } else { d.scale(-1.0) }
+    }
+    if n.dot(g) <= 0.0 || n.dot(d) >= 0.0 || n.dot(n) < 0.5 { n = g }
+    if roughness > 0.0 && eta != 1.0 {
+        for _ in 0..3u64 {
+            let u = random(mut state)
+            let v = random(mut state)
+            let m = visible_ggx(n,d,roughness*roughness,u,v)
+            if m.dot(d) >= 0.0 || m.dot(g) <= 0.0 { continue }
+            let event = scatter_facet(d,m,eta)
+            if consistent_side(event,g) { return event }
+        }
+    }
+    let smooth = scatter_facet(d,n,eta)
+    if consistent_side(smooth,g) { return smooth }
+    scatter_facet(d,g,eta)
 }
 
 pub struct View {
@@ -141,6 +197,7 @@ priv fn radiance_with_foam<T: Texture>(viewer: View, primary: Ray, bead: Option<
 
 priv struct FirstHit {
     background: Background
+    geometric: V3
     liquid: Option<Crossing>
 }
 
@@ -173,16 +230,16 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
     let inside = surf.value(primary.origin) >= surf.field.iso
     let limit = scene.far_clip
     for bounce in 0..settings.interfaces {
-        let (bg,hit) = if bounce == 0 && initial is .Some(first) {
-            (first.background,first.liquid)
+        let (bg,geometric,hit) = if bounce == 0 && initial is .Some(first) {
+            (first.background,first.geometric,first.liquid)
         } else {
-            let bg = scene.look_with(r,bounce == 0,shader)
-            (bg,surf.intersect(r,epsilon,std.num.min(limit,bg.t)))
+            let (bg,face) = background_hit(scene,r,bounce == 0,shader)
+            (bg,face,surf.intersect(r,epsilon,std.num.min(limit,bg.t)))
         }
         limit = scene.far_clip
         // A ray headed out through the back face of closed glass is
         // propagating in glass, even if a liquid field overlaps the wall.
-        let in_glass = bg.transmission > 0.0 && bg.normal.dot(r.direction) > 0.0
+        let in_glass = bg.transmission > 0.0 && geometric.dot(r.direction) > 0.0
         if in_glass {
             inside = false
             hit = .None
@@ -220,7 +277,7 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
             let (spec,ct) = fresnel(ci,eta)
             let mirror = ray(a,incident.mad(n,2.0*ci))
             let (highlight,_) = reflected_background(scene,mirror,shader)
-            if ct < 0.0 { return light.add(throughput.hadamard(highlight)) }
+            if ct < 0.0 || spec >= 1.0 { return light.add(throughput.hadamard(highlight)) }
             let inner = incident.scale(eta).mad(n,eta*ci-ct).unit()
             let chord = 2.0*drop.radius*ct
             let b = a.mad(inner,chord)
@@ -243,29 +300,27 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
                 // Dielectric glass / transparent container refraction & reflection.
                 let gp = r.at(bg.t)
                 let gd = r.direction
-                let gn = bg.normal
+                let gn = geometric
                 let entering = gn.dot(gd) < 0.0
                 if !entering { gn = gn.scale(-1.0) }
-                let ci = saturate(-gn.dot(gd))
                 let to_liquid = !entering && surf.value(gp.mad(gn,-epsilon)) >= surf.field.iso
                 let from = if inside { fluid.ior } else { 1.0f32 }
                 let to = if to_liquid { fluid.ior } else { 1.0f32 }
                 let eta = if entering { from / bg.ior } else { bg.ior / to }
-                let (spec, ct) = fresnel(ci, eta)
-                let refl_dir = gd.mad(gn, 2.0 * ci).unit()
-                if ct < 0.0 {
-                    r = ray(gp,refl_dir)
+                let pane = Crossing { t:bg.t,normal:bg.normal,geometric,entering }
+                let event = scatter_interface(pane,gd,eta,0.0,mut state)
+                if event.total {
+                    r = ray(gp,event.mirror)
                     continue
                 }
-                if spec > 0.0 {
-                    let (refl_col,_) = reflected_background(scene,ray(gp,refl_dir),shader)
-                    light = light.mad(throughput.hadamard(refl_col),spec)
+                if event.spec > 0.0 {
+                    let (refl_col,_) = reflected_background(scene,ray(gp,event.mirror),shader)
+                    light = light.mad(throughput.hadamard(refl_col),event.spec)
                 }
-                let refr_dir = gd.scale(eta).mad(gn, eta * ci - ct).unit()
-                throughput = throughput.hadamard(bg.color).scale((1.0 - spec) * bg.transmission)
+                throughput = throughput.hadamard(bg.color).scale((1.0-event.spec)*bg.transmission)
                 if throughput.max() < settings.cutoff { return light }
                 inside = to_liquid
-                r = ray(gp,refr_dir)
+                r = ray(gp,event.through)
                 continue
             }
             let color = bg.color
@@ -292,6 +347,10 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
                 throughput = throughput.scale(bg.reflectivity)
                 if throughput.max() < settings.cutoff { return light }
                 let reflected = r.direction.mad(bg.normal,-2.0*r.direction.dot(bg.normal)).unit()
+                let nd = r.direction.dot(geometric)
+                if reflected.dot(geometric)*nd >= 0.0 {
+                    reflected = r.direction.mad(geometric,-2.0*nd).unit()
+                }
                 r = ray(r.at(bg.t),reflected)
                 if !inside { limit = settings.receiver_distance }
                 continue
@@ -300,20 +359,15 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
         }
         let p = r.at(h.t)
         let d = r.direction
-        let norm = h.normal
-        if norm.dot(d) > 0.0 { norm = norm.scale(-1.0) }
-        if norm.dot(norm) < 0.5 { norm = d.scale(-1.0) }
-        let n = glossy(norm,d,fluid.roughness,mut state)
-        let ci = saturate(-n.dot(d))
         let eta = if inside { fluid.ior } else { 1.0/fluid.ior }
-        let (spec,ct) = fresnel(ci,eta)
-        let mirror = d.mad(n,2.0*ci)
-        if ct < 0.0 {
-            r = ray(p,mirror)
+        let event = scatter_interface(h,d,eta,fluid.roughness,mut state)
+        if event.total {
+            r = ray(p,event.mirror)
             continue
         }
+        let spec = event.spec
         if spec > 0.0 {
-            let ray_out = ray(p,mirror.unit())
+            let ray_out = ray(p,event.mirror)
             let (returning,travel) = reflected_background(scene,ray_out,shader)
             if inside {
                 // Include the reflected part of the exit interface. Estimate
@@ -329,10 +383,9 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
             }
             light = light.mad(throughput.hadamard(returning),spec)
         }
-        let direction = d.scale(eta).mad(n,eta*ci-ct).unit()
         throughput = throughput.scale(1.0-spec)
         if !inside { throughput = throughput.hadamard(fluid.haze) }
-        r = ray(p,direction)
+        r = ray(p,event.through)
         inside = !inside
         if throughput.max() < settings.cutoff { return light }
     }

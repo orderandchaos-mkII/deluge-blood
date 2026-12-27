@@ -431,6 +431,13 @@ priv fn box_normal(p: V3,lo: V3,hi: V3) -> V3 {
 }
 
 pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,shader: T) -> Background {
+    let (hit,_) = background_hit(env,r,primary,shader)
+    hit
+}
+
+// Transport needs both the smooth shading normal and the geometric face.
+// Keep the public Background lightweight for callers using colour alone.
+priv fn background_hit<T: Texture>(env: Environment,r: Ray,primary: bool,shader: T) -> (Background,V3) {
     let t = env.far_clip
     let id: u64 = 0
     if !env.bvh.is_empty() {
@@ -454,7 +461,7 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
 // The packet camera already knows the closest box. Share shading and
 // secondary geometry without traversing the primary BVH twice.
 priv fn shade_background<T: Texture>(env: Environment, r: Ray, primary: bool, shader: T,
-                                     box_id: u64, box_t: f32) -> Background {
+                                     box_id: u64, box_t: f32) -> (Background,V3) {
     let id = box_id
     let t = box_t
     let normal = ZERO
@@ -501,14 +508,16 @@ priv fn shade_background<T: Texture>(env: Environment, r: Ray, primary: bool, sh
             trans = 0.0
         }
     }
+    let geometric = normal
     for i in 0..env.meshes.len() {
-        let hit = env.meshes[i].closest(r, t)
+        let (hit,face) = mesh_hit(env.meshes[i],r,t)
         if hit.id != 0 {
             t = hit.t
             id = env.objects.len() + env.instances.len() + i + 1
             c = hit.color
             albedo = hit.albedo
             normal = hit.normal
+            geometric = face
             strength = hit.reflectivity
             trans = hit.transmission
             obj_ior = hit.ior
@@ -532,10 +541,11 @@ priv fn shade_background<T: Texture>(env: Environment, r: Ray, primary: bool, sh
                 strength = 0.0
                 trans = 0.0
                 normal = ZERO
+                geometric = ZERO
             }
         }
     }
-    Background { t,id,color:c,albedo,reflectivity:strength,transmission:trans,ior:obj_ior,normal }
+    (Background { t,id,color:c,albedo,reflectivity:strength,transmission:trans,ior:obj_ior,normal },geometric)
 }
 
 // Visibility along a path segment. A pane filters the straight

@@ -20,8 +20,31 @@ pub struct Volume {
 @derive(Copy)
 pub struct Crossing {
     pub t: f32
+    /// Smooth outward normal interpolated from neighbouring samples.
     pub normal: V3
     pub entering: bool
+    /// Outward gradient of the trilinear level set in the root cell.
+    pub geometric: V3 = ZERO
+}
+
+// Differentiating the same interpolation used for intersection gives
+// a normal for deciding which medium each new ray actually enters.
+@inline
+@overflow(wrap)
+priv fn level_normal(f: deluge.Field,i: u64,p: V3) -> V3 {
+    let n = f.nx
+    let j = i+f.plane
+    let d = f.density.view_of()
+    let x0 = lerp(d[i]-d[i+1],d[i+n]-d[i+n+1],p.y)
+    let x1 = lerp(d[j]-d[j+1],d[j+n]-d[j+n+1],p.y)
+    let a = lerp(d[i],d[i+1],p.x)
+    let b = lerp(d[i+n],d[i+n+1],p.x)
+    let c = lerp(d[j],d[j+1],p.x)
+    let e = lerp(d[j+n],d[j+n+1],p.x)
+    let v = v3(lerp(x0,x1,p.z),lerp(a-b,c-e,p.z),lerp(a-c,b-e,p.y))
+    let scale = std.num.max(v.max(),-v.min())
+    if scale == 0.0 { return ZERO }
+    v3(v.x/scale,v.y/scale,v.z/scale).unit()
 }
 
 @inline(always)
@@ -427,8 +450,10 @@ priv fn walk_volume(v: Volume, r: Ray, t0: f32, t1: f32) -> Option<Crossing> {
             if root >= 0.0 {
                 let distance = t0+lerp(t,end,root)*f.dx
                 let entering = curve.d < 0.0
-                let normal = outward(f,base,ix,iy,iz,p.mad(off,root))
-                return .Some(Crossing { t: distance, normal, entering })
+                let local = p.mad(off,root)
+                let normal = outward(f,base,ix,iy,iz,local)
+                let geometric = level_normal(f,base,local)
+                return .Some(Crossing { t:distance,normal,geometric,entering })
             }
         }
         if next_t >= limit { break }

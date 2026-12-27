@@ -1,0 +1,112 @@
+namespace optics
+
+test "rough exits put transmission and reflection in opposite geometric hemispheres" {
+    let n = v3(0.0,0.0,-1.0)
+    let hit = Crossing { t:1.0,normal:n,geometric:n,entering:false }
+    let state = 54671u64
+    let transmitted = 0u64
+    let total = 0u64
+    for i in 0..400000u64 {
+        let u = 0.000001+0.999998*(i%1024).to_f32()/1023.0
+        let d = v3(std.f32.sqrt(1.0-u*u),0.0,-u)
+        let event = scatter_interface(hit,d,1.346,0.165,mut state)
+        assert event.mirror.z > 0.0
+        assert event.spec >= 0.0 && event.spec <= 1.0
+        if event.total {
+            assert event.spec == 1.0 && event.through.dot(event.through) == 0.0
+            total += 1
+        } else {
+            assert event.through.z < 0.0
+            assert std.f32.abs(event.through.dot(event.through)-1.0) < 0.000001
+            transmitted += 1
+        }
+    }
+    assert transmitted > 100000 && total > 200000
+}
+
+test "visible GGX returns uniform reflected solid angle in stretched coordinates" {
+    let n = v3(0.0,0.0,1.0)
+    for alpha in [0.002f32,0.18,1.0] {
+        for c in [0.0001f32,0.57,1.0] {
+            let eye = v3(std.f32.sqrt(1.0-c*c),0.0,c)
+            let stretched = v3(eye.x*alpha,0.0,c).unit()
+            let bins = [0u64;8]
+            let mean = [0.0f64;3]
+            for i in 0..128u64 {
+                for j in 0..128u64 {
+                    let m = visible_ggx(n,eye.scale(-1.0),alpha,(i.to_f32()+0.5)/128.0,(j.to_f32()+0.5)/128.0)
+                    assert m.dot(eye) > 0.0 && m.z > 0.0
+                    let h = v3(m.x/alpha,m.y/alpha,m.z).unit()
+                    let mirror = h.scale(2.0*h.dot(stretched)).sub(stretched)
+                    let fraction = (mirror.z+stretched.z)/(1.0+stretched.z)
+                    assert fraction > 0.0 && fraction < 1.0
+                    bins[(8.0*fraction).to_u64()] += 1
+                    mean[0] += mirror.x.to_f64()
+                    mean[1] += mirror.y.to_f64()
+                    mean[2] += mirror.z.to_f64()
+                }
+            }
+            for count in bins { assert count == 2048 }
+            assert (std.f64.abs(mean[0])+std.f64.abs(mean[1]))/16384.0 < 1.0e-6
+            assert std.f64.abs(mean[2]/16384.0-0.5*(1.0-stretched.z.to_f64())) < 1.0e-6
+        }
+    }
+}
+
+test "a smooth normal cannot send light through the wrong side of a trilinear surface" {
+    // density = xy + 2yz + 3zx + 4xyz in a unit cell.
+    let f = deluge.Field { nx:2,ny:2,nz:2,plane:4,x0:0.0,y0:0.0,z0:0.0,dx:1.0,iso:0.75,
+        density:[0.0,0.0,0.0,1.0,0.0,3.0,2.0,10.0],support:[] }
+    let g = level_normal(f,0,v3(0.25,0.5,0.75))
+    let exact = v3(-4.25,-2.5,-2.25).unit()
+    assert g.sub(exact).dot(g.sub(exact)) < 1.0e-12
+    let state = 723u64
+    let incoming = v3(0.0,0.0,-1.0)
+    let up = incoming.scale(-1.0)
+    for normal in [v3(0.9,0.0,0.1).unit(),incoming,ZERO] {
+        let hit = Crossing { t:1.0,normal,geometric:up,entering:true }
+        for eta in [0.667f32,1.0,1.5] {
+            let event = scatter_interface(hit,incoming,eta,0.0,mut state)
+            assert event.mirror.z > 0.9999 && event.through.z < -0.9999
+        }
+    }
+    assert state == 723
+}
+
+test "smoothed mesh normals preserve both faces of a glass interface" {
+    let mesh = deluge.Mesh {
+        positions:[0.0,0.0,0.0, 1.0,0.0,0.0, 0.0,1.0,0.0],
+        normals:[0.95,0.0,0.1, 0.95,0.0,0.1, 0.95,0.0,0.1],
+        indices:[0,1,2]
+    }
+    let pane = TriMesh.from_mesh(mesh,ONE)
+    pane.transmission = 1.0
+    let scene = test_scene()
+    scene.meshes.push(move pane)
+    let state = 72u64
+    for z in [-1.0f32,1.0] {
+        let r = ray(v3(0.25,0.25,z),v3(0.0,0.0,-z))
+        let (bg,face) = background_hit(scene,r,true,SolidColour {})
+        assert bg.id > 0 && bg.normal.x > 0.9 && face.z == 1.0
+        let hit = Crossing { t:bg.t,normal:bg.normal,geometric:face,entering:z > 0.0 }
+        let eta = if z > 0.0 { 1.0f32/1.5 } else { 1.5f32 }
+        let event = scatter_interface(hit,r.direction,eta,0.0,mut state)
+        assert !event.total && event.mirror.z*z > 0.999 && event.through.z*z < -0.999
+        assert std.f32.abs(event.spec-0.04) < 1.0e-6
+    }
+}
+
+test "Fresnel stays finite at normal incidence across extreme index ratios" {
+    let d = v3(0.0,0.0,-1.0)
+    for ratio in [0.0f32,1.0e-26,1.0e26,1.0e38] {
+        let (reflect,ct) = fresnel(1.0,ratio)
+        assert reflect == 1.0 && ct == 1.0
+        let event = scatter_facet(d,d.scale(-1.0),ratio)
+        assert event.total && event.mirror.z == 1.0 && event.through.z == 0.0
+    }
+}
+
+test "a default geometric normal preserves earlier crossing literals" {
+    let c = Crossing { t:1.0,normal:ONE,entering:true }
+    assert c.geometric.max() == 0.0
+}

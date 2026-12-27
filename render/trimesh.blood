@@ -158,14 +158,20 @@ priv fn face_normal(pos: [f32], a: u64, b: u64, c: u64) -> V3 {
 }
 
 /// Zero-allocation BVH ray-triangle traversal with smooth normal shading.
-@overflow(wrap)
 pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
+    let (hit,_) = mesh_hit(tm,r,limit)
+    hit
+}
+
+@overflow(wrap)
+priv fn mesh_hit(tm: TriMesh,r: Ray,limit: f32) -> (Background,V3) {
     let result = Background { t: limit }
-    if tm.nodes.is_empty() { return result }
+    if tm.nodes.is_empty() { return (result,ZERO) }
     let stack: [u32; 64] = [0u32; 64]
     let sp = 1u64
     let best_t = limit
     let best_n = ZERO
+    let geometric = ZERO
     let best_id = 0u64
     let sr = shear_ray(r)
     let pos = tm.positions.view_of()
@@ -197,7 +203,8 @@ pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
                 if !nearer(dist,ti+1,best_t,best_id) { continue }
                 best_t = dist
                 best_id = ti+1
-                best_n = face_normal(pos,i0,i1,i2)
+                geometric = face_normal(pos,i0,i1,i2)
+                best_n = geometric
                 if norm.len() == pos.len() {
                     let w = (e0/det).to_f32()
                     let u = (e1/det).to_f32()
@@ -236,8 +243,8 @@ pub fn TriMesh.closest(tm: TriMesh, r: Ray, limit: f32) -> Background {
             }
         }
     }
-    if best_id == 0 { return result }
+    if best_id == 0 { return (result,ZERO) }
     let diffuse = tm.ambient + 0.82 * saturate(best_n.dot(tm.key))
     let c = if tm.transmission > 0.0 { tm.color } else { tm.color.scale(diffuse) }
-    Background { t: best_t, id: 1, color: c, albedo: tm.color, reflectivity: tm.reflection, transmission: tm.transmission, ior: tm.ior, normal: best_n }
+    (Background { t: best_t, id: 1, color: c, albedo: tm.color, reflectivity: tm.reflection, transmission: tm.transmission, ior: tm.ior, normal: best_n },geometric)
 }

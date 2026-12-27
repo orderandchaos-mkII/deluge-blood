@@ -227,9 +227,9 @@ pub fn View.expose_packet_serial(viewer: View, settings: Exposure) -> Vec<f32> {
                 let hits = viewer.volume.intersect4(r4, [eps, eps, eps, eps], bts)
                 for k in 0..4u64 {
                     let (px, py) = coords[k]
-                    let bg = shade_background(viewer.scene,rays[k],true,SolidColour {},ids[k],bts[k])
+                    let (bg,geometric) = shade_background(viewer.scene,rays[k],true,SolidColour {},ids[k],bts[k])
                     let st = states[k]
-                    let first = FirstHit { background:bg,liquid:hits[k] }
+                    let first = FirstHit { background:bg,geometric,liquid:hits[k] }
                     let rgb = trace_path(viewer,rays[k],.None,fi,mut st,SolidColour {},.Some(first))
                     let o = 3 * (py * w + px)
                     out[o] = rgb.x * settings.gain
