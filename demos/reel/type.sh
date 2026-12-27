@@ -37,7 +37,7 @@ note() {
 
 note tension 01 'SURFACE TENSION' 'Surface tension pulls the thin rim into beads.'
 note rigid 02 'BUOYANCY' 'Uneven water pressure lifts and turns the crate.'
-note rheology 03 'VISCOSITY' 'Red thins under shear. Amber has a yield stress.'
+note rheology 03 'VISCOSITY' 'Red thins under shear. Amber mimics a yield stress.'
 note multiphase 04 'TWO LIQUIDS' 'The blue liquid is nearly twice as dense as the gold.'
 note whitewater 05 'WHITEWATER' 'Spray forms foam at the surface and bubbles below.'
 note caustics 06 'CAUSTICS' 'Ripples bend light and focus it onto the tiles.'
