@@ -1,0 +1,31 @@
+// Compare the hydrostatic head at the top pressure layer across a
+// level, half-full tank. The exact surface is at the top face. Plain
+// projection places the zero-pressure node half a cell farther up.
+namespace waves
+
+priv fn hydrostatics() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("cells,ghost,step,centre_ratio,edge_ratio,corner_ratio,rms_residual,peak_speed_m_s\n")?
+    for n in [8u64,16,32] {
+        let h = 1.0/n.to_f32()
+        let grid = deluge.Grid.new(1.0,1.0,1.0,h)
+        for ghost in [true,false] {
+            let s = deluge.Solver.new(grid,n*n*n*4,deluge.Options {
+                transfer:.Apic,advection:.Midpoint,ghost_surface:ghost,
+                preconditioner:.Multigrid, relative_tolerance:1.0e-6,absolute_tolerance:1.0e-9,max_iterations:160
+            })
+            s.seed { _,_,z => if z < 0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+            let dt = 0.005f32
+            let expected = 0.5*9.81*dt
+            for k in 1..=32u64 {
+                s.step(dt)
+                if k == 1 || k == 32 {
+                    let z = 0.5-0.5*h
+                    let centre = s.pressure[grid.cell(0.0,0.5,z)]/expected
+                    let edge = s.pressure[grid.cell(0.0,0.5*h,z)]/expected
+                    let corner = s.pressure[grid.cell(-0.5+0.5*h,0.5*h,z)]/expected
+                    std.sys.Stdio.write_out("$n,$ghost,$k,$centre,$edge,$corner,${s.stats.final_rms},${s.speed()}\n")?
+                }
+            }
+        }
+    }
+}

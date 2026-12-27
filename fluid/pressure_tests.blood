@@ -382,3 +382,70 @@ test "binomial filtering mirrors repeatedly in channels one to five cells wide" 
         }
     }
 }
+
+// Pressure is scaled by the density of the first phase. Exchanging
+// the registration order must change the stored pressure scale while
+// leaving the force and the physical column head unchanged.
+test "two hydrostatic layers recover the right head regardless of reference density" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let dt = 0.002f32
+    for invert in [false,true] {
+        let s = Solver.new(g,0,Options { ghost_surface:true,transfer:.Apic,
+            surface_tension:0.0000728,advection:.Midpoint,absolute_tolerance:1.0e-8,
+            relative_tolerance:1.0e-6,max_iterations:240 })
+        let rho = if invert { 450.0f32 } else { 1200.0f32 }
+        let first = s.add_phase(Phase { density:rho })
+        let second = s.add_phase(Phase { density:1650.0-rho })
+        let heavy = if invert { second } else { first }
+        let light = if invert { first } else { second }
+        s.seed_phase(heavy) { _,_,z => if z < 0.25 { .Some([0.0,0.0,0.0]) } else { .None } }
+        s.seed_phase(light) { _,_,z => if z >= 0.25 && z < 0.625 { .Some([0.0,0.0,0.0]) } else { .None } }
+        for _ in 0..6u64 {
+            s.step(dt)
+            assert s.wet == 2560 && s.stats.sealed_regions == 0 && s.stats.final_rms < 0.000001
+            for i in s.pressure_cells() {
+                let (_,_,z) = g.center(i.to_u64())
+                let a = std.num.max(0.0f32,0.25-z)
+                let b = 0.625-z-a
+                let head = (1200.0*a+450.0*b)*9.81
+                let actual = s.pressure[i.to_u64()]*g.h*rho/dt
+                assert std.f32.abs(actual-head) < 0.025
+                assert std.f32.abs(mac_divergence(s,i.to_u64())) < 0.000002
+            }
+            assert s.speed() < 0.000002
+        }
+    }
+}
+
+test "cell-centred volume scatter preserves weighted markers at corners and concave obstacles" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { ghost_surface:true,gravity:0.0 })
+    let c = Vec.filled<f32>(g.size,-100.0)
+    let centre = g.cell(0.0625,0.5625,0.5625)
+    // Each individual marker may scatter to eight cell centres.
+    // At an internal obstacle the edge and corner paths can be blocked
+    // independently of a direct neighbour.
+    for corner in 0..8u64 {
+        let x = if corner%2 == 0 { -0.499f32 } else { 0.499f32 }
+        let y = if (corner/2)%2 == 0 { 0.001f32 } else { 0.999f32 }
+        let z = if corner < 4 { 0.001f32 } else { 0.999f32 }
+        s.add(x,y,z,0.0,0.0,0.0)
+    }
+    s.add(0.119,0.621,0.624,0.0,0.0,0.0)
+    for j in 0..9u64 { s.particle_weights.push((j+1).to_f32()*0.25) }
+    let m = Vec.filled<u8>(g.size,0)
+    std.slice.copy_from(mut m,s.solid)
+    for bits in 0..128u64 {
+        for j in 1..8u64 {
+            let i = centre+j%2+g.nx*((j/2)%2)+g.slab*(j/4)
+            m[i] = ((bits >> (j-1)) & 1).to_u8()
+        }
+        deposit_indicator(mut c,s.particles,s.particle_weights,m,g)
+        let total = 0.0f64
+        for i in 0..c.len() {
+            assert c[i] >= 0.0 && (m[i] == 0 || c[i] == 0.0)
+            total += c[i].to_f64()
+        }
+        assert std.f64.abs(total-45.0/32.0) < 0.0000001
+    }
+}

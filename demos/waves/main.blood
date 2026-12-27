@@ -1,0 +1,158 @@
+// Standing waves in a 1 cm channel. Follow the fundamental Fourier
+// coefficient of the marker distribution, independently of the pressure
+// stencil and any surface reconstruction. See docs/AUDIT.md.
+namespace waves
+
+priv const L: f32 = 0.01
+priv const SIGMA: f32 = 0.0000728  // gamma/rho in m^3/s^2
+
+priv fn frequency(gravity: f32, tension: f32) -> f32 {
+    let k = std.f32.PI/L
+    let kd = k*(0.5*L)
+    let e = std.f32.exp(2.0*kd)
+    std.f32.sqrt((gravity*k+tension*k*k*k)*((e-1.0)/(e+1.0)))
+}
+
+// For uniform markers, mean(cos(ky)) = A/(2D) when the free surface
+// is D + A cos(ky). Here 2D = L. Subtract the initial sampling bias.
+priv fn harmonic(s: deluge.Solver) -> f64 {
+    let k = std.f32.PI/L
+    let markers = s.particles.view_of()
+    let total = 0.0f64
+    for y in markers.y { total += std.f32.cos(k*y).to_f64() }
+    total/markers.y.len().to_f64()
+}
+
+priv struct Trace {
+    time: f64 = 0.0
+    value: f64 = 0.0
+    crossings: u64 = 0
+    times: [f64;3] = [0.0;3]
+    peaks: [f64;3] = [0.0;3]
+    error: f64 = 0.0
+}
+
+// Time is in theoretical periods and amplitude is in units of the
+// initial velocity amplitude divided by omega. Measure one period
+// between two downward crossings, removing the startup phase error.
+priv fn record(mut r: Trace, t: f64, v: f64) {
+    assert r.crossings < 3 && t > r.time && std.f64.is_finite(v)
+    let i = r.crossings
+    let norm = if i%2 == 0 { v } else { -v }
+    r.peaks[i] = std.num.max(norm,r.peaks[i])
+    if norm <= 0.0 && r.peaks[i] > 0.02 {
+        r.times[i] = t-v/(v-r.value)*(t-r.time)
+        r.crossings += 1
+        // A sample beyond the crossing belongs to the next lobe.
+        if r.crossings < 3 { r.peaks[r.crossings] = -norm }
+    }
+    if r.time < 1.0 {
+        // Integrate the squared piecewise-linear residual exactly.
+        // Interpolate at t = 1 if the final sample overshoots.
+        let stop = std.num.min(t,1.0f64)
+        let dt = stop-r.time
+        let end = r.value+(v-r.value)*(dt/(t-r.time))
+        let d0 = r.value-std.f64.sin(2.0*std.f64.PI*r.time)
+        let d1 = end-std.f64.sin(2.0*std.f64.PI*stop)
+        r.error += dt*(d0*d0+d0*d1+d1*d1)/3.0
+    }
+    r.time = t
+    r.value = v
+}
+
+priv fn standing(n: u64, kind: u64, amplitude: f32, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = L/n.to_f32()
+    let k = std.f32.PI/L
+    let g = deluge.Grid.new(4.0*h,L,L,h)
+    let gravity = if kind == 1 { 0.0f32 } else { 9.81f32 }
+    let tension = if kind == 0 { 0.0f32 } else { SIGMA }
+    let a = L*amplitude
+    let depth = L*0.5
+    let kd = k*depth
+    let omega = frequency(gravity,tension)
+    let period = 2.0*std.f64.PI/omega.to_f64()
+    let base = a*omega/(std.f32.exp(kd)-std.f32.exp(-kd))
+    let s = deluge.Solver.new(g,n*n*16,deluge.Options {
+        transfer:.Apic,advection:.Midpoint,gravity,surface_tension:tension,
+        preconditioner:.Multigrid,ghost_surface:true,relative_tolerance:1.0e-5,
+        absolute_tolerance:1.0e-9,max_iterations:160
+    })
+    // Start at the equilibrium crossing. The potential is proportional
+    // to cos(ky) cosh(kz), with zero normal flow through all five walls.
+    s.seed { _,y,z =>
+        if z < depth {
+            let hi = std.f32.exp(k*z)
+            let lo = 1.0/hi
+            let (si,co) = std.f32.sin_cos(k*y)
+            .Some([0.0,-base*si*(hi+lo),base*co*(hi-lo)])
+        } else { .None }
+    }
+    let n0 = s.particles.len()
+    assert n0 == n*n*16
+    let start = harmonic(s)
+    let r = Trace {}
+    let maxvel = 0.0f32
+    while s.time < period*2.5 && r.crossings < 3 {
+        let dt = std.num.min((period/192.0).to_f32(),0.5*s.step_bound(s.speed(),0.75))
+        s.step(dt)
+        assert s.particles.len() == n0 && s.tick < 100000
+        record(mut r,s.time/period,(harmonic(s)-start)/amplitude.to_f64())
+        maxvel = std.num.max(maxvel,s.speed()/(omega*a))
+    }
+    let ts = r.times
+    let peaks = r.peaks
+    assert r.time >= 1.0 && r.crossings == 3 && ts[0] > 0.0 && ts[0] < ts[1] && ts[1] < ts[2]
+    let ratio = ts[2]-ts[0]
+    let rms = std.f64.sqrt(r.error)
+    if check {
+        assert std.f64.abs(ratio-1.0) < 0.06 && rms < 0.15
+        for peak in peaks { assert peak > 0.8 && peak < 1.2 }
+        assert maxvel < 2.5
+        return
+    }
+    let mode = if kind == 0 { "gravity" } else if kind == 1 { "capillary" } else { "combined" }
+    std.sys.Stdio.write_out("$n,$mode,$amplitude,$period,${s.tick},${ts[0]},${ts[1]},${ts[2]},$ratio,${peaks[0]},${peaks[1]},${peaks[2]},$maxvel,$rms\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
+    let args = std.os.args()
+    if args.len() > 1 { fail std.Malformed { at:1 } }
+    if !args.is_empty() && args[0] == "pool" { hydrostatics()?; return }
+    if !args.is_empty() && args[0] == "verify" {
+        for kind in [0u64,1,2] { standing(24,kind,0.02,true)? }
+        std.sys.Stdio.write_out("Passed gravity, capillary and combined standing waves.\n")?
+        return
+    }
+    let n = if args.is_empty() { 24u64 } else { std.num.parse_u64(args[0])? }
+    if n != 8 && n != 12 && n != 16 && n != 24 && n != 32 && n != 48 && n != 64 {
+        fail std.Malformed { at:0 }
+    }
+    std.sys.Stdio.write_out("cells,mode,A_over_L,reference_seconds,steps,first,second,third,period_ratio,peak1,peak2,peak3,max_speed_ratio,rms_first_period\n")?
+    for amplitude in [0.005f32,0.02] {
+        for kind in [0u64,1,2] { standing(n,kind,amplitude,false)? }
+    }
+}
+
+test "the channel frequencies agree with the finite-depth dispersion relation" {
+    for kind in 0..3u64 {
+        let gravity = if kind == 1 { 0.0f32 } else { 9.81f32 }
+        let tension = if kind == 0 { 0.0f32 } else { SIGMA }
+        let period = 2.0*std.f64.PI/frequency(gravity,tension).to_f64()
+        let expected = [0.1181815523f64,0.1380920356,0.0897889079]
+        assert std.f64.abs(period-expected[kind]) < 1.0e-7
+    }
+}
+
+test "wave measurements interpolate zeros and integrate only one period" {
+    let r = Trace {}
+    // Linear ramps with sparsely sampled peaks. At t = 1 the
+    // residual is -1. Integrals on [0,0.5] and [0.5,1] are 1/6 each.
+    record(mut r,0.5,1.0)
+    record(mut r,1.25,-2.0)
+    record(mut r,1.625,1.0)
+    record(mut r,1.75,0.0)
+    assert r.crossings == 3
+    assert r.times[0] == 0.75 && r.times[1] == 1.5 && r.times[2] == 1.75
+    assert std.f64.abs(r.error-1.0/3.0) < 1.0e-12
+    assert r.peaks[0] == 1.0 && r.peaks[1] == 2.0 && r.peaks[2] == 1.0
+}
