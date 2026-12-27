@@ -1,0 +1,38 @@
+namespace optics
+
+// Adjacent shifts can individually be uniform yet always differ by the
+// same amount modulo one. The visible result is a repeating diagonal comb.
+priv fn peak_bin(seed: u64,offset: u64) -> u64 {
+    let bins = Vec.filled<u64>(32,0)
+    for i in 0..8192u64 {
+        let left = sample_stream(seed,i)
+        let right = sample_stream(seed,i+offset)
+        let dx = random(mut left)-random(mut right)
+        let bin = ((dx-std.f32.floor(dx))*32.0).to_u64()%32
+        bins[bin] += 1
+    }
+    let largest = 0u64
+    for k in bins { largest = std.num.max(largest,k) }
+    largest
+}
+
+test "neighbouring sample shifts avoid a constant difference across a row or column" {
+    for step in [1u64,320,1920] {
+        assert peak_bin(237,step) < 384
+    }
+}
+
+test "all 64 seed bits contribute to nonzero sample streams" {
+    for seed in [0u64,2147483646,0xffffffffffffffffu64,0x8000000000000000u64] {
+        let state = sample_stream(seed,0)
+        assert state > 0 && state < 2147483647
+        assert sample_stream(seed,0) == state && sample_stream(seed,1) != state
+        if seed != 0 { assert state != sample_stream(0,0) }
+    }
+}
+
+test "the largest Park-Miller states stay inside the optical sample interval" {
+    let state = 247665088u64
+    let u = random(mut state)
+    assert state == 2147483646 && u < 1.0 && u > 0.9999998
+}

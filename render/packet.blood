@@ -211,8 +211,7 @@ pub fn View.expose_packet_serial(viewer: View, settings: Exposure) -> Vec<f32> {
                 for k in 0..4u64 {
                     let (px, py) = coords[k]
                     let idx = py * w + px
-                    let st = deluge.advance(1 + settings.seed + 1097 * idx + 37 * idx % 189761)
-                    st = deluge.advance(deluge.advance(st))
+                    let st = sample_stream(settings.seed,idx)
                     let jx = random(mut st)
                     let jy = random(mut st)
                     let rx = std.f32.fract(jx) - 0.5

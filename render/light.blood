@@ -91,7 +91,9 @@ pub fn fresnel(cos_i: f32,eta: f32) -> (f32,f32) {
 @inline(always)
 pub fn random(mut state: u64) -> f32 {
     state = deluge.advance(state)
-    deluge.uniform(state)
+    // The largest states round up to 1 in single precision. A stratum
+    // and a shutter interval both require the upper endpoint excluded.
+    std.num.min(deluge.uniform(state),0.99999994f32)
 }
 
 // Sample a GGX micro-normal in a tangent frame. Reject normals pointing

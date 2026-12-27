@@ -160,7 +160,7 @@ priv fn trace_photon<T: PhotonPath>(scene: T,vol: Volume, liquid: Liquid, pigmen
     let count = if index < split { columns+1 } else { columns }
     let col = if index < split { index%count } else { (index-split)%count }
     let start = index-col
-    let st = deluge.advance(1+(opt.seed+index*4099)%2147483646)
+    let st = sample_stream(opt.seed,index)
     let u = (col.to_f32()+random(mut st))/count.to_f32()-0.5
     let v = (start.to_f32()+random(mut st)*count.to_f32())/opt.photons.to_f32()-0.5
     let origin = frame.center.mad(frame.u,u).mad(frame.v,v).mad(frame.direction,-frame.distance)

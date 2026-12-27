@@ -53,6 +53,17 @@ pub struct Exposure {
     pub min_samples: u64 = 8
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn sample_stream(seed: u64,i: u64) -> u64 {
+    // SplitMix64 permutes the index before starting each Park-Miller
+    // sequence. Linear offsets would correlate the jitter of adjacent rays.
+    let z = seed+0x9e3779b97f4a7c15u64*(i+1)
+    z = (z ^ (z >> 30))*0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27))*0x94d049bb133111ebu64
+    1+(z ^ (z >> 31))%2147483646
+}
+
 @derive(Copy)
 priv struct TileRect {
     x0: u64
@@ -78,8 +89,7 @@ priv fn sample_pixel<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex,
     let x = px.to_f32()
     let y = py.to_f32()
     let pixel_size = settings.pixel_filter
-    let state = deluge.advance(1+settings.seed+1097*i+37*i%189761)
-    state = deluge.advance(deluge.advance(state))
+    let state = sample_stream(settings.seed,i)
     let jx = random(mut state)
     let jy = random(mut state)
     let sum = ZERO
