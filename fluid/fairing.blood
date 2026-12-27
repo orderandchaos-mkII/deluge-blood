@@ -1,0 +1,183 @@
+// Constrained mean-curvature flow on the reconstructed density field.
+// This is a rendering option only. The solver state and particle support
+// stay fixed. Use the same field for the ray tracer and exported mesh.
+namespace deluge
+
+// For density d and unit gradient n, trace(H) - n^T H n is the trace
+// of the Hessian projected into the tangent plane. A flat layer is
+// stationary even where its density falls off steeply across the normal.
+@inline(always)
+@overflow(wrap)
+priv fn smooth_density(d: [f32],i: u64,y: u64,z: u64,original: f32,iso: f32) -> f32 {
+    let c = d[i]
+    let x1 = d[i+1]
+    let x0 = d[i-1]
+    let y1 = d[i+y]
+    let y0 = d[i-y]
+    let z1 = d[i+z]
+    let z0 = d[i-z]
+    let dx = x1-x0
+    let dy = y1-y0
+    let dz = z1-z0
+    let norm = dx*dx+dy*dy+dz*dz
+    if !(norm > 0.00001*iso*iso && std.f32.is_finite(norm)) { return c }
+    let xx = x1+x0-2.0*c
+    let yy = y1+y0-2.0*c
+    let zz = z1+z0-2.0*c
+    let xy = d[i+y+1]-d[i+y-1]-d[i-y+1]+d[i-y-1]
+    let xz = d[i+z+1]-d[i+z-1]-d[i-z+1]+d[i-z-1]
+    let yz = d[i+z+y]-d[i+z-y]-d[i-z+y]+d[i-z-y]
+    let normal = dx*dx*xx+dy*dy*yy+dz*dz*zz+0.5*(dx*dy*xy+dx*dz*xz+dy*dz*yz)
+    let flow = xx+yy+zz-normal/norm
+    // A sub-CFL explicit step. Anchor all iterations to the unfiltered
+    // field so dense cores cannot disappear and empty gaps stay open.
+    if !std.f32.is_finite(flow) { return c }
+    let limit = 0.45*iso
+    cap(c+0.125*flow,std.num.max(0.0f32,original-limit),original+limit)
+}
+
+@overflow(wrap)
+priv fn smooth_band(src: [f32],ref: [f32],nx: u64,slab: u64,iso: f32,base: u64,mut dst: [f32]) {
+    for j in 0..dst.len() {
+        let i = base+j
+        let orig = ref[i]
+        if orig == 0.0 || i < slab || i+slab >= ref.len() ||
+           i%nx == 0 || i%nx+1 == nx || i%slab < nx || i%slab+nx >= slab {
+            dst[j] = orig
+        } else {
+            dst[j] = smooth_density(src,i,nx,slab,orig,iso)
+        }
+    }
+}
+
+priv fn smooth_parallel(src: [f32],ref: [f32],nx: u64,slab: u64,iso: f32,mut dst: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut dst,32768) { i,mut band =>
+        smooth_band(src,ref,nx,slab,iso,32768*i,mut band)
+    }
+}
+
+priv fn fair_surface(mut ws: SurfaceWorkspace,mut f: Field,passes: u64) {
+    if passes == 0 { return }
+    ensure_f32(mut ws.filter_a,f.density.len())
+    ensure_f32(mut ws.filter_b,f.density.len())
+    smooth_band(f.density,f.density,f.nx,f.plane,f.iso,0,mut ws.filter_a)
+    for _ in 1..passes {
+        smooth_band(ws.filter_a,f.density,f.nx,f.plane,f.iso,0,mut ws.filter_b)
+        std.mem.swap(mut ws.filter_a,mut ws.filter_b)
+    }
+    finish_fairing(mut f,mut ws.filter_a)
+}
+
+priv fn fair_surface_parallel(mut ws: SurfaceWorkspace,mut f: Field,passes: u64) needs { std.tasks.Tasks } {
+    if passes == 0 { return }
+    ensure_f32(mut ws.filter_a,f.density.len())
+    ensure_f32(mut ws.filter_b,f.density.len())
+    smooth_parallel(f.density,f.density,f.nx,f.plane,f.iso,mut ws.filter_a)
+    for _ in 1..passes {
+        smooth_parallel(ws.filter_a,f.density,f.nx,f.plane,f.iso,mut ws.filter_b)
+        std.mem.swap(mut ws.filter_a,mut ws.filter_b)
+    }
+    finish_fairing(mut f,mut ws.filter_a)
+}
+
+// Fraction of one linear tetrahedron at or above the level. A single
+// corner cuts off a similar tetrahedron. For a two/two split the wedge
+// is the union of three tetrahedra with nonnegative volume fractions.
+@inline(always)
+priv fn clipped_tet(v0: f32,v1: f32,v2: f32,v3: f32) -> f32 {
+    let high = std.num.max(v0,v1)
+    let low = std.num.min(v0,v1)
+    let other_high = std.num.max(v2,v3)
+    let other_low = std.num.min(v2,v3)
+    let a = std.num.max(high,other_high)
+    let d = std.num.min(low,other_low)
+    if d >= 0.0 { return 1.0 }
+    if a < 0.0 { return 0.0 }
+    let u = std.num.min(high,other_high)
+    let v = std.num.max(low,other_low)
+    let b = std.num.max(u,v)
+    let c = std.num.min(u,v)
+    if b < 0.0 { return (a/(a-b))*(a/(a-c))*(a/(a-d)) }
+    if c >= 0.0 { return 1.0-(d/(d-a))*(d/(d-b))*(d/(d-c)) }
+    let ac = a/(a-c)
+    let ad = a/(a-d)
+    let bc = b/(b-c)
+    let bd = b/(b-d)
+    ac*ad + ac*(1.0-ad)*bd + (1.0-ac)*bc*bd
+}
+
+// Use the exact tetrahedral decomposition from extract_mesh. Accumulate
+// in double precision to retain small cut cells in large domains.
+@overflow(wrap)
+priv fn cut_volume(d: [f32],nx: u64,slab: u64,iso: f32) -> f64 {
+    let total = 0.0f64
+    let full = 0u64
+    for k in 0..d.len()/slab-1 {
+        for j in 0..slab/nx-1 {
+            let row = k*slab+j*nx
+            for q in row..row+nx-1 {
+                let a = d[q]-iso
+                let b = d[q+1]-iso
+                let c = d[q+nx]-iso
+                let e = d[q+nx+1]-iso
+                let f = d[q+slab]-iso
+                let g = d[q+slab+1]-iso
+                let h = d[q+slab+nx]-iso
+                let i = d[q+slab+nx+1]-iso
+                if a < 0.0 && b < 0.0 && c < 0.0 && e < 0.0 && f < 0.0 && g < 0.0 && h < 0.0 && i < 0.0 { continue }
+                if a >= 0.0 && b >= 0.0 && c >= 0.0 && e >= 0.0 && f >= 0.0 && g >= 0.0 && h >= 0.0 && i >= 0.0 {
+                    full += 1
+                    continue
+                }
+                let values = [a,b,c,e,f,g,h,i]
+                for tet in TETS {
+                    total += clipped_tet(values[tet[0]],values[tet[1]],values[tet[2]],values[tet[3]]).to_f64()
+                }
+            }
+        }
+    }
+    full.to_f64()+total/6.0
+}
+
+/// Volume in cubic metres of the piecewise linear tetrahedral model
+/// within the lattice. Matches a closed extract_mesh result without
+/// allocating vertices or triangles. The ray tracer uses trilinear cells.
+pub fn Field.mesh_volume(f: Field) -> f64 {
+    if f.nx < 2 || f.ny < 2 || f.nz < 2 { return 0.0 }
+    assert f.plane == f.nx*f.ny && f.density.len() == f.plane*f.nz
+    let h = f.dx.to_f64()
+    cut_volume(f.density,f.nx,f.plane,f.iso)*h*h*h
+}
+
+// The update is bounded by 0.45 times the original level. Therefore
+// [0.54,1.46]*iso brackets the original enclosed volume. Safeguarded
+// secant iteration usually takes 3–5 evaluations. Keep the original
+// field for a discontinuous plateau that cannot attain this volume.
+priv fn finish_fairing(mut f: Field,mut filtered: Vec<f32>) {
+    let target = cut_volume(f.density,f.nx,f.plane,f.iso)
+    if target == 0.0 || !std.f32.is_finite(f.iso*1.46) { return }
+    let lo = f.iso*0.54
+    let hi = f.iso*1.46
+    let level = f.iso
+    let last = level
+    let prev = 0.0f64
+    for step in 0..24u64 {
+        let err = cut_volume(filtered,f.nx,f.plane,level)-target
+        if std.f64.abs(err) <= 0.000005*target {
+            std.mem.swap(mut f.density,mut filtered)
+            f.iso = level
+            return
+        }
+        if err > 0.0 { lo = level } else { hi = level }
+        let next = (lo+hi)*0.5
+        if step == 0 {
+            next = level * (if err > 0.0 { 1.02f32 } else { 0.98f32 })
+        } else if err != prev {
+            let estimate = level - (err/(err-prev)).to_f32()*(level-last)
+            if estimate > lo && estimate < hi { next = estimate }
+        }
+        last = level
+        prev = err
+        level = next
+    }
+}

@@ -199,11 +199,11 @@ priv fn blur_variance_3x3(var_in: [f32], width: u64, height: u64) -> Vec<f32> {
 @overflow(wrap)
 priv fn atrous_svgf_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32], depth: [f32],
                          var_in: [f32], mut var_out: [f32], width: u64, height: u64,
-                         step: i64, sigma_color: f32, sigma_n: f32, inv_sd2: f32) {
+                         step: i64, sigma_color: f32, sigma_n: f32, inv_sd2: f32,
+                         smooth_v: [f32],first_y: u64) {
     let wi = width.to_i64()
     let hi = height.to_i64()
-    let smooth_v = blur_variance_3x3(var_in, width, height)
-    for y in 0..height {
+    for y in first_y..first_y+var_out.len()/width {
         let yi = y.to_i64()
         let row = y * width
         for x in 0..width {
@@ -248,13 +248,15 @@ priv fn atrous_svgf_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32
                     sw += w
                 }
             }
+            let local = idx-first_y*width
+            let at = 3*local
             if sw > 1.0e-12 {
                 let inv_w = 1.0 / sw
-                dst[p] = sr * inv_w; dst[p + 1] = sg * inv_w; dst[p + 2] = sb * inv_w
-                var_out[idx] = sv * inv_w * inv_w
+                dst[at] = sr * inv_w; dst[at + 1] = sg * inv_w; dst[at + 2] = sb * inv_w
+                var_out[local] = sv * inv_w * inv_w
             } else {
-                dst[p] = cr; dst[p + 1] = cg; dst[p + 2] = cb
-                var_out[idx] = var_in[idx]
+                dst[at] = cr; dst[at + 1] = cg; dst[at + 2] = cb
+                var_out[local] = var_in[idx]
             }
         }
     }
@@ -325,11 +327,65 @@ pub fn denoise_atrous_svgf(aovs: AovBuffers, passes: u64, sigma_color: f32, sigm
     let inv_sd2 = 1.0 / std.num.max(1.0e-6f32, sigma_depth * sigma_depth)
     for pass in 0..levels {
         if pass % 2 == 0 {
-            atrous_svgf_pass(a, mut b, aovs.albedo, aovs.normal, aovs.depth, va, mut vb, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2)
+            let smooth = blur_variance_3x3(va,aovs.width,aovs.height)
+            atrous_svgf_pass(a, mut b, aovs.albedo, aovs.normal, aovs.depth, va, mut vb, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2,smooth,0)
         } else {
-            atrous_svgf_pass(b, mut a, aovs.albedo, aovs.normal, aovs.depth, vb, mut va, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2)
+            let smooth = blur_variance_3x3(vb,aovs.width,aovs.height)
+            atrous_svgf_pass(b, mut a, aovs.albedo, aovs.normal, aovs.depth, vb, mut va, aovs.width, aovs.height, step, sigma_color, sig_n, inv_sd2,smooth,0)
         }
         step *= 2
     }
     if levels % 2 == 1 { b } else { a }
+}
+
+// Each band reads the full previous level, including the halo across
+// its boundaries. Every pixel uses the scalar tap order at every level.
+priv fn wavelet_bands(a: AovBuffers,src: [f32],mut dst: [f32],variance: [f32],mut next: [f32],
+                      step: i64,color: f32,normal: f32,inv_depth: f32) needs { std.tasks.Tasks } {
+    let smooth = blur_variance_3x3(variance,a.width,a.height)
+    let bands = Vec.new<u64>()
+    let y = 0u64
+    while y < a.height { bands.push(y); y += 16 }
+    let results = std.tasks.par_map_dynamic(bands,1) { start =>
+        let n = a.width*std.num.min(16u64,a.height-start)
+        let rgb = Vec.filled<f32>(3*n,0.0)
+        let v = Vec.filled<f32>(n,0.0)
+        atrous_svgf_pass(src,mut rgb,a.albedo,a.normal,a.depth,variance,mut v,a.width,a.height,
+                         step,color,normal,inv_depth,smooth,start)
+        (rgb,v)
+    }
+    for k in 0..bands.len() {
+        let begin = bands[k]*a.width
+        let end = begin+results[k].1.len()
+        std.slice.copy_from(mut dst[3*begin..3*end],results[k].0)
+        std.slice.copy_from(mut next[begin..end],results[k].1)
+    }
+}
+
+/// Pooled spatial variance-guided filter, with identical accumulation order.
+pub fn denoise_atrous_svgf_parallel(aovs: AovBuffers,passes: u64,sigma_color: f32,sigma_normal: f32,
+                                    sigma_depth: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = aovs.width*aovs.height
+    if n < 4096 || aovs.width < 3 || aovs.height < 3 || std.tasks.Tasks.width() < 2 ||
+        aovs.variance.len() != n || sigma_color <= 0.0 || passes == 0 {
+        return denoise_atrous_svgf(aovs,passes,sigma_color,sigma_normal,sigma_depth)
+    }
+    assert aovs.beauty.len() == 3*n && aovs.albedo.len() == 3*n && aovs.normal.len() == 3*n && aovs.depth.len() == n
+    let a = aovs.beauty.clone()
+    let b = Vec.filled<f32>(3*n,0.0)
+    let va = estimate_variance(aovs,sigma_depth)
+    let vb = Vec.filled<f32>(n,0.0)
+    let levels = std.num.min(passes,32u64)
+    let normal = std.num.max(1.0f32,sigma_normal)
+    let inv_depth = 1.0/std.num.max(1.0e-6f32,sigma_depth*sigma_depth)
+    let step = 1i64
+    for pass in 0..levels {
+        if pass%2 == 0 {
+            wavelet_bands(aovs,a,mut b,va,mut vb,step,sigma_color,normal,inv_depth)
+        } else {
+            wavelet_bands(aovs,b,mut a,vb,mut va,step,sigma_color,normal,inv_depth)
+        }
+        step *= 2
+    }
+    if levels%2 == 1 { b } else { a }
 }

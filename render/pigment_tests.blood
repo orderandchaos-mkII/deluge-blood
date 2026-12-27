@@ -1,0 +1,84 @@
+namespace optics
+
+priv fn close_pigment(a: V3,b: V3) -> bool { a.sub(b).dot(a.sub(b)) < 1.0e-10 }
+
+test "pigment integrates a trilinear cubic across corner ties in either direction" {
+    // sigma = (xyz, x+y+z, 1). A diagonal ray parameterised by x
+    // integrates (x^3, 3x, 1) over the clipped interval [0,3].
+    let s = Vec.new<V3>()
+    for z in 0..4u64 {
+        for y in 0..4u64 {
+            for x in 0..4u64 { s.push(v3((x*y*z).to_f32(),(x+y+z).to_f32(),1.0)) }
+        }
+    }
+    let g = Pigment { hi:ONE.scale(3.0),nx:4,ny:4,nz:4,sigma:s }
+    let a = ray(ONE.scale(-1.0),ONE.unit())
+    let b = ray(ONE.scale(4.0),ONE.unit().scale(-1.0))
+    let ref = v3(20.25,13.5,3.0).scale(std.f32.sqrt(3.0))
+    assert close_pigment(g.optical_depth(a,16.0),ref)
+    assert close_pigment(g.optical_depth(b,16.0),ref)
+    assert close_pigment(g.optical_depth(a,0.5),ZERO)
+    let left = g.optical_depth(a,3.83)
+    let right = g.optical_depth(ray(a.at(3.83),a.direction),5.0)
+    assert close_pigment(left.add(right),ref)
+    let edge = ray(v3(3.0,-1.0,2.0),v3(0.0,1.0,0.0))
+    assert close_pigment(g.optical_depth(edge,9.0),v3(27.0,19.5,3.0))
+    assert close_pigment(g.extinction_at(v3(0.25,0.5,1.5)),v3(0.1875,2.25,1.0))
+}
+
+test "pigment conserves volume-weighted extinction when reseeding or overlapping colours" {
+    let xyz = [0.0f32,0.0,0.0,0.0,0.0,0.0]
+    let rgb = [0.81f32,0.36,0.01,0.09,0.16,0.25]
+    let equal = Pigment.from_particles(xyz,rgb,[],0.2,0.1)?
+    let t = transmittance(equal.extinction_at(ZERO),0.1)
+    assert close_pigment(t,v3(0.27,0.24,0.05))
+    let a = Pigment.from_particles(xyz,rgb,[2.0,1.0],0.2,0.1)?
+    let b = Pigment.from_particles(Vec.filled<f32>(9,0.0),
+        [0.81,0.36,0.01,0.09,0.16,0.25,0.81,0.36,0.01],[0.5,1.0,1.5],0.2,0.1)?
+    let expect = Liquid.from_transmission(v3(0.81,0.36,0.01),0.1).extinction.scale(2.0/3.0)
+        .mad(Liquid.from_transmission(v3(0.09,0.16,0.25),0.1).extinction,1.0/3.0)
+    for dir in [v3(0.0,-1.0,0.0),v3(1.0,0.0,0.0),v3(0.05,0.6,-0.78).unit()] {
+        let r = ray(dir.scale(-0.1),dir)
+        assert close_pigment(a.optical_depth(r,0.2),expect.scale(0.2))
+        assert close_pigment(a.optical_depth(r,0.2),b.optical_depth(r,0.2))
+    }
+    assert close_pigment(a.extinction_at(ONE),ZERO)
+}
+
+test "pigment attenuates transmitted light, primary guides and serial and pooled caustics" {
+    let scene = test_scene()
+    let v = View { volume:flat_slab(0.01),scene,liquid:Liquid { ior:1.0,roughness:0.0 } }
+    let c = v3(0.25,0.50,1.0)
+    v.pigment = Pigment.from_particles([0.0,0.0,0.04],[c.x,c.y,c.z],[],0.1,0.05)?
+    let r = ray(v3(0.0,0.0,0.4),v3(0.0,0.0,-1.0))
+    let seed = 25u64
+    let color = radiance(v,r,.None,mut seed,SolidColour {})
+    assert close_pigment(color,c)
+    let (guide,_,_) = primary_aov(v,r,.None,SolidColour {})
+    assert close_pigment(guide,c.scale(0.35))
+    let opt = CausticSettings { photons:4107, resolution:64,light_dir:v3(0.0,0.0,1.0),light_color:ONE }
+    v.build_caustics(opt)
+    assert std.f32.abs(caustic_flux(v.caustics)/0.0064-0.25) < 0.0001
+    let energy = v.caustics.energy.clone()
+    provide { std.tasks.PoolTasks } { v.build_caustics_parallel(opt) }
+    for i in 0..energy.len() {
+        let d = v.caustics.energy[i].sub(energy[i])
+        assert d.dot(d) == 0.0
+    }
+}
+
+test "pigment rejects mismatched, nonfinite and over-budget batches" {
+    let p = [0.0f32,0.0,0.0]
+    let c = [0.2f32,0.8,1.0]
+    assert (try Pigment.from_particles(p,c[..2],[],0.1,0.3)) is .Err(.InvalidInput)
+    assert (try Pigment.from_particles(p,c,[0.0],0.1,0.3)) is .Err(.InvalidInput)
+    assert (try Pigment.from_particles(p,c,[1.0,1.0],0.1,0.3)) is .Err(.InvalidInput)
+    assert (try Pigment.from_particles(p,c,[],0.1,0.0)) is .Err(.InvalidInput)
+    let nan = std.f32.from_bits(0x7fc00000u32)
+    assert (try Pigment.from_particles(p,[nan,0.0,0.0],[],0.1,0.3)) is .Err(.InvalidInput)
+    assert (try Pigment.from_particles([0.0,0.0,nan],c,[],0.1,0.3)) is .Err(.InvalidInput)
+    let far = [0.0f32,0.0,0.0,100.0,100.0,100.0]
+    assert (try Pigment.from_particles(far,Vec.filled<f32>(6,0.5),[],0.1,0.3)) is .Err(.TooLarge)
+    let none = Pigment.from_particles([],[],[],0.1,0.3)?
+    assert close_pigment(none.extinction_at(ZERO),ZERO)
+}

@@ -47,6 +47,10 @@ priv fn primary_aov<T: Texture>(viewer: View, r: Ray, bead: Option<Bead>, shader
     if hit is .Some(h) {
         let n = h.normal
         if n.dot(r.direction) > 0.0 { n = n.scale(-1.0) }
+        if viewer.pigment.nx > 0 {
+            let pigment = viewer.pigment.extinction_at(r.at(h.t))
+            liq_alb = liq_alb.hadamard(transmittance(pigment,viewer.pigment.depth))
+        }
         return (liq_alb, n, h.t)
     }
     if bg.id > 0 {

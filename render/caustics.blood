@@ -131,7 +131,7 @@ priv fn setup_caustic_frame(vol: Volume, opt: CausticSettings) -> PhotonFrame {
 }
 
 @overflow(wrap)
-priv fn trace_photon(vol: Volume, liquid: Liquid, opt: CausticSettings, frame: PhotonFrame, index: u64) -> PhotonHit {
+priv fn trace_photon(vol: Volume, liquid: Liquid, pigment: Pigment, opt: CausticSettings, frame: PhotonFrame, index: u64) -> PhotonHit {
     // Rows may contain different column counts. Scale their height to
     // keep all strata equal-area, including for non-square sample counts.
     let columns = opt.photons/frame.rows
@@ -156,14 +156,14 @@ priv fn trace_photon(vol: Volume, liquid: Liquid, opt: CausticSettings, frame: P
         let hit = vol.intersect(r,eps,std.num.min(plane,3.0*frame.distance))
         let .Some(h) = hit else {
             if !refracted || !down { return PhotonHit {} }
-            if inside { throughput = throughput.hadamard(transmittance(liquid.extinction,plane)) }
+            if inside { throughput = throughput.hadamard(transmittance(medium_sigma(pigment,liquid.extinction,r,plane),plane)) }
             let point = r.at(plane)
             let tu = (point.x-frame.lo_x)*frame.inv_dx
             let tv = (point.y-frame.lo_y)*frame.inv_dy
             if tu < 0.0 || tu >= frame.w.to_f32() || tv < 0.0 || tv >= frame.h.to_f32() { return PhotonHit {} }
             return PhotonHit { u:tu,v:tv,flux:throughput.hadamard(frame.flux) }
         }
-        if inside { throughput = throughput.hadamard(transmittance(liquid.extinction,h.t)) }
+        if inside { throughput = throughput.hadamard(transmittance(medium_sigma(pigment,liquid.extinction,r,h.t),h.t)) }
         let pos = r.at(h.t)
         let d = r.direction
         let n = h.normal
@@ -198,11 +198,15 @@ priv fn caustics_enabled(opt: CausticSettings) -> bool {
 
 /// Trace refractive floor caustics serially.
 pub fn CausticMap.trace(vol: Volume, liquid: Liquid, opt: CausticSettings) -> CausticMap {
+    trace_caustics(vol,liquid,Pigment {},opt)
+}
+
+priv fn trace_caustics(vol: Volume,liquid: Liquid,pigment: Pigment,opt: CausticSettings) -> CausticMap {
     if !caustics_enabled(opt) { return CausticMap {} }
     let f = setup_caustic_frame(vol,opt)
     let m = new_caustic_map(f,opt)
     for i in 0..opt.photons {
-        let p = trace_photon(vol,liquid,opt,f,i)
+        let p = trace_photon(vol,liquid,pigment,opt,f,i)
         if p.u >= 0.0 { splat_photon(mut m.energy,f.w,f.h,p.u,p.v,opt.splat_radius,p.flux) }
     }
     m
@@ -212,7 +216,11 @@ pub fn CausticMap.trace(vol: Volume, liquid: Liquid, opt: CausticSettings) -> Ca
 /// The result is bit-identical across worker counts. Only one receiver grid
 /// and at most 65,536 pending hits are held, even at maximum resolution.
 pub fn CausticMap.trace_parallel(vol: Volume, liquid: Liquid, opt: CausticSettings) -> CausticMap needs { std.tasks.Tasks } {
-    if opt.photons < 4096 || std.tasks.Tasks.width() < 2 { return CausticMap.trace(vol,liquid,opt) }
+    trace_caustics_parallel(vol,liquid,Pigment {},opt)
+}
+
+priv fn trace_caustics_parallel(vol: Volume,liquid: Liquid,pigment: Pigment,opt: CausticSettings) -> CausticMap needs { std.tasks.Tasks } {
+    if opt.photons < 4096 || std.tasks.Tasks.width() < 2 { return trace_caustics(vol,liquid,pigment,opt) }
     if !caustics_enabled(opt) { return CausticMap {} }
     let f = setup_caustic_frame(vol,opt)
     let m = new_caustic_map(f,opt)
@@ -222,7 +230,7 @@ pub fn CausticMap.trace_parallel(vol: Volume, liquid: Liquid, opt: CausticSettin
         let base = first
         let count = std.num.min(hits.len(),opt.photons-base)
         std.tasks.par_for_chunks_mut(mut hits.slice_mut(0,count),256) { chunk,mut dst =>
-            for i in 0..dst.len() { dst[i] = trace_photon(vol,liquid,opt,f,base+256*chunk+i) }
+            for i in 0..dst.len() { dst[i] = trace_photon(vol,liquid,pigment,opt,f,base+256*chunk+i) }
         }
         for i in 0..count {
             let p = hits[i]
@@ -256,10 +264,10 @@ pub fn CausticMap.sample(map: CausticMap, pos: V3) -> V3 {
 
 /// Compute and attach a refractive caustic map directly onto `viewer`.
 pub fn View.build_caustics(mut viewer: View, opt: CausticSettings) {
-    viewer.caustics = CausticMap.trace(viewer.volume, viewer.liquid, opt)
+    viewer.caustics = trace_caustics(viewer.volume,viewer.liquid,viewer.pigment,opt)
 }
 
 /// Parallel version of `View.build_caustics`.
 pub fn View.build_caustics_parallel(mut viewer: View, opt: CausticSettings) needs { std.tasks.Tasks } {
-    viewer.caustics = CausticMap.trace_parallel(viewer.volume, viewer.liquid, opt)
+    viewer.caustics = trace_caustics_parallel(viewer.volume,viewer.liquid,viewer.pigment,opt)
 }

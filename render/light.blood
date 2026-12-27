@@ -115,6 +115,8 @@ priv fn glossy(n: V3,d: V3,roughness: f32,mut state: u64) -> V3 {
 pub struct View {
     pub volume: Volume
     pub liquid: Liquid
+    /// Optional volume-weighted absorption from marker transmission colours.
+    pub pigment: Pigment = Pigment {}
     pub scene: Environment
     pub transport: Transport = Transport {}
     pub drops: Vec<deluge.Droplet> = []
@@ -188,10 +190,10 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
         let bead_first = bounce == 0 && !inside && !in_glass && bead is .Some(candidate) && candidate.t < distance
         if bead_first && bead is .Some(drop) { distance = drop.t }
         if !in_glass && (inside || fi.nx > 0) {
-            let sigma = if inside { fluid.extinction } else { ZERO }
+            let sigma = if inside { medium_sigma(viewer.pigment,fluid.extinction,r,distance) } else { ZERO }
             let source = if inside {
                 let point = r.at(std.num.min(0.43f32*distance,settings.scatter_distance))
-                fluid.return_color.scale(illumination(viewer.light,point))
+                medium_source(viewer.pigment,fluid,sigma).scale(illumination(viewer.light,point))
             } else { ZERO }
             let weight = if inside { transmittance(sigma,distance) } else { ONE }
             let correction = ZERO
@@ -312,8 +314,9 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
                 // its in-medium return along the next internal chord.
                 let next = surf.intersect(ray_out,epsilon,travel)
                 let len = if next is .Some(boundary) { boundary.t } else { travel }
-                let weight = transmittance(fluid.extinction,len)
-                let source = fluid.return_color.scale(illumination(viewer.light,p))
+                let sigma = medium_sigma(viewer.pigment,fluid.extinction,ray_out,len)
+                let weight = transmittance(sigma,len)
+                let source = medium_source(viewer.pigment,fluid,sigma).scale(illumination(viewer.light,p))
                 returning = returning.hadamard(weight).add(source.hadamard(ONE.sub(weight)))
             } else if bounce == 0 && settings.reflection_distance > 0.0 && surf.intersect(ray_out,epsilon,std.num.min(settings.reflection_distance,travel)).is_some() {
                 returning = returning.mix(fluid.return_color,settings.reflection_occlusion)

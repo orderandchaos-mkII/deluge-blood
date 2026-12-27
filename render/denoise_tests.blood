@@ -32,6 +32,7 @@ test "AOV centre rays resolve droplet depth and unlit albedo and match pooled be
     provide { std.tasks.PoolTasks } {
         let b = view.expose_aov(ex)
         assert b.beauty == a.beauty && b.normal == a.normal && b.depth == a.depth
+        assert denoise_atrous_svgf_parallel(b,3,2.0,32.0,0.2) == denoise_atrous_svgf(a,3,2.0,32.0,0.2)
         assert b.albedo == a.albedo && b.sample_count == a.sample_count && b.variance == a.variance
     }
 }

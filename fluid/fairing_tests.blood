@@ -1,0 +1,108 @@
+namespace deluge
+
+// Central 30 cm square. Interpolate water height between field samples.
+priv fn sheet_height(f: Field) -> (f64,f64) {
+    let sum = 0.0f64
+    let sum2 = 0.0f64
+    let n = 0.0f64
+    for y in 0..f.ny {
+        let py = f.y0+y.to_f32()*f.dx
+        if py < 0.15 || py > 0.45 { continue }
+        for x in 0..f.nx {
+            let px = f.x0+x.to_f32()*f.dx
+            if std.f32.abs(px) > 0.15 { continue }
+            for z in 1..f.nz {
+                let i = x+y*f.nx+z*f.plane
+                let b = f.density[i]
+                let a = f.density[i-f.plane]
+                if a >= f.iso && b < f.iso {
+                    let height = f.z0+((z-1).to_f32()+(a-f.iso)/(a-b))*f.dx
+                    let h = height.to_f64()*1000.0
+                    sum += h
+                    sum2 += h*h
+                    n += 1.0
+                }
+            }
+        }
+    }
+    assert n > 0.0
+    (sum/n,std.f64.sqrt(sum2/n-sum*sum/(n*n)))
+}
+
+// Independent signed tetrahedral sum over the exported triangle surface.
+priv fn signed_litres(m: Mesh) -> f64 {
+    let volume = 0.0f64
+    for tri in 0..m.triangle_count() {
+        let i = 3*m.indices[3*tri].to_u64()
+        let j = 3*m.indices[3*tri+1].to_u64()
+        let k = 3*m.indices[3*tri+2].to_u64()
+        let p = m.positions.view_of()
+        volume += p[i].to_f64()*(p[j+1].to_f64()*p[k+2].to_f64()-p[j+2].to_f64()*p[k+1].to_f64())+
+                  p[i+1].to_f64()*(p[j+2].to_f64()*p[k].to_f64()-p[j].to_f64()*p[k+2].to_f64())+
+                  p[i+2].to_f64()*(p[j].to_f64()*p[k+1].to_f64()-p[j+1].to_f64()*p[k].to_f64())
+    }
+    volume*1000.0/6.0
+}
+
+test "surface smoothing reduces ripple in thick and thin layers while preserving mesh volume" {
+    let grid = Grid.new(0.6,0.6,0.4,0.02)
+    for depth in [0.20f32,0.04,0.02] {
+        let sim = Solver.new(grid,grid.capacity(0.12),Options { seeding:.Stratified { seed:709,jitter:0.72 } })
+        sim.fill(bounds(0.0,0.3,0.1+0.5*depth,0.5,0.5,depth),0.0,0.0,0.0)
+        let frame = sim.snapshot()
+        let opt = SurfaceOptions { radius:1.24,centering:0.52 }
+        let raw = reconstruct(frame.xyz,frame.h,opt)?
+        let (_,before) = sheet_height(raw)
+        let target = signed_litres(extract_mesh(raw))
+        opt.smoothing = 10
+        let fair = reconstruct(frame.xyz,frame.h,opt)?
+        let (mean,after) = sheet_height(fair)
+        assert after < 0.5*before && std.f64.abs(mean-100.0-1000.0*depth.to_f64()) < 0.4
+        let actual = signed_litres(extract_mesh(fair))
+        assert std.f64.abs(actual/target-1.0) < 0.00001
+        assert std.f64.abs(1000.0*fair.mesh_volume()/actual-1.0) < 0.000002
+        assert raw.support == fair.support
+        provide { std.tasks.PoolTasks } {
+            let pooled = reconstruct_parallel(frame.xyz,frame.h,opt)?
+            assert pooled.density == fair.density && pooled.iso == fair.iso
+        }
+    }
+}
+
+test "surface smoothing accounts for both scratch buffers and reuses them after warmup" {
+    let p = [0.0f32,0.0,0.0,0.1,0.0,0.0,0.0,0.1,0.0,0.1,0.1,0.0]
+    let raw = plan_surface(p,0.21,SurfaceOptions {})?
+    let opt = SurfaceOptions { smoothing:5 }
+    let plan = plan_surface(p,0.21,opt)?
+    assert plan.work_bytes() == raw.work_bytes()+8*raw.voxels()
+    opt.memory_limit = plan.work_bytes()-1
+    assert (try reconstruct(p,0.21,opt)) is .Err(.TooLarge)
+    opt.memory_limit += 1
+    let ws = SurfaceWorkspace.new()
+    let field = Field.empty()
+    ws.reconstruct_into(p,0.21,opt,mut field)?
+    let volume = field.mesh_volume()
+    assert volume > 0.0
+    warmed_reconstruct(mut ws,p,0.21,opt,mut field)?
+    assert field.mesh_volume() == volume
+    opt.smoothing = 33
+    assert (try reconstruct(p,0.21,opt)) is .Err(.InvalidInput)
+    assert Field.empty().mesh_volume() == 0.0
+}
+
+test "cut tetrahedra agree with signed mesh volume on and between lattice samples" {
+    for radius2 in [25.0f32,25.3] {
+        let f = sphere_field(radius2)
+        let volume = signed_litres(extract_mesh(f))
+        assert std.f64.abs(1000.0*f.mesh_volume()/volume-1.0) < 0.000001
+    }
+    assert clipped_tet(1.0,-1.0,1.0,-1.0) == 0.5
+    assert clipped_tet(0.0,0.0,-1.0,0.0) == 0.0
+    assert clipped_tet(-1.0,-1.0,1.0,-1.0) == 0.125
+}
+
+test "surface options from 1.0 retain their original unfiltered geometry" {
+    let old = "{\"samples_per_cell\":2.0,\"radius\":0.98,\"centering\":0.385,\"level\":0.474,\"min_neighbors\":1.29,\"anisotropy\":1.0,\"floor\":false,\"stride\":1,\"budget\":950000000,\"memory_limit\":0}"
+    let opt = std.json.decode<SurfaceOptions>(old)?
+    assert opt.smoothing == 0 && opt.samples_per_cell == 2.0
+}

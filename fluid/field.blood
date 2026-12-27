@@ -10,6 +10,8 @@ pub struct SurfaceOptions {
     pub level: f32 = 0.474
     pub min_neighbors: f32 = 1.29
     pub anisotropy: f32 = 1.0
+    /// Optional bounded curvature-flow steps on the density field (0–32).
+    pub smoothing: u64 = 0
     pub floor: bool = false
     pub stride: u64 = 1
     pub budget: u64 = 950_000_000
@@ -54,6 +56,8 @@ pub struct SurfaceWorkspace {
     priv shapes: Vec<Kernel> = []
     priv low: Vec<u64> = []
     priv high: Vec<u64> = []
+    priv filter_a: Vec<f32> = []
+    priv filter_b: Vec<f32> = []
 }
 
 pub fn SurfaceWorkspace.new() -> SurfaceWorkspace {
@@ -108,7 +112,14 @@ priv fn prepare_surface(mut ws: SurfaceWorkspace, xyz: [f32], weights: [f32], sp
     let plan = plan_surface(xyz, spacing, opt)?
     if !weights.is_empty() {
         if weights.len() != xyz.len()/3 { fail .InvalidInput }
-        for w in weights { if !(w > 0.0 && std.f32.is_finite(w)) { fail .InvalidInput } }
+        // Relative marker volumes must support a finite inverse and
+        // finite accumulation of the weighted neighbourhood moments.
+        let total = 0.0f64
+        for w in weights {
+            if !(w > 0.0 && std.f32.is_finite(w) && std.f32.is_finite(1.0/w)) { fail .InvalidInput }
+            total += w.to_f64()
+        }
+        if total > 1.0e37 { fail .InvalidInput }
     }
     if plan.voxels() > opt.budget || (opt.memory_limit > 0 && plan.work_bytes() > opt.memory_limit) { fail .TooLarge }
     let nx = plan.nx
@@ -163,6 +174,7 @@ pub fn SurfaceWorkspace.reconstruct_weighted_into(mut ws: SurfaceWorkspace, xyz:
     fit(ws.ordered,ws.offsets,sorted,search,0,mut ws.shapes)
     for i in 0..ws.ids.len() { f.support[ws.ids[i].to_u64()] = ws.shapes[i].weight }
     splat_simd(ws.shapes,search,0,mut f.density)
+    fair_surface(mut ws,mut f,opt.smoothing)
 }
 
 pub fn SurfaceWorkspace.reconstruct_weighted_parallel_into(mut ws: SurfaceWorkspace, xyz: [f32], weights: [f32], spacing: f32, opt: SurfaceOptions, mut f: Field) needs { std.tasks.Tasks } fails { SurfaceError } {
@@ -174,6 +186,7 @@ pub fn SurfaceWorkspace.reconstruct_weighted_parallel_into(mut ws: SurfaceWorksp
         fit(ws.ordered, ws.offsets, sorted, search, 0, mut ws.shapes)
         for i in 0..n { f.support[ws.ids[i].to_u64()] = ws.shapes[i].weight }
         splat_simd(ws.shapes, search, 0, mut f.density)
+        fair_surface(mut ws,mut f,opt.smoothing)
         return
     }
     let ordered_v = ws.ordered.view_of()
@@ -202,6 +215,7 @@ pub fn SurfaceWorkspace.reconstruct_weighted_parallel_into(mut ws: SurfaceWorksp
     std.tasks.par_for_chunks_mut(mut f.density, depth * plane) { i, mut owned =>
         if low_v[i] < high_v[i] { splat_simd(shapes_v[low_v[i]..high_v[i]], search, i * depth, mut owned) }
     }
+    fair_surface_parallel(mut ws,mut f,opt.smoothing)
 }
 
 /// Reconstruct a flat array of world-space XYZ triples at fixed lattice sites.
@@ -238,6 +252,7 @@ pub struct SurfacePlan {
     pub origin: [f32; 3]
     pub points: u64
     pub bins: u64
+    pub smoothing: u64 = 0
 }
 
 pub fn SurfacePlan.voxels(plan: SurfacePlan) -> u64 { plan.nx*plan.ny*plan.nz }
@@ -246,7 +261,8 @@ pub fn SurfacePlan.voxels(plan: SurfacePlan) -> u64 { plan.nx*plan.ny*plan.nz }
 /// the caller's positions, vector headers and allocator or task overhead.
 pub fn SurfacePlan.work_bytes(plan: SurfacePlan) -> u64 {
     // Per point: kernel (14 floats), ordered XYZ, support and source index.
-    4*plan.voxels()+4*(plan.bins+1)+76*plan.points+16*((plan.nz+3)/4)
+    let bytes = if plan.smoothing > 0 { 12u64 } else { 4u64 }
+    bytes*plan.voxels()+4*(plan.bins+1)+76*plan.points+16*((plan.nz+3)/4)
 }
 
 priv const BIN_WIDTH: f32 = 1.21
@@ -261,7 +277,7 @@ pub fn plan_surface(xyz: [f32], spacing: f32, options: SurfaceOptions) -> Surfac
         !(k >= 1.0 && k <= 8.0 && opt.radius > 0.2 && opt.radius <= 1.6) ||
         !(opt.centering >= 0.0 && opt.centering <= 1.0 && opt.level > 0.0 &&
         std.f32.is_finite(opt.level) && opt.min_neighbors >= 0.0 && std.f32.is_finite(opt.min_neighbors) &&
-        opt.anisotropy >= 0.0 && opt.anisotropy <= 1.0) { fail .InvalidInput }
+        opt.anisotropy >= 0.0 && opt.anisotropy <= 1.0 && opt.smoothing <= 32) { fail .InvalidInput }
     let count = xyz.len()/3
     let n = if count == 0 { 0u64 } else { 1+(count-1)/step }
     let h = spacing*std.f32.cbrt(step.to_f32())
@@ -302,5 +318,5 @@ pub fn plan_surface(xyz: [f32], spacing: f32, options: SurfaceOptions) -> Surfac
     let row = std.f32.ceil(nx.to_f32()/(k*BIN_WIDTH)).to_u64()
     let slab = row*std.f32.ceil(ny.to_f32()/(k*BIN_WIDTH)).to_u64()
     let bins = slab*std.f32.ceil(nz.to_f32()/(k*BIN_WIDTH)).to_u64()
-    SurfacePlan { nx,ny,nz,dx,origin:lower,points:n,bins }
+    SurfacePlan { nx,ny,nz,dx,origin:lower,points:n,bins,smoothing:opt.smoothing }
 }

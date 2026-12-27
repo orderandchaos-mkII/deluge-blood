@@ -48,7 +48,7 @@ pub fn RenderSettings.render_parallel(settings: RenderSettings, view: View) -> V
         return view.expose(settings.exposure)
     }
     let aovs = view.expose_aov(settings.exposure)
-    denoise_atrous_svgf(aovs, settings.denoise_passes, settings.denoise_sigma, 32.0, 0.20)
+    denoise_atrous_svgf_parallel(aovs, settings.denoise_passes, settings.denoise_sigma, 32.0, 0.20)
 }
 
 /// Serial counterpart to `RenderSettings.render_parallel` (bit-identical output).

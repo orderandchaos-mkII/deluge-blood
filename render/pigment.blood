@@ -1,0 +1,181 @@
+// Spatial absorption for a mixture with a common refractive index.
+// Coefficients at lattice points are volume-weighted means. Mixing in
+// optical depth makes the result independent of marker subdivision.
+namespace optics
+
+pub struct Pigment {
+    priv lo: V3 = ZERO
+    priv hi: V3 = ZERO
+    priv nx: u64 = 0
+    priv ny: u64 = 0
+    priv nz: u64 = 0
+    priv step: f32 = 1.0
+    priv depth: f32 = 1.0
+    priv sigma: Vec<V3> = []
+}
+
+@inline(always)
+priv fn pigment_weights(q: f32) -> (u64,[f32;3]) {
+    let nearest = (q+0.5).to_u64()
+    let u = q-nearest.to_f32()
+    (nearest-1,[0.5*(0.5-u)*(0.5-u),0.75-u*u,0.5*(0.5+u)*(0.5+u)])
+}
+
+/// Build a world-aligned quadratic B-spline splat from flat XYZ and linear
+/// RGB arrays. Each RGB triple is transmission through `depth` metres.
+/// Supply one volume per particle or [] for equal volumes. The lattice is
+/// capped at 32 million nodes (16 bytes per node during construction).
+pub fn Pigment.from_particles(xyz: [f32],rgb: [f32],weights: [f32],spacing: f32,depth: f32)
+    -> Pigment fails { deluge.SurfaceError } {
+    let n = xyz.len()/3
+    if xyz.len()%3 != 0 || xyz.len() != rgb.len() || (!weights.is_empty() && weights.len() != n) ||
+       !(spacing > 0.0 && std.f32.is_finite(spacing) && std.f32.is_finite(1.0/spacing) &&
+         depth > 0.0 && std.f32.is_finite(depth) && std.f32.is_finite(14.0/depth)) {
+        fail .InvalidInput
+    }
+    if n == 0 { return Pigment {} }
+    let inv = 1.0/spacing
+    let low = [xyz[0],xyz[1],xyz[2]]
+    let high = low
+    for i in 0..xyz.len() {
+        let v = xyz[i]
+        if !std.f32.is_finite(v) || !(rgb[i] >= 0.0 && rgb[i] <= 1.0) { fail .InvalidInput }
+        low[i%3] = std.num.min(low[i%3],v)
+        high[i%3] = std.num.max(high[i%3],v)
+    }
+    let size = [0u64,0,0]
+    let count = 1u64
+    for d in 0..3u64 {
+        // Leave two nodes of padding and enough precision for a subcell offset.
+        if std.num.max(std.f32.abs(low[d]),std.f32.abs(high[d]))*inv > 4194304.0 { fail .TooLarge }
+        low[d] = std.f32.floor(low[d]*inv)-2.0
+        high[d] = std.f32.ceil(high[d]*inv)+2.0
+        size[d] = (high[d]-low[d]).to_u64()+1
+        count *= size[d]
+        if count > 32_000_000 { fail .TooLarge }
+    }
+    let lo = v3(low[0],low[1],low[2]).scale(spacing)
+    let hi = v3(high[0],high[1],high[2]).scale(spacing)
+    if !finite_rgb(lo) || !finite_rgb(hi) || !finite_rgb(hi.sub(lo)) { fail .TooLarge }
+    let nx = size[0]
+    let ny = size[1]
+    let nz = size[2]
+    let slab = nx*ny
+    let sigma = Vec.filled<V3>(count,ZERO)
+    let volume = Vec.filled<f32>(count,0.0)
+    for i in 0..n {
+        let w = if weights.is_empty() { 1.0f32 } else { weights[i] }
+        if !(w > 0.0 && std.f32.is_finite(w)) { fail .InvalidInput }
+        let k = 3*i
+        let c = Liquid.from_transmission(v3(rgb[k],rgb[k+1],rgb[k+2]),depth).extinction
+        let (x,wx) = pigment_weights(xyz[k]*inv-low[0])
+        let (y,wy) = pigment_weights(xyz[k+1]*inv-low[1])
+        let (z,wz) = pigment_weights(xyz[k+2]*inv-low[2])
+        let base = x+nx*y+slab*z
+        for az in 0..3u64 {
+            for ay in 0..3u64 {
+                let a = w*wz[az]*wy[ay]
+                if a <= 0.0 { continue }
+                let row = base+nx*ay+slab*az
+                for ax in 0..3u64 {
+                    let b = row+ax
+                    let dv = a*wx[ax]
+                    volume[b] += dv
+                    sigma[b] = sigma[b].mad(c,dv)
+                }
+            }
+        }
+    }
+    for i in 0..count {
+        if volume[i] > 0.0 {
+            let s = sigma[i].scale(1.0/volume[i])
+            if !std.f32.is_finite(volume[i]) || !finite_rgb(s) { fail .InvalidInput }
+            sigma[i] = s
+        }
+    }
+    Pigment { lo,hi,nx,ny,nz,step:spacing,depth,sigma }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mix_sigma(s: [V3],q: u64,row: u64,slab: u64,p: V3) -> V3 {
+    let top = q+slab
+    let a = s[q].mix(s[q+1],p.x).mix(s[q+row].mix(s[q+row+1],p.x),p.y)
+    let b = s[top].mix(s[top+1],p.x).mix(s[top+row].mix(s[top+row+1],p.x),p.y)
+    a.mix(b,p.z)
+}
+
+/// Additional absorption in inverse metres. Outside the splat support the
+/// base liquid is unchanged.
+pub fn Pigment.extinction_at(g: Pigment,p: V3) -> V3 {
+    if g.nx == 0 { return ZERO }
+    let a = p.sub(g.lo).scale(1.0/g.step)
+    if !(a.min() >= 0.0 && a.x < (g.nx-1).to_f32() && a.y < (g.ny-1).to_f32() && a.z < (g.nz-1).to_f32()) {
+        return ZERO
+    }
+    let i = a.x.to_u64()
+    let j = a.y.to_u64()
+    let k = a.z.to_u64()
+    let slab = g.nx*g.ny
+    mix_sigma(g.sigma,i+j*g.nx+k*slab,g.nx,slab,a.sub(v3(i.to_f32(),j.to_f32(),k.to_f32())))
+}
+
+/// Integrated additional optical depth along a unit-direction ray.
+/// The restriction of a trilinear interpolant to one cell is a cubic.
+/// Two Gauss–Legendre nodes integrate it exactly up to floating-point error.
+@overflow(wrap)
+pub fn Pigment.optical_depth(g: Pigment,r: Ray,distance: f32) -> V3 {
+    if g.nx == 0 || distance <= 0.0 { return ZERO }
+    let (near,far) = r.interval(g.lo,g.hi)
+    let start = std.num.max(0.0f32,near)
+    let end = std.num.min(far,distance)
+    if end <= start { return ZERO }
+    let p = r.at(start).sub(g.lo).scale(1.0/g.step)
+    let limit = (end-start)/g.step
+    let x = deluge.cap(p.x,0.0,(g.nx-2).to_f32()).to_u64()
+    let y = deluge.cap(p.y,0.0,(g.ny-2).to_f32()).to_u64()
+    let z = deluge.cap(p.z,0.0,(g.nz-2).to_f32()).to_u64()
+    let slab = g.nx*g.ny
+    let depth = ZERO
+    let t = 0.0f32
+    while t < limit {
+        let tx = block_exit(x,p.x,r.inverse.x,0)
+        let ty = block_exit(y,p.y,r.inverse.y,0)
+        let tz = block_exit(z,p.z,r.inverse.z,0)
+        let next = std.num.min(std.num.min(tx,ty),std.num.min(tz,limit))
+        if next > t {
+            let mid = p.mad(r.direction,0.5*(t+next)).sub(v3(x.to_f32(),y.to_f32(),z.to_f32()))
+            let dq = r.direction.scale(0.288675134595*(next-t))
+            let base = x+y*g.nx+z*slab
+            let a = mix_sigma(g.sigma,base,g.nx,slab,mid.sub(dq))
+            let b = mix_sigma(g.sigma,base,g.nx,slab,mid.add(dq))
+            depth = depth.mad(a.add(b),0.5*(next-t))
+            t = next
+        }
+        if next >= limit { break }
+        // Advance every tied axis together. The unsigned underflow at
+        // a lower face is caught by the same check as an upper exit.
+        if tx <= next { if r.direction.x < 0.0 { x -= 1 } else { x += 1 } }
+        if ty <= next { if r.direction.y < 0.0 { y -= 1 } else { y += 1 } }
+        if tz <= next { if r.direction.z < 0.0 { z -= 1 } else { z += 1 } }
+        if x >= g.nx-1 || y >= g.ny-1 || z >= g.nz-1 { break }
+    }
+    v3(std.num.max(0.0f32,depth.x),std.num.max(0.0f32,depth.y),std.num.max(0.0f32,depth.z)).scale(g.step)
+}
+
+@inline(always)
+priv fn medium_sigma(g: Pigment,base: V3,r: Ray,len: f32) -> V3 {
+    if g.nx == 0 || len <= 0.0 { return base }
+    base.mad(g.optical_depth(r,len),1.0/len)
+}
+
+// Added pigment absorbs without emitting light. Use the equivalent
+// homogeneous source for the chord in the single-scatter estimate.
+@inline(always)
+priv fn medium_source(g: Pigment,liquid: Liquid,sigma: V3) -> V3 {
+    if g.nx == 0 { return liquid.return_color }
+    let base = liquid.extinction
+    let ratio = v3(base.x/std.num.max(sigma.x,1.0e-20f32),base.y/std.num.max(sigma.y,1.0e-20f32),
+                   base.z/std.num.max(sigma.z,1.0e-20f32))
+    liquid.return_color.hadamard(ratio)
+}
