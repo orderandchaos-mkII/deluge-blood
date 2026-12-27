@@ -410,9 +410,15 @@ pub fn run_whitewater(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
 priv fn multiphase_env(monolith: deluge.Mesh, sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
     let ang = -0.34 + 0.60 * progress
     let (sn, cs) = std.f32.sin_cos(ang)
-    let eye = optics.v3(1.84 * sn, 0.36 - 1.84 * cs, 0.82 - 0.06 * progress)
+    let eye = optics.v3(1.84 * sn, 0.36 - 1.84 * cs, 0.84 + 0.16 * progress)
     let target = optics.v3(0.02, 0.36, 0.20)
-    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), w.to_f32() * 1.04, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    // Pull back for the crest, then ease in as it falls. Keep the floor
+    // above the captions throughout the camera move.
+    let t = deluge.cap((progress-0.22)/0.39,0.0,1.0)
+    let u = deluge.cap((progress-0.65)/0.35,0.0,1.0)
+    let lift = t*t*(3.0-2.0*t)-0.76*u*u*(3.0-2.0*u)
+    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0),
+        w.to_f32()*(0.97-0.14*lift),0.5*w.to_f32(),h.to_f32()*(0.37+0.078*lift))
     let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
     let env = optics.Environment {
         projection: proj,
@@ -421,7 +427,6 @@ priv fn multiphase_env(monolith: deluge.Mesh, sky: optics.SkyMap, w: u64, h: u64
         direct_cards: true,
     }
     let floor = optics.block(deluge.bounds(0.0, 0.36, -0.05, 200.0, 200.0, 0.10), optics.rgb8(146, 150, 158))
-    floor.reflection = 0.022
     floor.pattern = 1
     env.objects.push(floor)
     let back_curb = optics.block(deluge.bounds(0.0, 0.78, 0.055, 1.28, 0.08, 0.11), optics.rgb8(96, 102, 112))
@@ -445,14 +450,14 @@ pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, deluge.SurfaceError, optics.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
-    let grid = deluge.Grid.new(1.16, 0.72, 1.05, 0.015)
+    let grid = deluge.Grid.new(1.16, 0.72, 1.44, 0.015)
     let opt = deluge.Options {
         transfer: .Apic,
         adaptive_apic: true,
         advection: .Midpoint,
         preconditioner: .Multigrid,
         seeding: .Stratified { seed: 709, jitter: 0.72 },
-        vorticity: 1.0,
+        vorticity: 0.10,
         ghost_surface: true,
         viscosity: 0.00004,
         relative_tolerance: 0.0005,
@@ -466,8 +471,8 @@ pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
     let light = sim.add_phase(deluge.Phase { density: 680.0, viscosity: 0.0003, color: [0.95, 0.62, 0.10], miscible: false })
     // Shallow pool + opposing dense & light waves surging cleanly around the gleaming obsidian monolith.
     sim.fill_phase(deluge.bounds(0.0, 0.36, 0.045, 1.08, 0.64, 0.07), 0.0, 0.0, 0.0, heavy)
-    sim.fill_phase(deluge.bounds(-0.38, 0.36, 0.22, 0.28, 0.64, 0.30), 0.72, 0.0, 0.0, heavy)
-    sim.fill_phase(deluge.bounds(0.40, 0.36, 0.16, 0.22, 0.64, 0.20), -0.58, 0.0, 0.0, light)
+    sim.fill_phase(deluge.bounds(-0.38, 0.36, 0.22, 0.28, 0.64, 0.30), 0.38, 0.0, 0.0, heavy)
+    sim.fill_phase(deluge.bounds(0.40, 0.36, 0.16, 0.22, 0.64, 0.20), -0.28, 0.0, 0.0, light)
 
     let sky = sunset_sky()
     // A common dielectric with a distinct absorption field for each phase.
@@ -503,7 +508,7 @@ pub fn run_multiphase(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, h
     let png_sc = optics.PngScratch.new()
     let png_buf = Vec.new<u8>()
     let xyz = Vec.new<f32>()
-    let dt_frame = 0.0125f64
+    let dt_frame = 0.0075f64
     let target_hero = 40u64
     let n_frames = if hero_only { target_hero + 1 } else { frames }
     let t0 = std.time.Timer.start()
