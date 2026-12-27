@@ -131,3 +131,41 @@ test "directional irradiance integrates diagonal cell lengths through corner tie
         assert std.f32.abs(illumination(light,pos)-std.f32.exp(-3.0*reach)) < 0.00001
     }
 }
+
+test "two-sided card lighting honours projected disk area, orientation and blocker depth" {
+    let scene = test_scene()
+    scene.direct_cards = true
+    scene.sky = ZERO
+    scene.objects.push(block(deluge.bounds(0.0,0.0,-0.25,4.0,4.0,0.5),ONE))
+    let center = v3(0.0,0.0,2.0)
+    let axis = v3(1.0,0.0,0.0)
+    let up = v3(0.0,1.0,0.0)
+    let r = ray(v3(0.0,0.0,0.25),v3(0.0,0.0,-1.0))
+    scene.cards.push(card(center,axis,up,ONE,0.0))
+    assert std.f32.abs(scene.look(r,true).color.x-0.2) < 0.000001
+    scene.cards[0] = card(center,axis.scale(2.0),up.scale(-2.0),ONE,0.0)
+    assert std.f32.abs(scene.look(r,true).color.x-0.5) < 0.000001
+    scene.cards[0] = card(center,axis,r.direction,ONE,0.0)
+    assert scene.look(r,true).color.max() == 0.0
+    scene.cards[0] = card(center,axis,up,ONE,0.0)
+    scene.objects.push(block(deluge.bounds(0.0,0.0,2.2,1.0,1.0,0.1),ONE))
+    assert std.f32.abs(scene.look(r,true).color.x-0.2) < 0.000001
+    scene.objects.push(block(deluge.bounds(0.0,0.0,1.4,1.0,1.0,0.1),v3(0.5,1.0,1.0)))
+    assert scene.look(r,true).color.max() == 0.0
+    scene.objects[2].transmission = 1.0
+    let filtered = scene.look(r,true).color
+    assert std.f32.abs(filtered.x-0.05) < 0.000001 && std.f32.abs(filtered.y-0.2) < 0.000001
+}
+
+test "card intersections use dual coordinates for skew axes and report degenerate light geometry" {
+    let view = View { volume:unit_sphere(),scene:test_scene(),liquid:Liquid.water() }
+    view.scene.sky = ZERO
+    view.scene.cards.push(card(v3(0.0,0.0,1.0),v3(1.0,0.0,0.0),v3(1.0,1.0,0.0),ONE,0.01))
+    view.validate()?
+    let up = v3(0.0,0.0,1.0)
+    // (0.6,0.6) is inside the unit disk, (-0.8,0.8) is outside.
+    assert view.scene.look(ray(v3(1.2,0.6,0.0),up),false).color.min() == 1.0
+    assert view.scene.look(ray(v3(0.0,0.8,0.0),up),false).color.max() == 0.0
+    view.scene.cards.push(card(ZERO,up,up,ONE,0.0))
+    assert (try view.validate()) is .Err(Error { kind:.InvalidView,field:"scene.cards" })
+}

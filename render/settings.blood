@@ -42,22 +42,28 @@ pub fn RenderSettings.new(quality: Quality,width: u64,height: u64) -> RenderSett
     }
 }
 
-/// High-level variance-adaptive parallel render coupled with SVGF A-Trous denoising.
+/// Expose and optionally filter one frame. Temporal history is opt-in
+/// through SvgfHistory so a single render never keeps stale camera data.
 pub fn RenderSettings.render_parallel(settings: RenderSettings, view: View) -> Vec<f32> needs { std.tasks.Tasks } {
-    if settings.denoise_passes == 0 {
-        return view.expose(settings.exposure)
-    }
-    let aovs = view.expose_aov(settings.exposure)
-    denoise_atrous_svgf_parallel(aovs, settings.denoise_passes, settings.denoise_sigma, 32.0, 0.20)
+    settings.render_parallel_with(view,SolidColour {})
 }
 
-/// Serial counterpart to `RenderSettings.render_parallel` (bit-identical output).
+pub fn RenderSettings.render_parallel_with<T: Texture + std.Shareable>(settings: RenderSettings,view: View,shader: T)
+    -> Vec<f32> needs { std.tasks.Tasks } {
+    if settings.denoise_passes == 0 { return view.expose_with(settings.exposure,shader) }
+    let aovs = view.expose_aov_with(settings.exposure,shader)
+    denoise_atrous_svgf_parallel(aovs,settings.denoise_passes,settings.denoise_sigma,32.0,0.20)
+}
+
+/// Serial counterpart to `RenderSettings.render_parallel`.
 pub fn RenderSettings.render_serial(settings: RenderSettings, view: View) -> Vec<f32> {
-    if settings.denoise_passes == 0 {
-        return view.expose_serial(settings.exposure)
-    }
-    let aovs = view.expose_aov_serial(settings.exposure)
-    denoise_atrous_svgf(aovs, settings.denoise_passes, settings.denoise_sigma, 32.0, 0.20)
+    settings.render_serial_with(view,SolidColour {})
+}
+
+pub fn RenderSettings.render_serial_with<T: Texture>(settings: RenderSettings,view: View,shader: T) -> Vec<f32> {
+    if settings.denoise_passes == 0 { return view.expose_serial_with(settings.exposure,shader) }
+    let aovs = view.expose_aov_serial_with(settings.exposure,shader)
+    denoise_atrous_svgf(aovs,settings.denoise_passes,settings.denoise_sigma,32.0,0.20)
 }
 
 /// Reuse the returned view for multiple exposures, cameras or material colours.

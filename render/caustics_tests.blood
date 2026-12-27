@@ -35,3 +35,45 @@ test "caustic flux follows area, Fresnel and Beer attenuation at any photon coun
         }
     }
 }
+
+test "a diffuse floor adds caustic irradiance times albedo over pi regardless of fill" {
+    let scene = test_scene()
+    scene.direct_cards = true
+    scene.sky = ZERO
+    scene.cards.push(card(v3(0.0,0.0,1.0),v3(1.0,0.0,0.0),v3(0.0,1.0,0.0),ZERO,0.0))
+    let diffuse = v3(0.2,0.6,0.8)
+    scene.objects.push(block(deluge.bounds(0.0,0.0,-0.1,3.0,3.0,0.2),diffuse))
+    let view = View { scene,volume:flat_slab(0.01),liquid:Liquid.water() }
+    let r = ray(v3(0.0,0.0,0.01),v3(0.0,0.0,-1.0))
+    let seed = 731u64
+    for fill in [0.0f32,0.3,1.0] {
+        view.scene.sky = ONE.scale(fill)
+        view.caustics = CausticMap {}
+        let dark = radiance(view,r,.None,mut seed,SolidColour {})
+        view.caustics = CausticMap { width:1,height:1,lo_x:-0.5,lo_y:-0.5,inv_dx:1.0,inv_dy:1.0,
+                                     energy:[ONE.scale(std.f32.PI)] }
+        let lit = radiance(view,r,.None,mut seed,SolidColour {})
+        let delta = lit.sub(dark).sub(diffuse)
+        assert delta.dot(delta) < 1.0e-12
+    }
+}
+
+test "attached caustics respect blockers before, within and beyond the liquid" {
+    let cfg = CausticSettings { photons:4147,resolution:48,light_dir:v3(0.0,0.0,1.0),light_color:ONE }
+    let view = View { scene:test_scene(),volume:flat_slab(0.01),liquid:Liquid { roughness:0.0 } }
+    // The receiver itself must never block the last segment.
+    view.scene.objects.push(block(deluge.bounds(0.0,0.0,-0.01,1.0,1.0,0.02),ONE))
+    view.build_caustics(cfg)
+    let flux = caustic_flux(view.caustics)
+    assert flux > 0.006
+    for z in [1.2f32,0.045,0.008] {
+        let box = block(deluge.bounds(0.0,0.0,z,0.2,0.2,0.002),ONE)
+        view.scene.objects.push(box)
+        view.build_caustics(cfg)
+        assert caustic_flux(view.caustics) == 0.0
+        view.scene.objects[1].transmission = 0.5
+        provide { std.tasks.PoolTasks } { view.build_caustics_parallel(cfg) }
+        assert std.f32.abs(caustic_flux(view.caustics)/flux-0.25) < 0.00001
+        let _ = view.scene.objects.pop()?
+    }
+}

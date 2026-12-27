@@ -138,10 +138,19 @@ pub fn View.validate(viewer: View) fails { Error } {
     }
     let mask = scene.paint.mask
     if !image_shape(mask.width,mask.height,mask.pixels.len()) { fail Error { kind:.InvalidView, field:"scene.paint.mask" } }
+    let map = scene.floor_light
+    if !image_shape(map.width,map.height,map.energy.len()) { fail Error { kind:.InvalidView, field:"floor_light" } }
     let cm = viewer.caustics
     if !image_shape(cm.width,cm.height,cm.energy.len()) { fail Error { kind:.InvalidView, field:"caustics" } }
     if !scene.bvh.is_empty() && scene.bvh.order.len() != scene.objects.len() {
         fail Error { kind:.InvalidView, field:"scene.bvh", detail:"rebuild the BVH after editing objects" }
+    }
+    for card in scene.cards {
+        if !(finite_rgb(card.center) && finite_rgb(card.right) && finite_rgb(card.up) &&
+            finite_rgb(card.color) && std.f32.is_finite(card.feather) && card.feather >= 0.0 &&
+            card.feather <= 1.0 && std.f32.abs(card.normal.dot(card.normal)-1.0) < 0.0001) {
+            fail Error { kind:.InvalidView, field:"scene.cards", detail:"use finite, independent axes and feather in [0, 1]" }
+        }
     }
     for o in scene.objects {
         if !finite_rgb(o.lo) || !finite_rgb(o.hi) || o.hi.sub(o.lo).min() < 0.0 ||

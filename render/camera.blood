@@ -49,6 +49,7 @@ pub struct Exposure {
     /// Positive values allow a pixel to stop at a four-sample checkpoint
     /// once its estimated maximum linear RGB standard error falls below it.
     pub noise_limit: f32 = 0.0
+    /// First eligible checkpoint. A smaller hard sample budget always wins.
     pub min_samples: u64 = 8
 }
 

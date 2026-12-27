@@ -1,0 +1,52 @@
+namespace optics
+
+priv fn disk_floor() -> View fails { deluge.SurfaceError } {
+    let scene = test_scene()
+    scene.sky = ZERO
+    scene.objects.push(block(deluge.bounds(0.0,0.0,-0.05,5.0,5.0,0.1),ONE))
+    scene.cards.push(card(v3(0.0,0.0,2.0),v3(1.0,0.0,0.0),v3(0.0,1.0,0.0),ONE,0.0))
+    RenderSettings.new(.Preview,8,8).prepare_serial([],0.01,Liquid.water(),scene,[])?
+}
+
+test "floor lighting integrates a disk, its penumbra and a fully occluded receiver" {
+    let view = disk_floor()?
+    let cfg = FloorSettings { resolution:17,radius:1.0,samples:256 }
+    let r = ray(v3(0.0,0.0,0.05),v3(0.0,0.0,-1.0))
+    view.build_floor_lighting(cfg)?
+    let open = view.scene.look(r,true)
+    assert open.albedo.x == 1.0 && std.f32.abs(open.color.x-0.2) < 0.00001
+    view.scene.objects.push(block(deluge.bounds(-0.5,0.0,1.0,1.0,2.0,0.02),ONE))
+    view.build_floor_lighting(cfg)?
+    let half = view.scene.look(r,true)
+    assert std.f32.abs(half.color.x-0.1) < 0.003
+    let reference = view.scene.floor_light.energy.clone()
+    provide { std.tasks.PoolTasks } {
+        view.build_floor_lighting_parallel(cfg)?
+        for i in 0..reference.len() {
+            let d = reference[i].sub(view.scene.floor_light.energy[i])
+            assert d.dot(d) == 0.0
+        }
+    }
+    view.scene.objects.push(block(deluge.bounds(0.5,0.0,1.0,1.0,2.0,0.02),ONE))
+    view.build_floor_lighting(cfg)?
+    assert view.scene.look(r,true).color.max() == 0.0
+}
+
+test "floor shadow chords include interface losses and absorption for a submerged receiver" {
+    let view = disk_floor()?
+    view.volume = flat_slab(0.1)
+    view.liquid = Liquid { ior:1.5,extinction:v3(2.0,1.0,0.0) }
+    let up = v3(0.0,0.0,1.0)
+    let full = liquid_filter(view,ray(ZERO,up),1.0)
+    let expected = transmittance(view.liquid.extinction,0.5).scale(0.96*0.96)
+    let d = expected.sub(full)
+    assert d.dot(d) < 1.0e-11
+    let below = liquid_filter(view,ray(up.scale(0.4),up),1.0)
+    let e = below.sub(transmittance(view.liquid.extinction,0.25).scale(0.96))
+    assert e.dot(e) < 1.0e-11
+    let t = liquid_filter(view,ray(ZERO,up),0.1)
+    assert t.min() == 1.0
+    assert (try view.build_floor_lighting(FloorSettings { radius:0.0 })) is .Err(Error { kind:.InvalidView })
+    assert (try view.build_floor_lighting(FloorSettings { resolution:4096 })) is .Err(Error { kind:.InvalidView })
+    assert (try view.build_floor_lighting(FloorSettings { samples:0 })) is .Err(Error { kind:.InvalidView })
+}

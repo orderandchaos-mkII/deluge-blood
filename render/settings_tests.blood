@@ -169,3 +169,19 @@ test "cancelled scope skips tiled exposure cleanly" {
         for v in out { assert v == 0.0 }
     }
 }
+
+test "render settings preserve procedural shaders with or without filtering" {
+    let mode = RenderSettings.new(.Standard,32,20)
+    let view = mode.prepare_serial([],0.02,Liquid {},ramp_scene(),[])?
+    for passes in [0u64,2] {
+        mode.denoise_passes = passes
+        let result = mode.render_serial_with(view,Ramp {})
+        assert result != mode.render_serial(view)
+        let expected = if passes == 0 { view.expose_serial_with(mode.exposure,Ramp {}) }
+            else { denoise_atrous_svgf(view.expose_aov_serial_with(mode.exposure,Ramp {}),passes,mode.denoise_sigma,32.0,0.20) }
+        assert result == expected
+        provide { std.tasks.PoolTasks } {
+            assert mode.render_parallel_with(view,Ramp {}) == result
+        }
+    }
+}

@@ -95,8 +95,14 @@ pub struct Card {
 }
 
 pub fn card(position: V3,right: V3,up: V3,color: V3,feather: f32) -> Card {
-    Card { center:position,right:right.scale(1.0/right.dot(right)),up:up.scale(1.0/up.dot(up)),
-           normal:right.cross(up).unit(),color,feather }
+    // Dual basis coordinates also work for skew half-axes.
+    let n = right.cross(up)
+    let area2 = n.dot(n)
+    if !(area2 > 0.0 && std.f32.is_finite(area2)) {
+        return Card { center:position,right:ZERO,up:ZERO,normal:ZERO,color,feather }
+    }
+    Card { center:position,right:up.cross(n).scale(1.0/area2),up:n.cross(right).scale(1.0/area2),
+           normal:n.scale(1.0/std.f32.sqrt(area2)),color,feather }
 }
 
 /// Equirectangular linear RGB environment map sampled when rays miss geometry.
@@ -384,8 +390,11 @@ pub struct Environment {
     pub meshes: Vec<TriMesh> = []
     pub paint: Paint = Paint {}
     pub bvh: Bvh = Bvh {}
-    /// When true, matte objects also accumulate diffuse illumination from cards.
+    /// Illuminate matte boxes from two-sided elliptical cards. Visibility
+    /// uses one centre ray per card, including solid meshes and instances.
     pub direct_cards: bool = false
+    /// Optional sampled card irradiance on a horizontal diffuse receiver.
+    pub floor_light: CausticMap = CausticMap {}
 }
 
 /// Build the AABB BVH acceleration structure over `env.objects`.
@@ -449,7 +458,7 @@ priv fn shade_background<T: Texture>(env: Environment, r: Ray, primary: bool, sh
     let id = box_id
     let t = box_t
     let normal = ZERO
-    let c = if env.sky_map is .Some(map) { map.sample(r.direction) } else { env.sky }
+    let c = if id == 0 && env.sky_map is .Some(map) { map.sample(r.direction) } else { env.sky }
     let albedo = c
     let strength: f32 = 0.0
     let trans: f32 = 0.0
@@ -461,17 +470,7 @@ priv fn shade_background<T: Texture>(env: Environment, r: Ray, primary: bool, sh
         c = if obj.pattern == 0 { obj.color } else { shader.albedo(obj.pattern,pos,normal,obj.color) }
         albedo = c
         if obj.transmission == 0.0 && env.direct_cards && !env.cards.is_empty() {
-            let lighting = env.sky
-            for card in env.cards {
-                let to_light = card.center.sub(pos)
-                let dist2 = to_light.dot(to_light) + 0.25
-                let ldir = to_light.unit()
-                let ndl = saturate(normal.dot(ldir))
-                if ndl > 0.0 {
-                    lighting = lighting.mad(card.color, ndl / dist2)
-                }
-            }
-            c = c.hadamard(lighting)
+            c = c.hadamard(card_lighting(env,pos,normal,id))
         }
         let p = env.projection
         strength = obj.reflection
@@ -516,17 +515,18 @@ priv fn shade_background<T: Texture>(env: Environment, r: Ray, primary: bool, sh
         }
     }
     if !primary {
+        let behind = c
         for source in env.cards {
             let den = r.direction.dot(source.normal)
             if std.f32.abs(den) < 0.000001 { continue }
             let dist = source.center.sub(r.origin).dot(source.normal)/den
-            if dist < 0.0 || dist > t { continue }
+            if !(dist > 0.00001 && dist < t) { continue }
             let q = r.at(dist).sub(source.center)
             let x = q.dot(source.right)
             let y = q.dot(source.up)
             let d = x*x+y*y
             if d < 1.0 {
-                c = c.mix(source.color,deluge.ease((1.0-d)/std.num.max(1.0e-7f32,source.feather)))
+                c = behind.mix(source.color,deluge.ease((1.0-d)/std.num.max(1.0e-7f32,source.feather)))
                 t = dist
                 id = 0
                 strength = 0.0
@@ -536,4 +536,62 @@ priv fn shade_background<T: Texture>(env: Environment, r: Ray, primary: bool, sh
         }
     }
     Background { t,id,color:c,albedo,reflectivity:strength,transmission:trans,ior:obj_ior,normal }
+}
+
+// Visibility along a path segment. A pane filters the straight
+// shadow ray at each crossed face. Refracted foci use the caustic map.
+priv fn segment_filter(env: Environment,r: Ray,limit: f32,receiver: u64) -> V3 {
+    let weight = ONE
+    for i in 0..env.objects.len() {
+        if i+1 == receiver { continue }
+        let obj = env.objects[i]
+        let (a,b) = r.interval(obj.lo,obj.hi)
+        if a >= b || a >= limit || b <= 0.00001 { continue }
+        if obj.transmission <= 0.0 { return ZERO }
+        let tint = obj.color.scale(obj.transmission)
+        if a > 0.00001 { weight = weight.hadamard(tint) }
+        if b < limit { weight = weight.hadamard(tint) }
+    }
+    for inst in env.instances {
+        if inst.closest(r,limit).id > 0 { return ZERO }
+    }
+    for mesh in env.meshes {
+        let path = r
+        let length = limit
+        for _ in 0..8u64 {
+            let hit = mesh.closest(path,length)
+            if hit.id == 0 { break }
+            if hit.transmission <= 0.0 { return ZERO }
+            weight = weight.hadamard(hit.color).scale(hit.transmission)
+            length -= hit.t
+            path = ray(path.at(hit.t),r.direction)
+        }
+    }
+    weight
+}
+
+// An on-axis disk of radius R at distance d contributes R²/(R²+d²)
+// times radiance to a parallel Lambertian receiver. For oblique ellipses
+// use an equal-area disk and the emitter and receiver cosines.
+priv fn card_lighting(env: Environment,p: V3,n: V3,receiver: u64) -> V3 {
+    let w = floor_weight(env.floor_light,p,n)
+    let sampled = if w > 0.0 { env.sky.mad(env.floor_light.sample(p),1.0/std.f32.PI) } else { ZERO }
+    if w >= 1.0 { return sampled }
+    let lighting = env.sky
+    for card in env.cards {
+        let v = card.center.sub(p)
+        let dist2 = v.dot(v)
+        if dist2 <= 1.0e-10 { continue }
+        let dist = std.f32.sqrt(dist2)
+        let dir = v.scale(1.0/dist)
+        let cosine = saturate(n.dot(dir))*std.f32.abs(dir.dot(card.normal))
+        if cosine <= 0.0 { continue }
+        let dual = card.right.cross(card.up)
+        // The fade is a smoothstep in squared radius, with mean 1/2.
+        let area = 1.0-0.5*saturate(card.feather)
+        let factor = area*cosine/(area+dist2*std.f32.sqrt(dual.dot(dual)))
+        let visible = segment_filter(env,ray(p,dir),dist,receiver)
+        lighting = lighting.mad(card.color.hadamard(visible),factor)
+    }
+    lighting.mix(sampled,w)
 }

@@ -267,19 +267,23 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
                 continue
             }
             let color = bg.color
-            if bg.id > 0 && bg.normal.z > 0.99 && !viewer.caustics.energy.is_empty() {
-                let point = r.at(bg.t)
-                let caus = viewer.caustics.sample(point)
-                if caus.max() > 0.0 {
-                    color = color.add(bg.color.hadamard(caus))
-                }
-            }
             if bg.id > 0 && viewer.light.nx > 0 {
                 let point = r.at(bg.t)
                 let t = illumination(viewer.light,point)
                 let s = viewer.light.lights
                 let visibility = t/std.num.max(0.00001f32,s.ambient+s.top+s.rear)
-                color = color.scale(settings.shadow_floor+(1.0-settings.shadow_floor)*visibility)
+                let shadow = settings.shadow_floor+(1.0-settings.shadow_floor)*visibility
+                // Sampled floor lights already include liquid attenuation.
+                let covered = if scene.direct_cards && bg.id <= scene.objects.len() {
+                    floor_weight(scene.floor_light,point,bg.normal)
+                } else { 0.0f32 }
+                color = color.scale(std.f32.lerp(shadow,1.0,covered))
+            }
+            if bg.id > 0 && bg.normal.z > 0.99 && !viewer.caustics.energy.is_empty() {
+                // This is a separate incident irradiance, already attenuated
+                // along the photon path. A Lambertian receiver returns rho E/pi.
+                let irradiance = viewer.caustics.sample(r.at(bg.t))
+                color = color.mad(bg.albedo.hadamard(irradiance),1.0/std.f32.PI)
             }
             if bg.reflectivity > 0.0 {
                 light = light.mad(throughput.hadamard(color),1.0-bg.reflectivity)

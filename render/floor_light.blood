@@ -1,0 +1,155 @@
+// Sample elliptical sources once per horizontal receiver texel. Camera
+// rays then see the same partially occluded illumination, including in
+// reflections and through curved interfaces. World units are metres.
+namespace optics
+
+@derive(Copy, std.Json)
+pub struct FloorSettings {
+    pub center: V3 = ZERO
+    /// Half-width and half-depth of the square receiver patch.
+    pub radius: f32 = 1.5
+    pub resolution: u64 = 192
+    /// Deterministic equal-area samples per card and texel.
+    pub samples: u64 = 32
+}
+
+pub fn FloorSettings.validate(opt: FloorSettings) fails { Error } {
+    if !finite_rgb(opt.center) || !(opt.radius > 0.0 && std.f32.is_finite(opt.radius*2.0)) ||
+       opt.resolution < 16 || opt.resolution > 1024 || opt.samples < 1 || opt.samples > 1024 ||
+       !std.f32.is_finite(opt.resolution.to_f32()/(2.0*opt.radius)) {
+        fail Error { kind:.InvalidView,field:"floor_light",detail:"use a finite patch, 16–1024 texels and 1–1024 samples" }
+    }
+}
+
+@derive(Copy)
+priv struct Emitter {
+    position: V3
+    normal: V3
+    flux: V3
+}
+
+priv fn disk_samples(cards: [Card],count: u64) -> Vec<Emitter> {
+    let points = Vec.new<Emitter>()
+    for c in cards {
+        // Invert the dual basis used by ray/card intersections.
+        let dual = c.right.cross(c.up)
+        let jacobian = 1.0/std.f32.sqrt(dual.dot(dual))
+        let a = c.up.cross(c.normal).scale(jacobian)
+        let b = c.normal.cross(c.right).scale(jacobian)
+        for i in 0..count {
+            let r2 = (i.to_f32()+0.5)/count.to_f32()
+            let radius = std.f32.sqrt(r2)
+            // Golden-angle spiral with one point per equal-area annulus.
+            let (sn,cs) = std.f32.sin_cos(2.39996323*i.to_f32())
+            let pos = c.center.mad(a,cs*radius).mad(b,sn*radius)
+            let feather = deluge.ease((1.0-r2)/std.num.max(1.0e-7f32,c.feather))
+            let flux = c.color.scale(std.f32.PI*jacobian*feather/count.to_f32())
+            points.push(Emitter { position:pos,normal:c.normal,flux })
+        }
+    }
+    points
+}
+
+// Straight shadow path. Integrate every chord, including when a
+// receiver starts inside the liquid. Fresnel uses the exterior cosine
+// on both sides. CausticMap separately traces the bent photon paths.
+priv fn liquid_filter(view: View,r: Ray,distance: f32) -> V3 {
+    let vol = view.volume
+    let (lo,hi) = r.interval(vol.lo,vol.hi)
+    if hi <= 0.0 || lo >= distance || lo > hi { return ONE }
+    let liq = view.liquid
+    let epsilon = 0.0017*vol.field.dx
+    let last = 0.0f32
+    let inside = vol.value(r.origin) >= vol.field.iso
+    let weight = ONE
+    for _ in 0..view.transport.interfaces {
+        let hit = vol.intersect(r,last+epsilon,distance)
+        let end = if hit is .Some(h) {
+            inside = !h.entering
+            h.t
+        } else { distance }
+        if inside {
+            let chord = ray(r.at(last),r.direction)
+            let sigma = medium_sigma(view.pigment,liq.extinction,chord,end-last)
+            weight = weight.hadamard(transmittance(sigma,end-last))
+        }
+        let .Some(h) = hit else { return weight }
+        let ci = saturate(std.f32.abs(h.normal.dot(r.direction)))
+        let (spec,_) = fresnel(ci,1.0/liq.ior)
+        weight = weight.scale(1.0-spec)
+        if !h.entering { weight = weight.hadamard(liq.haze) }
+        if weight.max() <= view.transport.cutoff { return ZERO }
+        inside = h.entering
+        last = end
+    }
+    // A bounded shadow path must not leak untested light.
+    ZERO
+}
+
+priv fn floor_irradiance(view: View,points: [Emitter],p: V3) -> V3 {
+    let sum = ZERO
+    for e in points {
+        let v = e.position.sub(p)
+        let d2 = v.dot(v)
+        if v.z <= 0.0 || d2 <= 1.0e-10 { continue }
+        let d = std.f32.sqrt(d2)
+        let dir = v.scale(1.0/d)
+        let cosine = dir.z*std.f32.abs(dir.dot(e.normal))
+        if cosine == 0.0 { continue }
+        let r = ray(p,dir)
+        let visible = segment_filter(view.scene,r,d,0)
+        if visible.max() <= 0.0 { continue }
+        let transmission = visible.hadamard(liquid_filter(view,r,d))
+        sum = sum.mad(e.flux.hadamard(transmission),cosine/d2)
+    }
+    sum
+}
+
+priv fn floor_map(opt: FloorSettings) -> CausticMap {
+    let n = opt.resolution
+    let inv = n.to_f32()/(2.0*opt.radius)
+    CausticMap { width:n,height:n,lo_x:opt.center.x-opt.radius,lo_y:opt.center.y-opt.radius,
+                 inv_dx:inv,inv_dy:inv,receiver_z:opt.center.z,z_tolerance:0.00001,
+                 energy:Vec.filled<V3>(n*n,ZERO) }
+}
+
+priv fn floor_texel(view: View,points: [Emitter],opt: FloorSettings,i: u64) -> V3 {
+    let dx = 2.0*opt.radius/opt.resolution.to_f32()
+    let p = v3(opt.center.x-opt.radius+(0.5+(i%opt.resolution).to_f32())*dx,
+               opt.center.y-opt.radius+(0.5+(i/opt.resolution).to_f32())*dx,opt.center.z)
+    floor_irradiance(view,points,p)
+}
+
+/// Enable card lighting and cache the finite emitters above a matte floor.
+/// Rebuild after changing geometry, cards, liquid or particle pigments.
+pub fn View.build_floor_lighting(mut view: View,opt: FloorSettings) fails { Error } {
+    opt.validate()?
+    view.validate()?
+    let points = disk_samples(view.scene.cards,opt.samples)
+    let map = floor_map(opt)
+    for i in 0..map.energy.len() { map.energy[i] = floor_texel(view,points,opt,i) }
+    view.scene.direct_cards = true
+    view.scene.floor_light = map
+}
+
+pub fn View.build_floor_lighting_parallel(mut view: View,opt: FloorSettings)
+    needs { std.tasks.Tasks } fails { Error } {
+    opt.validate()?
+    view.validate()?
+    let points = disk_samples(view.scene.cards,opt.samples)
+    let map = floor_map(opt)
+    std.tasks.par_for_chunks_mut(mut map.energy,64) { chunk,mut dst =>
+        for i in 0..dst.len() { dst[i] = floor_texel(view,points,opt,64*chunk+i) }
+    }
+    view.scene.direct_cards = true
+    view.scene.floor_light = map
+}
+
+// Fade into the centre-ray approximation near the finite atlas edge.
+priv fn floor_weight(m: CausticMap,p: V3,n: V3) -> f32 {
+    if m.width == 0 || n.z < 0.9999 || std.f32.abs(p.z-m.receiver_z) > m.z_tolerance { return 0.0 }
+    let x = (p.x-m.lo_x)*m.inv_dx
+    let y = (p.y-m.lo_y)*m.inv_dy
+    let edge = std.num.min(std.num.min(x,m.width.to_f32()-x),std.num.min(y,m.height.to_f32()-y))
+    deluge.ease(edge/6.0)
+}
