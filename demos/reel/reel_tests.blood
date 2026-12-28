@@ -1,6 +1,6 @@
 namespace reel
 
-test "the reel preserves every lobby exposure and opens onto that exact first frame" {
+test "the reel opens onto the lobby and dips to black across the first study cut" {
     assert LENGTH == 64*24 && CARD == 4*24 && LOBBY == 24*24
     assert STUDIES == 28*24 && END_CARD == 60*24
     assert number(1) == "0001" && number(LENGTH) == "1536"
@@ -12,6 +12,18 @@ test "the reel preserves every lobby exposure and opens onto that exact first fr
     assert first.max() == 0.0 && last.max() == 0.0
     assert dry.x == 80.0 && dry.y == 90.0 && dry.z == 100.0
     for f in 1..CARD { assert cue(f,false).open >= cue(f-1,false).open }
+    for f in 0..LENGTH {
+        let gain = dip_to_black(f)
+        if f <= STUDIES-20 || f >= STUDIES+14 { assert gain == 1.0 }
+        else if f >= STUDIES-2 && f <= STUDIES+1 { assert gain == 0.0 }
+        else if f < STUDIES { assert gain > 0.0 && gain < dip_to_black(f-1) }
+        else { assert gain > 0.0 && gain < dip_to_black(f+1) }
+    }
+    let rgb = [255u8,64,0]
+    attenuate(mut rgb,dip_to_black(STUDIES-11))
+    assert rgb[0] == 128 && rgb[1] == 32 && rgb[2] == 0
+    attenuate(mut rgb,dip_to_black(STUDIES))
+    assert rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0
 }
 
 test "comparison labels change on the same frames as the two render wipes" {

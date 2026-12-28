@@ -136,7 +136,7 @@ To rebuild the README layouts without rendering the scene, extract the [twelve r
 
 [Download the 64-second film](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4). A brass dial opens the title at 0:00, then the full elevator take plays from 0:04. Each study lasts four seconds. The closing card starts at 1:00. Select the optional English subtitle track for [timed visual descriptions](reel/description.vtt).
 
-The title plays in silence. At 0:04 the elevator recording begins. In the standalone film the audio fades over the final 1.25 seconds. The showreel keeps the tail of the same recording and crossfades it into an orchestral cue generated with Sound from 0:28 to 0:29.95. The strings continue through the closing card. Deluge and Optics produce no audio.
+The title plays in silence. At 0:04 the elevator recording begins. In the standalone film the audio fades over the final 1.25 seconds. In the showreel the red wash fades to black over 18 frame intervals. The image stays black for four frames around 0:28, then the first study fades in. From 0:28 to 0:29.6, the elevator recording fades into soft strings and a sustained pad generated with Sound. The music dies away during the closing card. Deluge and Optics produce no audio.
 
 | Start | Study | What to watch |
 | --- | --- | --- |
