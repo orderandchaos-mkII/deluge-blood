@@ -1,28 +1,30 @@
 namespace reel
 
-test "the reel opens onto the lobby and dips to black across the first study cut" {
-    assert LENGTH == 64*24 && CARD == 4*24 && LOBBY == 24*24
-    assert STUDIES == 28*24 && END_CARD == 60*24
-    assert number(1) == "0001" && number(LENGTH) == "1536"
+test "the elevator and technology reel have independent fades, titles and lengths" {
+    assert duration(true) == 28*24 && CARD == 4*24 && LOBBY == 24*24
+    assert duration(false) == 40*24 && END_CARD == 36*24
+    assert number(1) == "0001" && number(LOBBY) == "0576"
     let plate = [80u8,90,100]
     let mask = [0u8]
-    let first = title_pixel(cue(0,false),plate,mask,0,0)
-    let dry = title_pixel(cue(CARD-1,false),plate,mask,0,0)
-    let last = title_pixel(cue(CARD-1,true),plate,mask,0,0)
-    assert first.max() == 0.0 && last.max() == 0.0
-    assert dry.x == 80.0 && dry.y == 90.0 && dry.z == 100.0
-    for f in 1..CARD { assert cue(f,false).open >= cue(f-1,false).open }
-    for f in 0..LENGTH {
-        let gain = dip_to_black(f)
-        if f <= STUDIES-20 || f >= STUDIES+14 { assert gain == 1.0 }
-        else if f >= STUDIES-2 && f <= STUDIES+1 { assert gain == 0.0 }
-        else if f < STUDIES { assert gain > 0.0 && gain < dip_to_black(f-1) }
-        else { assert gain > 0.0 && gain < dip_to_black(f+1) }
+    let first = title_pixel(cue(0),plate,mask,0,0)
+    let dry = title_pixel(cue(CARD-1),plate,mask,0,0)
+    assert first.max() == 0.0 && dry.x == 80.0 && dry.y == 90.0 && dry.z == 100.0
+    for f in 1..CARD { assert cue(f).open >= cue(f-1).open }
+    assert card_fade(0) == 0.0 && card_fade(CARD-1) == 0.0 && card_fade(CARD/2) == 1.0
+    for f in 0..LOBBY_END {
+        let gain = picture_gain(f,true)
+        if f <= LOBBY_END-20 { assert gain == 1.0 }
+        else if f >= LOBBY_END-2 { assert gain == 0.0 }
+        else { assert gain > 0.0 && gain < picture_gain(f-1,true) }
     }
+    assert picture_gain(CARD,false) == 0.0 && picture_gain(END_CARD-1,false) == 0.0
+    for f in CARD+1..CARD+11 { assert picture_gain(f,false) > picture_gain(f-1,false) }
+    for f in CARD+10..END_CARD-9 { assert picture_gain(f,false) == 1.0 }
+    for f in END_CARD-9..END_CARD { assert picture_gain(f,false) < picture_gain(f-1,false) }
     let rgb = [255u8,64,0]
-    attenuate(mut rgb,dip_to_black(STUDIES-11))
+    attenuate(mut rgb,picture_gain(LOBBY_END-11,true))
     assert rgb[0] == 128 && rgb[1] == 32 && rgb[2] == 0
-    attenuate(mut rgb,dip_to_black(STUDIES))
+    attenuate(mut rgb,picture_gain(LOBBY_END-1,true))
     assert rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0
 }
 

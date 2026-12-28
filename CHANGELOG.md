@@ -34,7 +34,7 @@ This minor release adds public Blood APIs and keeps the 1.0 entry points, unweig
 - Export an interactive WebGPU snapshot. Correct the GPU classifier, transfer example and readback. Keep the optional host ABI at `0x0100_0000` and report insufficient checkpoint and particle capacity.
 - Add a procedural lobby for checkouts without a projection plate. Extend the elevator simulation automatically when the wave reaches the lens late.
 - Keep the elevator lights clear of the inlets so refracted rays see the doors through the wave. Stream the edit directly to FFmpeg to avoid a second copy of the frames.
-- Verify the two-library ZIP, runnable README examples, native bindings and Wasm exports. Add the [chaptered showreel](demos/README.md#showreel) and twelve stills from the new elevator render.
+- Verify the two-library ZIP, runnable README examples, native bindings and Wasm exports. Add a [standalone elevator film](demos/README.md#elevator), twelve stills and a separate [technical showreel](demos/README.md#showreel) with eight annotated studies.
 
 ### Upgrading from 1.0
 

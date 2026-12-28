@@ -100,7 +100,7 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 
 ## Elevator
 
-[*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) is a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
+[*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
 ![The geometric set in four stages, from the empty brass and enamel lobby through the incoming wave and spray](elevator/lobby.jpg)
 
@@ -119,11 +119,11 @@ WIDTH=1920 SAMPLES=28 DETAIL=2.4 CELL_MM=32 COAT_PPM=380 KEEP_CACHE=1 \
 
 The [inlets](elevator/inlets.blood) and [floor profile](elevator/floor.blood) are art directed. The shot uses 23.6 m/s² downward acceleration, 99.5% FLIP, zero explicit viscosity and four surface smoothing passes. It illustrates the toolkit and uses no measured blood rheology.
 
-The opening holds for 1.5 seconds. The [camera gate](elevator/time.blood) measures how much of a 96 × 54 ray grid the wave covers near a shield 24 cm from the lens. It aligns the 1.2% crossing with 21 seconds on screen and keeps enough states to finish the remaining three seconds. The script captures 176–216 states at 192 Hz. A late or missing impact beyond that budget stops the take.
+The shot holds for 1.5 seconds. All times in the simulation logs start after the four-second title. The [camera gate](elevator/time.blood) measures how much of a 96 × 54 ray grid the wave covers near a shield 24 cm from the lens. It aligns the 1.2% crossing with 21 seconds into the shot (0:25 in the titled film) and keeps enough states to finish the remaining three seconds. The script captures 176–216 states at 192 Hz. A late or missing impact beyond that budget stops the take.
 
 In the 32 mm release solve, the crossing came at sample 134.6367, about 0.701 seconds into the simulation. The last displayed exposure uses sample 154.9107. The full 176-state cache took 709 substeps and ended with 2,223,271 markers, representing 9.107 m³. The deposition pass logged 261,306 primary contacts and 4,095 spray impacts.
 
-The script prints the take directory. Set `take` below to that directory. Each take contains the timing, measurement, deposition and camera cue files. [`frontpiece.sh`](elevator/frontpiece.sh) checks for 12 distinct images and writes the desktop and mobile layouts under `docs/`. The optional second argument saves the 12 unchanged PNGs in a ZIP. To produce just the layouts, omit the second argument and supply either the frames directory or a 24-second movie.
+The script prints the take directory. Set `take` below to that directory. Each take contains the timing, measurement, deposition and camera cue files. [`frontpiece.sh`](elevator/frontpiece.sh) checks for 12 distinct images and writes the desktop and mobile layouts under `docs/`. The optional second argument saves the 12 unchanged PNGs in a ZIP. To produce just the layouts, omit the second argument and supply the frames directory, the 24-second shot or the 28-second film. The script detects the title from the frame count.
 
 ```sh
 take=.work/your-take
@@ -132,22 +132,28 @@ demos/elevator/frontpiece.sh "$take/frames" output/stills.zip
 
 To rebuild the README layouts without rendering the scene, extract the [twelve release stills](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Stills.zip) and pass the extracted `elevator/` directory to `demos/elevator/frontpiece.sh`. Keep the original frame numbers.
 
+To assemble the titled film, use the 1920 × 1080 frames from the take. The [Blood title](reel/cards.blood) opens onto the held lobby frame. The final red wash fades to black. The optional English [visual descriptions](reel/elevator.vtt) follow the shot. The release recording fades over the last 1.25 seconds.
+
+```sh
+demos/reel/encode.sh elevator "$take/frames"
+```
+
 ## Showreel
 
-[Download the 64-second film](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4). A brass dial opens the title at 0:00, then the full elevator take plays from 0:04. Each study lasts four seconds. The closing card starts at 1:00. Select the optional English subtitle track for [timed visual descriptions](reel/description.vtt).
+[Watch the 40-second technical reel](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4). It runs independently of the elevator film. Two crossing waves animate the [title graphics](reel/technical.blood). The first study starts at 0:04 and the closing card at 0:36. Each study has a short on-screen note. Select the English subtitle track for [visual descriptions](reel/description.vtt).
 
-The title plays in silence. At 0:04 the elevator recording begins. In the standalone film the audio fades over the final 1.25 seconds. In the showreel the red wash fades to black over 18 frame intervals. The image stays black for four frames around 0:28, then the first study fades in. From 0:28 to 0:29.6, the elevator recording fades into low strings. An original orchestral score generated with Sound rises and recedes in four waves across the eight studies. The final chord trails off as the closing card appears. Deluge and Optics produce no audio.
+The four-second title plays in silence. An original electronic score generated with Sound pairs muted plucked strings with a soft bass pulse. Deluge and Optics produce no audio.
 
 | Start | Study | What to watch |
 | --- | --- | --- |
-| 0:28 | Surface tension | The edge of the rising crown pulls into beads. |
-| 0:32 | Buoyancy | Uneven pressure across the submerged faces lifts and turns the crate. |
-| 0:36 | Viscosity | The red Carreau fluid thins under shear. The amber model approximates a yield stress with a [capped Bingham law](../API.md#viscosity-and-shear). |
-| 0:40 | Two liquids | Blue has a density of 1,350 kg/m³ and gold 680 kg/m³. Both carry their own pigment. |
-| 0:44 | Whitewater | Spray returns to the surface as foam or plunges below as bubbles. |
-| 0:48 | Caustics | The moving surface focuses light onto the tiled floor. |
-| 0:52 | Dynamic range | Compare bright reflections under Clamp, Reinhard, the ACES fit and AgX. |
-| 0:56 | Denoising | Compare the normal and depth guides, the raw exposure and the filtered result. |
+| 0:04 | Surface tension | The edge of the rising crown pulls into beads. |
+| 0:08 | Buoyancy | Uneven pressure across the submerged faces lifts and turns the crate. |
+| 0:12 | Viscosity | The red Carreau fluid thins under shear. The amber model approximates a yield stress with a [capped Bingham law](../API.md#viscosity-and-shear). |
+| 0:16 | Two liquids | Blue has a density of 1,350 kg/m³ and gold 680 kg/m³. Both carry their own pigment. |
+| 0:20 | Whitewater | Spray returns to the surface as foam or plunges below as bubbles. |
+| 0:24 | Caustics | The moving surface focuses light onto the tiled floor. |
+| 0:28 | Dynamic range | Compare bright reflections under Clamp, Reinhard, the ACES fit and AgX. |
+| 0:32 | Denoising | Compare the normal and depth guides, the raw exposure and the filtered result. |
 
 Build the studies and render a single test image. The last argument `still` traces just the scene’s selected pose. A positive integer instead renders at that frame stride while advancing the full simulation.
 
@@ -157,19 +163,24 @@ tools/blood build showcase.main --opt 3 -o .work/showcase
 .work/showcase tension output/stills 96 960 540 6 still
 ```
 
-For the full reel, use the 1920 × 1080 elevator frames retained above. Render 96 matching frames for each study. The [Blood editor](reel/) draws the title, animates the dial, adds the notes and makes the transitions. FFmpeg rasterizes text and encodes the film with eleven chapter marks. It needs `drawtext`, libx264, WebVTT and the `mov_text` encoder. Set `FONT_SERIF`, `FONT_SANS`, `FONT_BODY` and `FONT_LABEL` to installed font paths if the macOS or DejaVu defaults are unavailable.
+For the full technical reel, render 96 frames at 1920 × 1080 for each study. The [Blood editor](reel/) draws the graphics, adds notes and animates the transitions. FFmpeg rasterizes text and encodes both films. It needs `drawtext`, libx264, WebVTT and the `mov_text` encoder. Set `FONT_SERIF`, `FONT_SANS`, `FONT_BODY` and `FONT_LABEL` to installed font paths if the macOS or DejaVu defaults are unavailable.
 
 ```sh
 for scene in tension rigid rheology multiphase whitewater caustics hdr aov
 do
     .work/showcase "$scene" ".work/studies/$scene" 96 1920 1080 20
 done
-demos/reel/encode.sh "$take/frames" .work/studies
+demos/reel/encode.sh studies .work/studies
 ```
 
-The encoder accepts an optional third argument for a local WAV mix. The default output is `output/showcase/Deluge-v1.1.0-Showreel.mp4` at 24 fps. Set `OUTPUT` to change it. Blood streams the edited frames directly to FFmpeg to save disk space. Set `KEEP_CACHE=1` for this command if you need a second set of PNGs with the titles and notes baked in.
+Both edits start with four seconds of silence. To add sound, pass a local WAV as a third argument. Its first sample lands at 0:04. Supply 24 seconds for `elevator` or 36 seconds for `studies`. The encoder pads a shorter recording with silence and trims a longer one. Omit the WAV to make a silent film.
 
-The script checks that Blood completed the edit, decodes all 1,536 frames, checks all sixteen subtitle cues and verifies the audio length if present before installing the result.
+| Edit | Default file under `output/showcase/` | Frames | Chapters | Description cues |
+| --- | --- | ---: | ---: | ---: |
+| `elevator` | `Deluge-v1.1.0-Elevator.mp4` | 672 | 2 | 7 |
+| `studies` | `Deluge-v1.1.0-Showreel.mp4` | 960 | 10 | 10 |
+
+Set `OUTPUT` to change the destination. Blood streams the edit to FFmpeg. Set `KEEP_CACHE=1` to keep a second set of PNGs with the graphics baked in. Before installing the film, the encoder checks the frame sequence, decodes the visual descriptions and verifies the audio timing when present.
 
 ### Denoising check
 

@@ -1,65 +1,41 @@
 WEBVTT
 
 00:00:00.000 --> 00:00:04.000
-A brass dial turns over the title.
-Deluge · Fluid simulation in Blood
+Deluge + Optics
+Blue points trace a moving wave.
 
-00:00:04.000 --> 00:00:07.500
-The Shinning Elevator
-Two red lifts face an empty lobby.
-
-00:00:07.500 --> 00:00:11.500
-Dark red liquid pushes through the gaps
-beside the doors and spreads across the floor.
-
-00:00:11.500 --> 00:00:16.000
-A wave curls in from the left.
-Droplets break off the crest.
-
-00:00:16.000 --> 00:00:20.000
-The surge runs up the walls
-and starts to turn a chair.
-
-00:00:20.000 --> 00:00:24.500
-The chair swings round as the lobby
-fills with a rolling sheet of red.
-
-00:00:24.500 --> 00:00:28.000
-The wave covers the lens.
-Deep red fades to black.
-
-00:00:28.000 --> 00:00:32.000
+00:00:04.000 --> 00:00:08.000
 Surface tension pulls the rim
 of a liquid crown into beads.
 
-00:00:32.000 --> 00:00:36.000
+00:00:08.000 --> 00:00:12.000
 Uneven water pressure lifts
 and turns a wooden crate.
 
-00:00:36.000 --> 00:00:40.000
+00:00:12.000 --> 00:00:16.000
 Red thins under shear and flows down steps.
 Amber mimics a yield stress.
 
-00:00:40.000 --> 00:00:44.000
+00:00:16.000 --> 00:00:20.000
 Two liquids meet at a faceted obstacle.
 Blue is nearly twice as dense as gold.
 
-00:00:44.000 --> 00:00:48.000
+00:00:20.000 --> 00:00:24.000
 Spray returns as surface foam
 or plunges below as bubbles.
 
-00:00:48.000 --> 00:00:52.000
+00:00:24.000 --> 00:00:28.000
 Ripples focus light into bright patterns
 called caustics on the tiles.
 
-00:00:52.000 --> 00:00:56.000
+00:00:28.000 --> 00:00:32.000
 Four curves handle bright reflections.
 Clamp · Reinhard · ACES fit · AgX
 
-00:00:56.000 --> 00:01:00.000
+00:00:32.000 --> 00:00:36.000
 A waterfall reveals the normals and depth
 that guide the denoising filter.
 
-00:01:00.000 --> 00:01:04.000
+00:00:36.000 --> 00:00:40.000
 Deluge + Optics 1.1.0 · Written in Blood
 github.com/orderandchaos-mkII/deluge-blood

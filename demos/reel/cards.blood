@@ -30,7 +30,6 @@ priv fn put(mut dst: [u8],i: u64,c: optics.V3) {
 @derive(Copy)
 priv struct Cue {
     frame: u64
-    closing: bool
     open: f32
     fade: f32
     needle: f32
@@ -40,18 +39,18 @@ priv struct Cue {
     sub: f32
 }
 
-priv fn cue(frame: u64,closing: bool) -> Cue {
+priv fn cue(frame: u64) -> Cue {
     let t = frame.to_f32()/24.0
     let turn = ramp(t,0.0,2.58)
-    let angle = if closing { 0.0f32 } else {
+    let angle = {
         -1.32*(1.0-turn)+0.039*ramp(t,2.39,2.63)*(1.0-ramp(t,2.63,2.86))
     }
-    let open = if closing { 0.0f32 } else { 966.0*ramp(t,3.08,3.95) }
-    let fade = if closing { ramp(t,0.0,0.26)*ramp(t,3.94,3.23) } else { ramp(t,0.0,0.48) }
-    let light = if closing { 0.8f32 } else { ramp(t,2.42,2.65) }
-    let title = if closing { ramp(t,0.05,0.42) } else { ramp(t,0.23,0.86)*ramp(t,3.19,2.91) }
-    let sub = if closing { ramp(t,0.23,0.67) } else { ramp(t,0.65,1.11)*ramp(t,3.12,2.86) }
-    Cue { frame,closing,open,fade,needle:angle,light,glint:1470.0*ramp(t,0.03,3.05)-720.0,type:title,sub }
+    let open = 966.0*ramp(t,3.08,3.95)
+    let fade = ramp(t,0.0,0.48)
+    let light = ramp(t,2.42,2.65)
+    let title = ramp(t,0.23,0.86)*ramp(t,3.19,2.91)
+    let sub = ramp(t,0.65,1.11)*ramp(t,3.12,2.86)
+    Cue { frame,open,fade,needle:angle,light,glint:1470.0*ramp(t,0.03,3.05)-720.0,type:title,sub }
 }
 
 @inline(always)
@@ -135,7 +134,7 @@ priv fn title_pixel(t: Cue,plate: [u8],mask: [u8],px: u64,py: u64) -> optics.V3 
     let c = panel(x,y,t)
     let shift = if x > 0.0 { -t.open } else { t.open }
     c = dial(c,x+shift,348.0-y,t)
-    let divider = if t.closing { 614.0f32 } else { 643.0f32 }
+    let divider = 643.0f32
     let rule = stroke(y-divider,0.83)*ramp(a,172.0,170.0)*ramp(a,15.0,17.0)
     let gem = ramp(std.f32.abs(y-divider)+a,6.5,5.0)
     c = c.mix(BRASS,0.8*t.type*rule).mix(SCARLET,t.type*gem)
@@ -153,9 +152,9 @@ priv fn title_pixel(t: Cue,plate: [u8],mask: [u8],px: u64,py: u64) -> optics.V3 
     c
 }
 
-priv fn card_image(mask: optics.Image,plate: optics.Image,frame: u64,closing: bool) -> optics.Image
+priv fn card_image(mask: optics.Image,plate: optics.Image,frame: u64) -> optics.Image
     needs { std.tasks.Tasks } {
-    let c = cue(frame,closing)
+    let c = cue(frame)
     let image = optics.Image.black(WIDTH,HEIGHT,3)
     std.tasks.par_for_chunks_mut(mut image.pixels,WIDTH*3) { y,mut row =>
         for x in 0..WIDTH { put(mut row,x*3,title_pixel(c,plate.pixels,mask.pixels,x,y)) }

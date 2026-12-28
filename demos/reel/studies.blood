@@ -69,8 +69,8 @@ priv fn note(mut img: optics.Image,mask: optics.Image,alpha: f32) {
 
 priv fn study(masks: str,dir: str,n: u64) -> optics.Image
     needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
-    let index = (n-STUDIES)/CARD
-    let f = (n-STUDIES)%CARD
+    let index = (n-CARD)/CARD
+    let f = (n-CARD)%CARD
     let name = scene_name(index)
     let img = read_image("$dir/$name/${number(f+1)}.png",WIDTH,HEIGHT,3)?
     let text = read_image("$masks/$name.png",WIDTH,210,1)?

@@ -1,10 +1,12 @@
 #!/bin/sh
 # Compose the README sequence from the selected original PNGs or a
-# 576-frame take. With no argument, use the local finished movie.
+# 576-frame take or the separately titled release film.
 set -eu
 [ "$#" -le 2 ] || { echo 'Usage: frontpiece.sh [FRAMES|MOVIE [STILLS.zip]]' >&2; exit 2; }
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)
-src=${1:-"$root/output/Deluge.mp4"}
+default="$root/output/showcase/Deluge-v1.1.0-Elevator.mp4"
+if [ ! -f "$default" ]; then default="$root/output/Deluge.mp4"; fi
+src=${1:-"$default"}
 archive=${2:-}
 if [ -n "$archive" ]; then
     [ -d "$src" ] || { echo 'The stills ZIP needs an original PNG sequence.' >&2; exit 2; }
@@ -22,7 +24,20 @@ fi
 # one-based, so exposure 36 is 0037.png in the take.
 selection=
 set --
-if [ -d "$src" ]; then src=$(CDPATH='' cd "$src" && pwd); fi
+if [ -d "$src" ]; then
+    src=$(CDPATH='' cd "$src" && pwd)
+else
+    # Count the decoded exposures, including the tail after the last still.
+    # A title changes the offsets even if the file has been renamed.
+    "$ffmpeg" -nostdin -loglevel error -xerror -i "$src" -map 0:v:0 \
+        -vf scale=16:9 -fps_mode passthrough -f framemd5 "$stage/movie.md5"
+    grep -q '^#tb 0: 1/24' "$stage/movie.md5" || { echo 'Expected 24 fps.' >&2; exit 1; }
+    case "$(awk '!/^#/ {n++} END {print n+0}' "$stage/movie.md5")" in
+        576) offset=0 ;;
+        672) offset=96 ;;
+        *) echo 'Expected a 24-second take or 28-second elevator film.' >&2; exit 1 ;;
+    esac
+fi
 if [ -n "$archive" ]; then mkdir -p "$stage/elevator"; fi
 for frame in 36 137 191 230 266 305 341 375 410 450 490 511; do
     if [ -d "$src" ]; then
@@ -31,7 +46,7 @@ for frame in 36 137 191 230 266 305 341 375 410 450 490 511; do
         set -- "$@" "$src/$name"
         if [ -n "$archive" ]; then cp "$src/$name" "$stage/elevator/$name"; fi
     else
-        selection="${selection}${selection:++}eq(n,$frame)"
+        selection="${selection}${selection:++}eq(n,$((frame+offset)))"
     fi
 done
 # Preserve the full frame and let each exposure fill a tile without type.

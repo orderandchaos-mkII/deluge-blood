@@ -1,0 +1,85 @@
+// A projected sheet of sample points for the technical title and credit.
+// The two crossing waves here are procedural title graphics.
+namespace reel
+
+priv fn card_fade(frame: u64) -> f32 {
+    let f = frame.to_f32()
+    ramp(f,0.0,11.0)*ramp(f,95.0,79.0)
+}
+
+priv fn dot(mut rgb: [u8],x: f32,y: f32,radius: f32,c: optics.V3) {
+    let margin = radius+1.0
+    if x < -margin || x > WIDTH.to_f32()+margin || y < -margin || y > HEIGHT.to_f32()+margin { return }
+    let x0 = deluge.cap(x-margin,0.0,WIDTH.to_f32()).to_u64()
+    let x1 = deluge.cap(x+margin+1.0,0.0,WIDTH.to_f32()).to_u64()
+    let y0 = deluge.cap(y-margin,0.0,HEIGHT.to_f32()).to_u64()
+    let y1 = deluge.cap(y+margin+1.0,0.0,HEIGHT.to_f32()).to_u64()
+    for py in y0..y1 {
+        let dy = py.to_f32()-y
+        for px in x0..x1 {
+            let dx = px.to_f32()-x
+            let i = (py*WIDTH+px)*3
+            let alpha = optics.saturate(radius+0.5-std.f32.sqrt(dx*dx+dy*dy))
+            put(mut rgb,i,read_rgb(rgb,i).mad(c,alpha))
+        }
+    }
+}
+
+priv fn samples(mut rgb: [u8],t: f32,fade: f32) {
+    // Draw from the far edge towards the camera. Compress the horizontal
+    // spacing under the crests and pick out one moving row in gold.
+    for j in 0..88u64 {
+        let v = j.to_f32()/87.0
+        let z = 1.0-v
+        let scale = 1.0/(1.0+z*1.47)
+        let haze = ramp(v,0.0,0.25)*ramp(v,1.09,0.90)
+        let front = bell((v-0.73)/0.23)
+        let track = j == 51
+        for i in 0..341u64 {
+            let u = (i.to_f32()-170.0)*15.0
+            let (s1,c1) = std.f32.sin_cos(0.0044*u+6.2*z-1.72*t)
+            let (s2,c2) = std.f32.sin_cos(0.0027*u-12.7*z+1.15*t)
+            let (s3,c3) = std.f32.sin_cos(0.009*u+20.0*z-2.2*t)
+            let height = 120.0*s1+69.0*s2+18.0*s3
+            let x = 960.0+scale*(u+57.0*c1+27.0*c2+6.0*c3)
+            let y = 508.0+scale*(618.0-height)
+            let rim = ramp(height,-110.0,175.0)
+            let intensity = (0.19+0.62*rim+0.12*front)*fade*haze
+            let tint = if track { BRASS.mix(IVORY,0.45) }
+                else { optics.v3(36.0,101.0,142.0).mix(optics.v3(160.0,244.0,248.0),rim) }
+            let radius = (1.32+0.7*front+0.43*rim)*scale
+            if track { dot(mut rgb,x,y,1.55*radius,tint.scale(fade*haze)) }
+            else { dot(mut rgb,x,y,radius,tint.scale(intensity)) }
+        }
+    }
+}
+
+priv fn tech_card(mask: optics.Image,frame: u64,closing: bool) -> optics.Image
+    needs { std.tasks.Tasks } {
+    let t = frame.to_f32()/24.0
+    let fade = card_fade(frame)
+    let image = optics.Image.black(WIDTH,HEIGHT,3)
+    let reveal = ramp(t,0.0,0.68)
+    let sub = ramp(t,0.34,0.87)
+    std.tasks.par_for_chunks_mut(mut image.pixels,WIDTH*3) { y,mut row =>
+        let sy = y.to_f32()
+        let depth = bell((sy-810.0)/288.0)
+        for x in 0..WIDTH {
+            let sx = x.to_f32()-960.0
+            let distance = std.f32.abs(sx)
+            let pool = depth*bell(sx/829.0)
+            let c = optics.v3(4.0,8.0,14.0).mad(optics.v3(5.0,26.0,38.0),pool)
+            let ink = mask.pixels[y*WIDTH+x].to_f32()/255.0
+            let rule = stroke(sy-474.5,0.95)*ramp(distance,214.0*reveal+1.0,214.0*reveal)
+            c = c.mix(BRASS,rule*reveal)
+            if y < 470 {
+                c = c.mix(optics.v3(236.0,246.0,251.0),ink*reveal)
+            } else {
+                c = c.mix(IVORY,ink*sub)
+            }
+            put(mut row,3*x,c.scale(fade))
+        }
+    }
+    samples(mut image.pixels,if closing { t+36.0 } else { t },fade)
+    image
+}

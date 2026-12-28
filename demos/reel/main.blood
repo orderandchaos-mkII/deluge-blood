@@ -1,19 +1,25 @@
-// Master timeline, zero-based at 24 fps. PNG files count from one.
+// Independent edits, zero-based at 24 fps. PNG files count from one.
 namespace reel
 
 priv const WIDTH: u64 = 1920
 priv const HEIGHT: u64 = 1080
 priv const CARD: u64 = 96
 priv const LOBBY: u64 = 576
-priv const STUDIES: u64 = CARD+LOBBY
-priv const END_CARD: u64 = STUDIES+8*CARD
+priv const LOBBY_END: u64 = CARD+LOBBY
+priv const END_CARD: u64 = CARD+8*CARD
 priv const LENGTH: u64 = END_CARD+CARD
 
-// Fade the whole image, including the first caption. Hold black for two
-// exposures either side of the chapter boundary without moving the cut.
-priv fn dip_to_black(n: u64) -> f32 {
-    let x = n.to_f32()-STUDIES.to_f32()
-    if n < STUDIES { ramp(x,-2.0,-20.0) } else { ramp(x,1.0,14.0) }
+priv fn duration(elevator: bool) -> u64 { if elevator { LOBBY_END } else { LENGTH } }
+
+priv fn picture_gain(n: u64,elevator: bool) -> f32 {
+    if elevator {
+        // Let the lens wash settle to black over 18 frame intervals.
+        return ramp(n.to_f32()-LOBBY_END.to_f32(),-2.0,-20.0)
+    }
+    // The two technical cards handle their own fades. Bring the first
+    // drop up from black, then let the last study settle before the credit.
+    if n < CARD || n >= END_CARD { return 1.0 }
+    ramp(n.to_f32()-CARD.to_f32(),0.0,10.0)*ramp(n.to_f32()-END_CARD.to_f32(),-1.0,-10.0)
 }
 
 priv fn attenuate(mut rgb: [u8],gain: f32) {
@@ -35,19 +41,26 @@ pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio }
     fails { std.sys.IoError,std.Malformed,std.Overflow } {
     let args = std.os.args()
     if args.len() < 4 || args.len() > 7 {
-        std.sys.Stdio.eprintln("Usage: reel MASKS LOBBY STUDIES OUT|- [begin [end [stride]]]")
+        std.sys.Stdio.eprintln("Usage: reel MASKS elevator|studies FRAMES OUT|- [begin [end [stride]]]")
         fail std.Malformed { at:0 }
     }
+    let elevator = args[1] == "elevator"
+    if !elevator && args[1] != "studies" { fail std.Malformed { at:1 } }
+    let length = duration(elevator)
     let first = if args.len() < 5 { 0u64 } else { std.num.parse_u64(args[4])? }
-    let end = if args.len() < 6 { LENGTH } else { std.num.parse_u64(args[5])? }
+    let end = if args.len() < 6 { length } else { std.num.parse_u64(args[5])? }
     let stride = if args.len() < 7 { 1u64 } else { std.num.parse_u64(args[6])? }
-    if first >= end || end > LENGTH || stride == 0 || stride > LENGTH { fail std.Malformed { at:4 } }
+    if first >= end || end > length || stride == 0 || stride > length { fail std.Malformed { at:4 } }
     let out = args[3]
     let stream = out == "-"
     let mask = args[0]
-    let plate = read_image("${args[1]}/0037.png",WIDTH,HEIGHT,3)?
-    let intro = read_image("$mask/intro.png",WIDTH,HEIGHT,1)?
-    let outro = read_image("$mask/outro.png",WIDTH,HEIGHT,1)?
+    let frames = args[2]
+    let title = if elevator { "elevator" } else { "intro" }
+    let intro = read_image("$mask/$title.png",WIDTH,HEIGHT,1)?
+    // The doors reveal the first held exposure. The technical edit never
+    // reads the elevator frames, even for the opening and closing cards.
+    let second = if elevator { read_image("$frames/0037.png",WIDTH,HEIGHT,3)? }
+        else { read_image("$mask/outro.png",WIDTH,HEIGHT,1)? }
     let sc = optics.PngScratch.new()
     let buf = Vec.new<u8>()
     let source = std.bytes.Bytes.new()
@@ -55,23 +68,21 @@ pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio }
     let n = first
     provide { std.tasks.PoolTasks } {
         while n < end {
-            let gain = dip_to_black(n)
-            let data = if n >= CARD && n < STUDIES && gain == 1.0 {
-                let from = "${args[1]}/${number(n-CARD+1)}.png"
+            let gain = picture_gain(n,elevator)
+            let data = if elevator && n >= CARD && gain == 1.0 {
                 source.clear()
-                std.sys.Fs.read_into(from,mut source)?
+                std.sys.Fs.read_into("$frames/${number(n-CARD+1)}.png",mut source)?
                 source.view_of()
             } else {
-                let img = if n < CARD { card_image(intro,plate,n,false) }
-                    else if n < STUDIES { read_image("${args[1]}/${number(n-CARD+1)}.png",WIDTH,HEIGHT,3)? }
-                    else if n >= END_CARD { card_image(outro,plate,n-END_CARD,true) }
-                    else { study(mask,args[2],n)? }
+                let img = if elevator && n < CARD { card_image(intro,second,n) }
+                    else if elevator { read_image("$frames/${number(n-CARD+1)}.png",WIDTH,HEIGHT,3)? }
+                    else if n < CARD { tech_card(intro,n,false) }
+                    else if n >= END_CARD { tech_card(second,n-END_CARD,true) }
+                    else { study(mask,frames,n)? }
                 if gain < 1.0 { attenuate(mut img.pixels,gain) }
                 optics.png_encode_into(img.pixels,WIDTH,HEIGHT,3,mut sc,mut buf)
                 buf.view_of()
             }
-            // PNG is self-delimiting. Send the exact same bytes to the
-            // encoder or the optional cache, one exposure at a time.
             if stream { std.sys.Stdio.write_out(data)? }
             else { std.sys.Fs.write_atomic("$out/${number(n+1)}.png",data)? }
             n += stride
