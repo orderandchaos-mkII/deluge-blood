@@ -322,19 +322,47 @@ priv fn obj_turn(p: [f32], a: ObjCorner, b: ObjCorner, c: ObjCorner, axis: u64) 
     (p[j+u].to_f64()-x)*(p[k+v].to_f64()-y)-(p[j+v].to_f64()-y)*(p[k+u].to_f64()-x)
 }
 
+// Twice the signed area projected onto YZ, ZX and XY. Accumulate all
+// three components together, relative to the first point to keep small
+// polygons accurate at large offsets. The signed fan also covers concavity.
+priv fn obj_area_vector(p: [f32], face: [ObjCorner]) -> [f64; 3] {
+    let a = 3*face[0].vertex.to_u64()
+    let b = 3*face[1].vertex.to_u64()
+    let x = p[a].to_f64()
+    let y = p[a+1].to_f64()
+    let z = p[a+2].to_f64()
+    let ux = p[b].to_f64()-x
+    let uy = p[b+1].to_f64()-y
+    let uz = p[b+2].to_f64()-z
+    let nx = 0.0f64
+    let ny = 0.0f64
+    let nz = 0.0f64
+    for i in 2..face.len() {
+        let c = 3*face[i].vertex.to_u64()
+        let vx = p[c].to_f64()-x
+        let vy = p[c+1].to_f64()-y
+        let vz = p[c+2].to_f64()-z
+        nx += uy*vz-uz*vy
+        ny += uz*vx-ux*vz
+        nz += ux*vy-uy*vx
+        ux = vx; uy = vy; uz = vz
+    }
+    [nx,ny,nz]
+}
+
 // Project onto the dominant plane and clip ears for simple concave faces.
 // The common triangle path needs no projection, convex faces use a fan.
 priv fn obj_triangulate(p: [f32], mut face: Vec<ObjCorner>, mut out: Vec<ObjCorner>) fails { Error } {
     if face.len() < 3 { fail Error { kind:.InvalidBody,field:"obj.f",detail:"face requires at least three vertices" } }
     if face.len() > 3 {
-        let area = 0.0f64
-        let axis = 0u64
-        for a in 0..3u64 {
-            let sum = 0.0f64
-            for i in 1..face.len()-1 { sum += obj_turn(p,face[0],face[i],face[i+1],a) }
-            if std.f64.abs(sum) > std.f64.abs(area) { area = sum; axis = a }
+        let normal = obj_area_vector(p,face)
+        let axis = if std.f64.abs(normal[1]) > std.f64.abs(normal[0]) { 1u64 } else { 0u64 }
+        if std.f64.abs(normal[2]) > std.f64.abs(normal[axis]) { axis = 2 }
+        let area = normal[axis]
+        if area == 0.0 {
+            let first = face[0].vertex+1
+            fail Error { kind:.InvalidBody,field:"obj.f",detail:"degenerate polygon of ${face.len()} corners starting at vertex ${first}" }
         }
-        if area == 0.0 { fail Error { kind:.InvalidBody,field:"obj.f",detail:"degenerate polygon" } }
         let sign = if area < 0.0 { -1.0f64 } else { 1.0f64 }
         let n = face.len()
         let convex = for i in 0..n {
