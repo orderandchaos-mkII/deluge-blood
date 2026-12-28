@@ -69,6 +69,13 @@ test "OBJ retains independent vertex normals, triangulates concave faces and acc
     sharp.normals.clear()
     let again = parse_obj(std.text.from_utf8_lossy(sharp.to_obj()))?
     assert again.vertex_count() == 10 && again.normals.len() == 30
+
+    // Borrowed token boundaries must work with non-ASCII comments, CRLF,
+    // ignored texture indices, trailing spaces and no final newline.
+    let mixed = parse_obj("  # café\r\n\tv 0 0 0#α\r\nv 2e0 0 0\r\n v 0 -2 0\r\nvn 0 0 -1\r\nf 1/9/1\t2//-1 -1/8/1   ")?
+    assert mixed.indices == [0u32,1,2]
+    assert mixed.positions[3] == 2.0 && mixed.positions[7] == -2.0
+    assert mixed.normals[2] == -1.0 && mixed.normals[8] == -1.0
 }
 
 test "OBJ and SDF reject malformed geometry before indexing or allocation" {
@@ -90,7 +97,13 @@ test "voxelization handles centres on shared triangle diagonals at any scale or 
         let g = Grid.new(8.0*h,8.0*h,8.0*h,h)
         // Parse afresh for each scale. Check the imported geometry before
         // changing its coordinates or reversing the triangle winding.
-        let .Ok(m) = try parse_obj(cube) else { assert false; return }
+        let m = match try parse_obj(cube) {
+            .Ok(mesh) => mesh,
+            .Err(e) => {
+                std.test.fail_msg("cube import at spacing ${h} failed with ${e.summary()}")
+                return
+            }
+        }
         assert m.vertex_count() == 8 && m.triangle_count() == 12
         assert m.normals.len() == 24 && (try m.validate()).is_ok()
         check_manifold(m)

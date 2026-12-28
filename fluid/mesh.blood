@@ -270,32 +270,17 @@ pub fn Mesh.to_ply(m: Mesh) -> Vec<u8> {
     out
 }
 
-priv fn find_byte_slice(b: [u8], target: u8) -> Option<u64> {
-    for i in 0..b.len() {
-        if b[i] == target { return .Some(i) }
-    }
-    .None
+priv fn obj_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
 }
 
-priv fn trim_bytes(b: [u8]) -> [u8] {
-    let lo = 0u64
-    let hi = b.len()
-    while lo < hi && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 13u8) { lo += 1 }
-    while hi > lo && (b[hi - 1] == 32u8 || b[hi - 1] == 9u8 || b[hi - 1] == 13u8) { hi -= 1 }
-    b[lo..hi]
-}
-
-priv fn split_ws_bytes(b: [u8]) -> Vec<str> {
-    let out = Vec.new<str>()
-    let i = 0u64
-    let n = b.len()
-    while i < n {
-        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i += 1 }
-        let start = i
-        while i < n && b[i] != 32u8 && b[i] != 9u8 && b[i] != 13u8 { i += 1 }
-        if i > start { out.push(std.text.from_utf8_lossy(b[start..i])) }
-    }
-    out
+// Delimiters in OBJ are ASCII, so both ends are UTF-8 boundaries. Lend
+// tokens from the input, including a zero-length view at end of line.
+priv fn obj_token(line: str, mut at: u64) -> view str from { line } {
+    while at < line.len() && obj_space(line.byte(at)) { at += 1 }
+    let start = at
+    while at < line.len() && !obj_space(line.byte(at)) { at += 1 }
+    line[start..at]
 }
 
 priv fn obj_index(tok: str, count: u64) -> u32 fails { Error } {
@@ -314,14 +299,12 @@ priv struct ObjCorner {
 }
 
 priv fn obj_corner(tok: str, nv: u64, nn: u64) -> ObjCorner fails { Error } {
-    let tb = Vec.with_capacity<u8>(tok.len())
-    tb.push_str(tok)
-    let first = find_byte_slice(tb,47u8) ?? tb.len()
-    let vertex = obj_index(std.text.from_utf8_lossy(tb[..first]),nv)?
-    if first < tb.len() {
-        let tail = tb[first+1..]
-        if find_byte_slice(tail,47u8) is .Some(k) {
-            let normal = obj_index(std.text.from_utf8_lossy(tail[k+1..]),nn)?
+    let first = std.bytes.find_byte(tok,0,tok.len(),47u8)
+    let vertex = obj_index(tok[..first],nv)?
+    if first < tok.len() {
+        let second = std.bytes.find_byte(tok,first+1,tok.len(),47u8)
+        if second < tok.len() {
+            let normal = obj_index(tok[second+1..],nn)?
             return ObjCorner { vertex,normal:normal+1 }
         }
     }
@@ -439,29 +422,31 @@ pub fn parse_obj(src: str) -> Mesh fails { Error } {
     let normals = Vec.new<f32>()
     let corners = Vec.new<ObjCorner>()
     let face = Vec.new<ObjCorner>()
-    let buf = Vec.with_capacity<u8>(src.len())
-    buf.push_str(src)
-    let line_start = 0u64
-    while line_start < buf.len() {
-        let len = find_byte_slice(buf[line_start..],10u8) ?? (buf.len()-line_start)
-        let raw = buf[line_start..line_start+len]
-        let line = trim_bytes(raw[..find_byte_slice(raw,35u8) ?? raw.len()])
-        line_start += len+1
-        if line.is_empty() || (line[0] != 118u8 && line[0] != 102u8) { continue }
-        let parts = split_ws_bytes(line)
-        if parts[0] == "v" || parts[0] == "vn" {
-            if parts.len() < 4 { fail Error { kind:.InvalidBody,field:"obj.v",detail:"expected three coordinates" } }
-            for k in 1..4u64 {
-                let parsed: Option<f32> = try std.num.parse_f32(parts[k])
+    let at = 0u64
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src,mut at)
+        let line = src[start..std.bytes.find_byte(src,start,end,35u8)]
+        let pos = 0u64
+        let kind = obj_token(line,mut pos)
+        if kind == "v" || kind == "vn" {
+            for _ in 0..3u64 {
+                let tok = obj_token(line,mut pos)
+                if tok.is_empty() { fail Error { kind:.InvalidBody,field:"obj.v",detail:"expected three coordinates" } }
+                let parsed: Option<f32> = try std.num.parse_f32(tok)
                 if parsed is .Some(value) && std.f32.is_finite(value) {
-                    if parts[0] == "v" { m.positions.push(value) } else { normals.push(value) }
+                    if kind == "v" { m.positions.push(value) } else { normals.push(value) }
                 } else {
                     fail Error { kind:.InvalidBody,field:"obj.v",detail:"invalid coordinate" }
                 }
             }
-        } else if parts[0] == "f" {
+        } else if kind == "f" {
             face.clear()
-            for i in 1..parts.len() { face.push(obj_corner(parts[i],m.vertex_count(),normals.len()/3)?) }
+            while pos < line.len() {
+                let tok = obj_token(line,mut pos)
+                if tok.is_empty() { break }
+                face.push(obj_corner(tok,m.vertex_count(),normals.len()/3)?)
+            }
             obj_triangulate(m.positions,mut face,mut corners)?
         }
     }
