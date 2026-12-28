@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.1.0 (2026-12-27)
+## v1.1.0 (2026-12-28)
 
 This minor release adds public Blood APIs and keeps the 1.0 entry points, unweighted file layouts and host ABI. The [audit](docs/AUDIT.md) lists the failures that prompted each change and the measurements used to check it.
 
