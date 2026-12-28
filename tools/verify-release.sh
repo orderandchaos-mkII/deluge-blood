@@ -61,6 +61,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
 (
     cd "$stage"/unpacked/deluge-blood-*
     test ! -d .blood && test ! -d extras && test ! -d demos || exit 1
+    test -s docs/FREE_SURFACE.md && test -s docs/gravity.svg || exit 1
     cp package.lock ../pinned
     tools/blood pkg fetch
     tools/blood check

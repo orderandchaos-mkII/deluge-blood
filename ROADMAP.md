@@ -17,7 +17,7 @@ The [API contract](API.md) describes the stable 1.x entry points. The [audit](do
 
 The following are research questions. They carry no release date or compatibility promise.
 
-1. **Free surfaces.** Extend the [seed study](docs/AUDIT.md#sensitivity-to-marker-placement) with a model of the moving diaphragm. Measure sensitivity to contact and wall conditions at a fixed resolution. Investigate resolution-dependent curvature noise in the [free-drop experiment](docs/AUDIT.md#free-drops).
+1. **Free surfaces.** Investigate the [remaining pressure errors](docs/FREE_SURFACE.md#finer-grids-and-different-marker-placements) on fine cylinders at fixed physical width. Check how merging and splitting change the filtered jump. Trace the late rise in [wave speed](docs/FREE_SURFACE.md#sustained-motion) with different marker layouts. Extend the [column study](docs/AUDIT.md#sensitivity-to-marker-placement) with a moving diaphragm and vary wall conditions at fixed resolution.
 2. **Moving solids.** Compare the partitioned pressure coupling with a joint fluid and rigid-body solve over a range of density ratios. Measure added-mass stability and convergence of the voxel boundary under refinement.
 3. **Thin sheets.** Track topology, local thickness and temporal stability alongside extracted mesh volume. Compare the smoothed and raw fields at the same camera and ray budget.
 4. **Optics.** Measure caustic flux and penumbra error for more receiver geometries. Test disocclusions and refracted motion against high-sample moving references.

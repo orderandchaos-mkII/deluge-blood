@@ -35,7 +35,7 @@ if [ "$edit" != studies ]; then
 fi
 if [ "$edit" = elevator ]; then exit 0; fi
 mask intro 1920x1080 "$(center "$sans" 'DELUGE  +  OPTICS' 143 277),$(center "$label" 'F L U I D   S I M U L A T I O N   I N   B L O O D' 40 543)"
-mask outro 1920x1080 "$(center "$sans" 'DELUGE  +  OPTICS' 106 295),$(center "$label" 'V E R S I O N    1 . 1 . 0' 36 521),$(center "$body" 'github.com/orderandchaos-mkII/deluge-blood' 42 600)"
+mask outro 1920x1080 "$(center "$sans" 'DELUGE  +  OPTICS' 106 295),$(center "$label" 'V E R S I O N    1 . 1 . 1' 36 521),$(center "$body" 'github.com/orderandchaos-mkII/deluge-blood' 42 600)"
 
 note() {
     mask "$1" 1920x210 "drawtext=fontfile='$serif':text='$2':fontsize=86:fontcolor=white:x=90:y=61,drawtext=fontfile='$label':text='$3':fontsize=46:fontcolor=white:x=250:y=38,drawtext=fontfile='$body':text='$4':fontsize=53:fontcolor=white:x=250:y=98"

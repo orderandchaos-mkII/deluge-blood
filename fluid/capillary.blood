@@ -16,7 +16,8 @@ priv struct SurfacePressure {
     rows: Vec<SurfaceRow> = []
     vertices: Vec<CurvatureSample> = []
     links: Vec<SurfaceLink> = []
-    coeff: [f32;47] = [0.0;47]
+    regions: Vec<CurvatureRegion> = []
+    coeff: [[f32;144];4] = [[0.0;144];4]
     color: Vec<f32> = []
     scratch: Vec<f32> = []
 }
@@ -245,19 +246,28 @@ priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) 
     CurvatureSample { n:[n[0],n[1],n[2]],value }
 }
 
-// The cell-centred hat scatters to at most one neighbour in each
-// direction. Integrate across the three-cell column. For a planar
-// surface at a cell face this gives a distance of exactly half a cell.
-// A shallow transverse gradient instead calls for interpolation of
-// the two indicator values. Centre a free sheet between two air cells.
+// Measure the distance from a liquid centre to the air interface, in
+// cell widths. A pair of centre samples straddling a resolved boundary
+// contains half a cell plus the height. Count from the shared face with
+// the inward neighbour. Its sampling error should not move this surface.
+//
+// With two regular markers per axis, the support of the linear hat
+// changes a quarter cell from each end of the interval. As the interface
+// approaches one centre, fade out the sample on the far side. If both
+// samples are close to half full, interpolate the half-volume crossing.
 @inline
 priv fn face_height(c: [f32],solid: [u8],i: u64,inward: u64,outer: u64,both: bool) -> f32 {
-    let v = c[i]+(c[inward]+c[outer])
-    if both { return 0.5*v }
+    if both { return 0.5*(c[i]+(c[inward]+c[outer])) }
     if solid[inward] != 0 { return c[i]+c[outer]-0.5 }
     if c[i] < 0.5 || c[outer] >= 0.5 { return 0.5 }
-    if c[inward]-c[outer] < 0.5 { return (c[i]-0.5)/(c[i]-c[outer]) }
-    v-1.5
+    let x = c[i]-0.5
+    let y = 0.5-c[outer]
+    let cut = x/(x+y)
+    if c[inward]-c[outer] < 0.5 { return cut }
+    let lo = std.num.min(4.0*x,1.0f32)
+    let hi = std.num.min(4.0*y,1.0f32)
+    let near = (1.0-lo)*hi*x+lo*(1.0-hi)*(1.0-y)+(1.0-lo)*(1.0-hi)*cut
+    (x+c[outer])*lo*hi+near
 }
 
 // A [1 2 1] tensor filter across the tangential plane reduces
@@ -272,7 +282,7 @@ priv fn column_difference(c: [f32],solid: [u8],wet: [u8],i: u64,inward: u64,oute
     if wet[j] == 0 || wet[inner] == 0 || wet[near] != 0 || solid[near] != 0 ||
        (solid[far] == 0 && wet[far] == 0) ||
        c[inner]-c[near] < 0.5 || c[j] < 0.5 || c[near] >= 0.5 { return 0.0 }
-    (c[j]-c[i])+((c[inner]-c[inward])+(c[near]-c[outer]))
+    (c[j]-c[i])+(c[near]-c[outer])
 }
 
 @inline
@@ -297,7 +307,10 @@ priv fn smooth_distance(c: [f32],solid: [u8],wet: [u8],i: u64,inward: u64,outer:
         }
     }
     for y in [i-b,i+b] { sum += 2.0*column_difference(c,solid,wet,i,inward,outer,y) }
-    raw+sum/16.0
+    // Taper the transverse correction to zero within an eighth of
+    // a cell of the transition where the active row changes.
+    let blend = std.num.min(1.0f32,8.0*std.num.min(c[i]-0.5,0.5-c[outer]))
+    raw+sum*blend/16.0
 }
 
 // A surface row can have more than one air neighbour. Keep each
@@ -326,7 +339,8 @@ priv fn apply_surface_terms(mut s: Solver,dt: f32) {
                 let inner = if left { i+d } else { i-d }
                 let distance = smooth_distance(s.surface_pressure.color,s.solid,s.occupied,i,inner,outer,
                                                left && right,strides[(axis+1)%3],strides[(axis+2)%3])
-                theta = cap(distance,0.05,1.0)
+                // Bound the ghost coefficient by 1,000 times the base.
+                theta = cap(distance,0.001,1.0)
             }
             w[axis] = base/theta
             let n = if left && right { 2.0f32 } else { 1.0f32 }
@@ -353,14 +367,73 @@ priv fn apply_surface_terms(mut s: Solver,dt: f32) {
     filter_curvature(mut s.surface_pressure)
     for row in mut s.surface_pressure.rows {
         row.jump *= scale
-        s.stencil[2*row.slot.to_u64()] += row.total*row.jump
+        let j = 2*row.slot.to_u64()
+        s.stencil[j] += row.total*row.jump
+        // The jump on a short cut can dominate the initial residual
+        // and make a relative stopping test too loose in the interior.
+        // For a zero starting value use the diagonal estimate b_i/A_ii.
+        // Every surface row has a positive air conductance. Keep any
+        // nonzero pressure carried over from the preceding projection.
+        let i = row.cell.to_u64()
+        if s.pressure[i] == 0.0 && row.jump != 0.0 {
+            s.pressure[i] = s.stencil[j]/s.stencil[j+1]
+        }
     }
 }
 
-// An exterior pressure node can still have markers in the kernel of
-// the next MAC face. Extend the impulse one face in its normal direction.
-// Never modify a pressure-active or prescribed neighbour. Where two
-// extensions meet across a narrow gap, use their mean.
+// A marker can sample a face between two air cells. Extend only the
+// pressure increment, leaving the transferred velocity and the pre-force
+// FLIP sample intact. Both endpoints of a source face must be liquid.
+@inline
+@overflow(wrap)
+priv fn liquid_pair(s: Solver,i: u64,d: u64) -> bool {
+    s.occupied[i] != 0 && s.occupied[i-d] != 0 && s.solid[i] == 0 && s.solid[i-d] == 0
+}
+
+@inline
+@overflow(wrap)
+priv fn pair_impulse(s: Solver,i: u64,d: u64) -> f32 {
+    let v = s.pressure[i-d]-s.pressure[i]
+    if !s.is_multiphase() { return v }
+    // Same face conductance as project_multiphase.
+    let a = cap(s.cell_density[i-d],0.05,20.0)
+    let b = cap(s.cell_density[i],0.05,20.0)
+    (2.0/(a+b))*v
+}
+
+// Continue an affine pressure increment from two faces one cell
+// apart. A wall, void or thin sheet may leave just one sample.
+@inline
+priv fn extend_impulse(s: Solver,nearest: f32,inner: u64,d: u64) -> f32 {
+    if !liquid_pair(s,inner,d) { return nearest }
+    nearest+(nearest-pair_impulse(s,inner,d))
+}
+
+// Face (air-d,air) is parallel to up to four fully liquid faces. The
+// first such pair owns the update and averages their extrapolated
+// increments. At a stair step this takes precedence over extending
+// a normal jump sideways. Without any pair, use the normal extension.
+@overflow(wrap)
+priv fn exterior_impulse(s: Solver,source: u64,air: u64,axis: u64,strides: [u64;3],normal: f32) -> f32 {
+    let d = strides[axis]
+    if s.mass[3*air+axis] <= 0.000001 || s.occupied[air] != 0 || s.occupied[air-d] != 0 ||
+       s.solid[air] != 0 || s.solid[air-d] != 0 { return 0.0 }
+    let a = strides[(axis+1)%3]
+    let b = strides[(axis+2)%3]
+    let sum = 0.0f32
+    let count = 0.0f32
+    for j in [air-a,air+a,air-b,air+b] {
+        if !liquid_pair(s,j,d) { continue }
+        if count == 0.0 && j != source { return 0.0 }
+        sum += extend_impulse(s,pair_impulse(s,j,d),j+j-air,d)
+        count += 1.0
+    }
+    if count == 0.0 { normal } else { sum/count }
+}
+
+// Visit just the one-cell band from the active surface rows. The outer
+// guard stays solid even on an open boundary. Opposing normal impulses
+// across a narrow gap each supply half of the extension.
 @overflow(wrap)
 priv fn project_surface(mut s: Solver) {
     let strides = [1u64,s.grid.nx,s.grid.slab]
@@ -375,22 +448,27 @@ priv fn project_surface(mut s: Solver) {
             let impulse = row.w[axis]*(p-row.jump)
             // The ordinary projection already supplied base * p.
             let correction = impulse-base*p
-            if s.solid[i-d] == 0 && s.occupied[i-d] == 0 {
-                s.velocity[3*i+axis] -= correction
-                let j = i-2*d
-                let f = 3*(i-d)+axis
-                if s.solid[j] == 0 && s.occupied[j] == 0 && s.mass[f] > 0.000001 {
-                    let blend = if j < d || s.occupied[j-d] == 0 { 1.0f32 } else { 0.5f32 }
-                    s.velocity[f] -= blend*impulse
+            for j in [i-d,i+d] {
+                if s.solid[j] != 0 || s.occupied[j] != 0 { continue }
+                let positive = j > i
+                let sign = if positive { 1.0f32 } else { -1.0f32 }
+                let face = if positive { j } else { i }
+                s.velocity[3*face+axis] += sign*correction
+                let next = if positive { j+d } else { j-d }
+                if s.solid[next] == 0 && s.occupied[next] == 0 {
+                    let other = if positive { next+d } else { next-d }
+                    let opposing = other < s.occupied.len() && s.occupied[other] != 0 && s.solid[other] == 0
+                    let blend = if opposing { 0.5f32 } else { 1.0f32 }
+                    let air = if positive { next } else { j }
+                    let inner = if positive { i } else { i+d }
+                    let normal = extend_impulse(s,sign*impulse,inner,d)
+                    let delta = exterior_impulse(s,i,air,axis,strides,blend*normal)
+                    s.velocity[3*air+axis] += delta
                 }
-            }
-            if s.solid[i+d] == 0 && s.occupied[i+d] == 0 {
-                s.velocity[3*(i+d)+axis] += correction
-                let j = i+2*d
-                let f = 3*j+axis
-                if s.solid[j] == 0 && s.occupied[j] == 0 && s.mass[f] > 0.000001 {
-                    let blend = if j+d >= s.occupied.len() || s.occupied[j+d] == 0 { 1.0f32 } else { 0.5f32 }
-                    s.velocity[f] += blend*impulse
+                for t in [(axis+1)%3,(axis+2)%3] {
+                    if !liquid_pair(s,i,strides[t]) { continue }
+                    let delta = exterior_impulse(s,i,j,t,strides,0.0)
+                    s.velocity[3*j+t] += delta
                 }
             }
         }

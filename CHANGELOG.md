@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.1 (2026-12-28)
+
+This patch fixes pressure and motion at liquid surfaces. Public Blood entry points, checkpoint and frame formats, and the host ABI are unchanged. Rebuild simulation caches before continuing a shot with the updated solver.
+
+- Estimate the free-surface height from the two cells straddling the interface. Extend the pressure impulse to normal and tangential faces sampled by markers, using a linear extrapolation where two samples exist.
+- Adapt the curvature filter to normal alignment and mean curvature on each connected surface. Start capillary rows with a diagonal estimate when their stored pressure is zero.
+- Check translated slabs, sustained waves, local marker speeds and pressure in drops and cavities. Run `tools/measure.sh .work/surface-results surface` to repeat the [comparison with v1.1.0](docs/FREE_SURFACE.md). The [measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Measurements.zip) and [splash comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Comparison.html) are available separately.
+
 ## v1.1.0 (2026-12-28)
 
 This minor release adds public Blood APIs and keeps the 1.0 entry points, unweighted file layouts and host ABI. The [audit](docs/AUDIT.md) lists the failures that prompted each change and the measurements used to check it.

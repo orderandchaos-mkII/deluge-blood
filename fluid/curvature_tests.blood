@@ -3,46 +3,160 @@ namespace deluge
 // Compare the accelerated difference recurrence with direct evaluation
 // of the cosine series. Two nodes of degree one and link weight w have
 // eigenvalues 1 and 1-2w. This spans the full interval used by the filter.
-priv fn harmonic_response(lambda: f32) -> f32 {
-    let surf = SurfacePressure {}
+priv fn harmonic_response(lambda: f32,weights: [f32;144]) -> f32 {
+    let surf = SurfacePressure { coeff:[weights;4] }
     for j in 0..2u64 {
         let value = if j == 0 { 1.0f32 } else { -1.0f32 }
         surf.rows.push(SurfaceRow { cell:j.to_u32(),slot:j.to_u32(),w:[0.0;3],total:1.0,jump:0.0 })
         surf.vertices.push(CurvatureSample { n:[0.0,0.0,1.0],value,degree:1.0 })
     }
     surf.links.push(SurfaceLink { a:0,b:1,weight:(1.0-lambda)*0.5 })
-    filter_curvature(mut surf)
+    surf.regions.push(CurvatureRegion {})
+    evaluate_curvature(mut surf,weights.len())
     assert surf.rows[0].jump == -surf.rows[1].jump
     surf.rows[0].jump
 }
 
-test "curvature filter matches the normalized Jackson series across its stability interval" {
-    let alpha = 2.0*std.f64.PI/17.0
-    let step = std.f64.PI/49.0
+// Independent construction by autocorrelation of the positive
+// half-sine window. Evaluate the cosine sum directly, then apply the
+// gain. This also checks the last term of the difference recurrence.
+priv fn check_response(weights: [f32;144],cutoff: f64,gain: f64,n: u64) {
+    let length = (n+1).to_f64()
+    let step = std.f64.PI/length
+    for i in n..weights.len() { assert weights[i] == 0.0 }
     for i in 0..=128u64 {
-        let angle = std.f64.PI*i.to_f64()/128.0
-        let lambda = (0.125+0.875*std.f64.cos(angle)).to_f32()
-        let result = harmonic_response(lambda)
-        let mass = alpha
-        let value = alpha
-        for k in 1..48u64 {
-            // Independent construction by autocorrelation of the
-            // positive half-sine window in the Jackson kernel.
+        let target = std.f64.PI*i.to_f64()/128.0
+        let lambda = (0.125+0.875*std.f64.cos(target)).to_f32()
+        // Near X = 1 a small change in eigenvalue changes the long
+        // kernel appreciably. Evaluate the reference for the actual
+        // single-precision edge weight of the synthetic graph.
+        let edge = (1.0-lambda)*0.5
+        let x0 = 1.0-16.0*edge.to_f64()/7.0
+        let angle = std.f64.atan2(std.f64.sqrt(1.0-x0*x0),x0)
+        let result = harmonic_response(lambda,weights)
+        let mass = 1.0f64
+        let value = 1.0f64
+        for k in 1..n {
             let weight = 0.0f64
-            for j in 1..=48-k {
+            for j in 1..=n-k {
                 weight += std.f64.sin(j.to_f64()*step)*std.f64.sin((j+k).to_f64()*step)
             }
-            let term = 4.0*weight*std.f64.sin(k.to_f64()*alpha)/(49.0*k.to_f64())
+            let x = k.to_f64()*cutoff
+            let term = 4.0*weight/length
+            if x != 0.0 { term *= std.f64.sin(x)/x }
             mass += term
             value += term*std.f64.cos(k.to_f64()*angle)
         }
-        assert std.f64.abs(result.to_f64()-value/mass) < 0.00001
-        assert result > -0.00001 && result < 1.0001
+        let expected = value/mass*(1.0+gain*(1.0-std.f64.cos(angle)))
+        assert std.f64.abs(result.to_f64()-expected) < 0.00001
+        assert result > -0.00001 && result < (if gain == 0.0 { 1.0001f32 } else { 1.2f32 })
     }
+}
+
+test "curvature filter matches the normalized Jackson series across its stability interval" {
+    let alpha = 2.0*std.f64.PI/17.0
+    let weights = curvature_weights(alpha,0.0,48)
+    check_response(weights,alpha,0.0,48)
     // A plane away from the walls has a [1,2,1]/4 response per axis.
-    let short = harmonic_response((0.5+0.5*std.f64.cos(2.0*std.f64.PI/8.0)).to_f32())
-    let long = harmonic_response((0.5+0.5*std.f64.cos(2.0*std.f64.PI/24.0)).to_f32())
-    assert short < 0.005 && long > 0.995
+    let a = (0.5+0.5*std.f64.cos(2.0*std.f64.PI/8.0)).to_f32()
+    let b = (0.5+0.5*std.f64.cos(2.0*std.f64.PI/24.0)).to_f32()
+    assert harmonic_response(a,weights) < 0.005 && harmonic_response(b,weights) > 0.995
+    let bands = curvature_bands()
+    check_response(bands[0],alpha,133.0/24.0,48)
+    check_response(bands[1],0.0,0.0,48)
+    check_response(bands[2],2.0*std.f64.PI/22.0,133.0/24.0,48)
+    check_response(bands[3],0.0,0.0,144)
+    assert harmonic_response(a,bands[0]) < 0.005 && harmonic_response(b,bands[0]) > 1.09
+}
+
+// Three disjoint pairs have the same shape perturbation but different
+// mean curvature. Degrees 2 and 1 give the nonconstant mode [1,-2].
+// Interleave the vertex indices, change edge order and reverse the sign.
+test "separate surfaces preserve their own mean and use independent filter scales" {
+    let bands = curvature_bands()
+    let d = 0.015625f32
+    let k = [0.0f32,0.015625,0.125]
+    let first = [0u64,3,4]
+    let last = [2u64,6,5]
+    for sign in [-1.0f32,1.0] {
+        let surf = SurfacePressure {}
+        for j in 0..7u64 {
+            surf.rows.push(SurfaceRow { cell:j.to_u32(),slot:j.to_u32(),w:[0.0;3],total:1.0,jump:0.0 })
+            surf.vertices.push(CurvatureSample { n:[0.0,0.0,1.0],value:0.25,degree:1.0 })
+        }
+        for i in [2u64,0,1] {
+            let a = first[i]
+            let b = last[i]
+            surf.vertices[a].degree = 2.0
+            if i != 0 { surf.vertices[b].n[2] = -1.0 }
+            surf.vertices[a].value = sign*(k[i]+d)
+            surf.vertices[b].value = sign*(k[i]-2.0*d)
+            surf.links.push(SurfaceLink { a:b.to_u32(),b:a.to_u32(),weight:0.03125 })
+        }
+        filter_curvature(mut surf)
+        assert surf.regions.len() == 4 && surf.rows[1].jump == 0.25
+        for i in 0..3u64 {
+            let a = surf.rows[first[i]].jump
+            let b = surf.rows[last[i]].jump
+            let gain = harmonic_response(1.0-1.5*0.03125,bands[i])
+            assert std.f32.abs(2.0*a+b-sign*3.0*k[i]) < 0.000001
+            assert std.f32.abs(a-sign*(k[i]+d*gain)) < 0.000001
+        }
+    }
+}
+
+test "curvature components merge transitive links and discard stale memberships" {
+    let surf = SurfacePressure {}
+    for i in 0..7u64 {
+        surf.vertices.push(CurvatureSample { n:[0.0,0.0,1.0],value:i.to_f32(),degree:1.0 })
+    }
+    for edge in [[6u32,5],[5u32,4],[3u32,1],[4u32,2],[2u32,0]] {
+        surf.links.push(SurfaceLink { a:edge[0],b:edge[1],weight:0.125 })
+    }
+    curvature_regions(mut surf)
+    assert surf.regions.len() == 2
+    assert surf.regions[0].degree == 5.0 && surf.regions[0].integral == 17.0
+    assert surf.regions[1].degree == 2.0 && surf.regions[1].integral == 4.0
+    for i in 0..7u64 {
+        let expected = if i == 1 || i == 3 { 1u32 } else { 0u32 }
+        assert surf.vertices[i].component == expected
+    }
+    surf.links.clear()
+    curvature_regions(mut surf)
+    assert surf.regions.len() == 7
+    for i in 0..7u64 { assert surf.vertices[i].component.to_u64() == i }
+}
+
+// A large cylinder and a nearly planar sheet both have very small
+// curvature in cell units. A rule based on its magnitude alone used to
+// pass marker noise straight through on sufficiently large cylinders.
+// Give each ring the same weighted mean and a 16-sample ripple. Only
+// the distribution of normals differs between the two trials.
+test "a large curved component still rejects short ripples as its mean curvature tends to zero" {
+    let nodes = 1536u64
+    let mean = 1.0f32/384.0
+    for ring in [true,false] {
+        let surf = SurfacePressure {}
+        for j in 0..nodes {
+            let angle = 2.0*std.f32.PI*j.to_f32()/nodes.to_f32()
+            let (si,co) = std.f32.sin_cos(angle)
+            let n = if ring { [si,co,0.0f32] } else { [0.0f32,1.0,0.0] }
+            let value = mean+std.f32.cos(2.0*std.f32.PI*(j%16).to_f32()/16.0)
+            surf.rows.push(SurfaceRow { cell:j.to_u32(),slot:j.to_u32(),w:[0.0;3],total:1.0,jump:0.0 })
+            surf.vertices.push(CurvatureSample { n,value,degree:1.0 })
+            surf.links.push(SurfaceLink { a:j.to_u32(),b:((j+1)%nodes).to_u32(),weight:0.25 })
+        }
+        filter_curvature(mut surf)
+        assert surf.regions.len() == 1
+        let sum = 0.0f64
+        for row in surf.rows {
+            sum += row.jump.to_f64()
+            if ring { assert std.f32.abs(row.jump-mean) < 0.0001 }
+        }
+        assert std.f64.abs(sum/nodes.to_f64()-mean.to_f64()) < 0.000001
+        if ring { assert surf.regions[0].fine == 1.0 }
+        else { assert surf.regions[0].detail == 1.0 && surf.rows[0].jump > 0.8 }
+    }
 }
 
 test "surface graph requires a wet path and excludes opposite normals" {
@@ -222,6 +336,39 @@ test "a translated thin film partitions volume at the shared face" {
                 let pos = [x+0.5,y,z]
                 let expected = if pos[a] < 0.4375 { 0.5-shift } else { 0.5+shift }
                 assert std.f32.abs(1.0/row.w[a]-expected) < 0.00001
+            }
+        }
+    }
+}
+
+// Translate a slab through a full cell on a regular lattice, including
+// both changes of hat support and the minimum allowed ghost distance.
+// Both surfaces are separated from the walls and from each other.
+test "a translated slab recovers the free surface between pressure centres on all axes" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    for axis in 0..3u64 {
+        for sample in [1u64,2,16,64,128,255,256,257,384,512,640,767,768,769,896,960,1008,1022,1023] {
+            let height = sample.to_f32()/1024.0
+            let delta = (height-0.5)*g.h
+            let s = Solver.new(g,0,Options { gravity:0.0,ghost_surface:true })
+            s.seed { x,y,z =>
+                let p = [x+0.5,y,z]
+                if p[axis] >= 0.25 && p[axis] < 0.75 { .Some([0.0,0.0,0.0]) } else { .None }
+            }
+            for i in 0..s.particles.len() {
+                let p = s.particles.at(i)
+                if axis == 0 { p.x += delta }
+                if axis == 1 { p.y += delta }
+                if axis == 2 { p.z += delta }
+                s.particles.put(i,p)
+            }
+            s.step(0.001)
+            assert s.wet == 256 && s.surface_pressure.rows.len() == 128
+            for row in s.surface_pressure.rows {
+                let (x,y,z) = g.center(row.cell.to_u64())
+                let p = [x+0.5,y,z]
+                let distance = if p[axis] < 0.5 { 1.0-height } else { height }
+                assert std.f32.abs(1.0/row.w[axis]-std.num.max(distance,0.001f32)) < 0.000001
             }
         }
     }

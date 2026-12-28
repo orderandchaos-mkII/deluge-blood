@@ -29,3 +29,43 @@ priv fn hydrostatics() needs { std.sys.Stdio } fails { std.sys.IoError } {
         }
     }
 }
+
+// A level free surface sampled with jitter is only statistically flat.
+// Move the seed plane through the marker lattice without changing the
+// tank or the step size. Speeds use sqrt(g*h) as their common scale.
+priv fn drift() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("level_offset_cells,seed,markers,max_rms,peak_speed,mean_rms,final_rms\n")?
+    let g = deluge.Grid.new(1.0,1.0,1.0,0.0625)
+    for shift in [0.0f32,0.375,-0.375] {
+        for seed in [42u64,839,5401,71,9682] {
+            let opt = deluge.Options.water()
+            opt.seeding = .Stratified { seed,jitter:0.72 }
+            let s = deluge.Solver.new(g,0,opt)
+            s.seed { _,_,z => if z < 0.5+shift*g.h { .Some([0.0,0.0,0.0]) } else { .None } }
+            let count = s.particles.len()
+            let dt = std.f32.sqrt(1.0/9.81)/64.0
+            let unit = std.f32.sqrt(g.h*9.81)
+            let maxrms = 0.0f64
+            let peak = 0.0f32
+            let mean = 0.0f64
+            let final = 0.0f64
+            for _ in 0..128u64 {
+                assert dt <= s.step_bound(s.speed(),0.75)
+                s.step(dt)
+                assert s.particles.len() == count
+                peak = std.num.max(peak,s.speed()/unit)
+                let p = s.particles.view_of()
+                let total = 0.0f64
+                for i in 0..p.x.len() {
+                    total += (p.vx[i]*p.vx[i]+p.vy[i]*p.vy[i]+p.vz[i]*p.vz[i]).to_f64()
+                }
+                let rms = std.f64.sqrt(total/p.x.len().to_f64())/unit.to_f64()
+                assert std.f64.is_finite(rms)
+                maxrms = std.num.max(maxrms,rms)
+                mean += rms/128.0
+                final = rms
+            }
+            std.sys.Stdio.write_out("$shift,$seed,$count,$maxrms,$peak,$mean,$final\n")?
+        }
+    }
+}

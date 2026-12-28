@@ -1,5 +1,7 @@
 # Deluge and Optics 1.1 review
 
+This report describes [v1.1.0](https://github.com/orderandchaos-mkII/deluge-blood/tree/v1.1.0). The [free-surface follow-up](FREE_SURFACE.md) compares that release with the updated solver.
+
 This review starts from [v1.0.1](https://github.com/orderandchaos-mkII/deluge-blood/tree/v1.0.1). It compares the implementation with its references, records failures found during the review and gives reproducible limits on the resulting claims. All numerical methods, including the benchmark reductions, are written in Blood.
 
 [Column experiment](#collapsing-column-experiment) · [Pool and waves](#level-pool-and-standing-waves) · [Free drops](#free-drops) · [Motion and materials](#motion-and-materials) · [Reconstruction and optics](#reconstruction-and-optics) · [Performance](#performance-measurements) · [Software and hardware](#software-and-hardware-checks)

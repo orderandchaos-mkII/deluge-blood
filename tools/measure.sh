@@ -2,19 +2,24 @@
 # Recreate the numerical data in the release using the current checkout.
 # All simulations, statistics and plots are produced by the Blood programs.
 set -eu
-[ "$#" = 1 ] && [ -n "$1" ] || { echo 'Usage: tools/measure.sh NEW_DIRECTORY' >&2; exit 2; }
+scope=${2-full}
+if [ "$#" -gt 2 ] || [ -z "${1-}" ] || { [ "$scope" != full ] && [ "$scope" != surface ]; }; then
+    echo 'Usage: tools/measure.sh NEW_DIRECTORY [full|surface]' >&2
+    exit 2
+fi
 case "$1" in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
 mkdir -p "$(dirname "$out")"
 # Never mix two builds or overwrite measurements from another run.
 mkdir "$out"
-mkdir "$out/column"
 cd "$(dirname "$0")/.."
 mkdir -p .work
 bin=$(mktemp -d .work/measure.XXXXXXXX)
 trap 'rm -rf "$bin"' EXIT
 
 tools/blood check
-for entry in dam drops waves showcase; do
+set -- drops waves
+if [ "$scope" = full ]; then set -- "$@" dam showcase; fi
+for entry do
     tools/blood --frozen build "$entry.main" --opt 3 -o "$bin/$entry"
 done
 
@@ -25,13 +30,21 @@ rows() {
     fi
 }
 
-echo 'Moving image and pressure checks'
-"$bin/showcase" quality > "$out/quality.csv"
-rows "$out/quality.csv" 9
+echo 'Free surfaces and pressure checks'
 "$bin/waves" pool > "$out/pool.csv"
 rows "$out/pool.csv" 13
+"$bin/waves" drift > "$out/drift.csv"
+rows "$out/drift.csv" 16
+"$bin/waves" amplitudes > "$out/amplitudes.csv"
+rows "$out/amplitudes.csv" 13
+"$bin/waves" sampling > "$out/sampling.csv"
+rows "$out/sampling.csv" 73
 "$bin/drops" jump > "$out/jump.csv"
 rows "$out/jump.csv" 25
+"$bin/drops" offsets > "$out/offsets.csv"
+rows "$out/offsets.csv" 145
+"$bin/drops" fine > "$out/fine.csv"
+rows "$out/fine.csv" 21
 for n in 6 8 12 16 24; do
     echo "Drops at $n cells per radius"
     "$bin/drops" shapes "$n" > "$out/shapes-$n.csv"
@@ -40,6 +53,11 @@ for n in 6 8 12 16 24; do
     rows "$out/shapes-$n.csv" 17
     rows "$out/oscillate-$n.csv" 2
     rows "$out/rest-$n.csv" 5
+done
+for n in 16 24 32; do
+    echo "Eight wave periods at $n cells"
+    "$bin/waves" cycles "$n" > "$out/cycles-$n.csv"
+    rows "$out/cycles-$n.csv" 25
 done
 for n in 8 12 16 24 32 48 64; do
     echo "Standing waves at $n cells"
@@ -51,9 +69,21 @@ for n in 32 48 64; do
     echo "Local wave speeds at $n cells"
     "$bin/waves" speeds "$n" > "$out/speeds-$n.csv"
     rows "$out/speeds-$n.csv" 5
+    "$bin/waves" cycles "$n" 12 gravity > "$out/gravity-$n.csv"
+    rows "$out/gravity-$n.csv" 13
 done
 
+if [ "$scope" = surface ]; then
+    echo "Free-surface measurements complete in $out"
+    exit 0
+fi
+
+echo 'Moving image quality'
+"$bin/showcase" quality > "$out/quality.csv"
+rows "$out/quality.csv" 9
+
 echo 'Column checks with serial and pooled stepping'
+mkdir "$out/column"
 "$bin/dam" verify full > "$out/validation.txt"
 rows "$out/validation.txt" 13
 "$bin/dam" span > "$out/span.csv"

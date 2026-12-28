@@ -1,6 +1,6 @@
 // Standing waves in a 1 cm channel. Follow the fundamental Fourier
 // coefficient of the marker distribution, independently of the pressure
-// stencil and any surface reconstruction. See docs/AUDIT.md.
+// stencil and any surface reconstruction. See docs/FREE_SURFACE.md.
 namespace waves
 
 priv const L: f32 = 0.01
@@ -61,7 +61,14 @@ priv fn record(mut r: Trace, t: f64, v: f64) {
 }
 
 @derive(Copy)
-priv enum Report { Periods, Verify, Speeds { intervals: u64 } }
+priv enum Layout { Standard, Flip, Jitter, FlipJitter }
+
+@derive(Copy)
+priv enum Report { Periods, Verify, Cycles { count: u64, check: bool, layout: Layout }, Speeds { intervals: u64 } }
+
+priv fn mode_name(kind: u64) -> str {
+    if kind == 0 { "gravity" } else if kind == 1 { "capillary" } else { "combined" }
+}
 
 priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let h = L/n.to_f32()
@@ -75,11 +82,17 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
     let omega = frequency(gravity,tension)
     let period = 2.0*std.f64.PI/omega.to_f64()
     let base = a*omega/(std.f32.exp(kd)-std.f32.exp(-kd))
-    let s = deluge.Solver.new(g,n*n*16,deluge.Options {
+    let layout = if report is .Cycles { layout: sample, .. } { sample } else { Layout.Standard }
+    let flip = layout is .Flip || layout is .FlipJitter
+    let jitter = layout is .Jitter || layout is .FlipJitter
+    let opt = deluge.Options {
         transfer:.Apic,advection:.Midpoint,gravity,surface_tension:tension,
         preconditioner:.Multigrid,ghost_surface:true,relative_tolerance:1.0e-5,
         absolute_tolerance:1.0e-9,max_iterations:160
-    })
+    }
+    if flip { opt.transfer = .Flip { fraction:0.98 } }
+    if jitter { opt.seeding = .Stratified { seed:93871,jitter:0.72 } }
+    let s = deluge.Solver.new(g,n*n*16,opt)
     // Start at the equilibrium crossing. The potential is proportional
     // to cos(ky) cosh(kz), with zero normal flow through all five walls.
     s.seed { _,y,z =>
@@ -96,18 +109,44 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
     let r = Trace {}
     let intervals = if report is .Speeds { intervals: count } { count } else { 192u64 }
     let local = VelocityProbe {}
-    while s.time < period*2.5 && r.crossings < 3 {
+    let mode = mode_name(kind)
+    let window = WaveWindow {}
+    let duration = if report is .Cycles { count, .. } { count.to_f64() } else { 2.5f64 }
+    while s.time < period*duration && r.crossings < 3 {
         let dt = std.num.min((period/intervals.to_f64()).to_f32(),0.5*s.step_bound(s.speed(),0.75))
         s.step(dt)
         assert s.particles.len() == n0 && s.tick < 100000
-        record(mut r,s.time/period,(harmonic(s)-start)/amplitude.to_f64())
+        let value = (harmonic(s)-start)/amplitude.to_f64()
         let speed = s.speed()/(omega*a)
+        // Keep stepping for the full duration even if the signal
+        // loses a crossing. Include the step reaching each window end.
+        if report is .Cycles { check, .. } {
+            observe_window(mut window,value,speed)
+            if s.time >= period*window.number.to_f64() {
+                if check {
+                    assert window.trough < -0.88 && window.trough > -1.12
+                    assert window.crest > 0.88 && window.crest < 1.12
+                    assert window.peak < 1.65
+                } else {
+                    if flip || jitter {
+                        let transfer = if flip { "FLIP" } else { "APIC" }
+                        let amount = if jitter { 0.72f32 } else { 0.0f32 }
+                        std.sys.Stdio.write_out("$transfer,$amount,")?
+                    }
+                    std.sys.Stdio.write_out("$n,$mode,$amplitude,${window.number},${s.tick},${window.trough},${window.crest},${window.peak}\n")?
+                }
+                window = WaveWindow { number:window.number+1 }
+            }
+            continue
+        }
+        record(mut r,s.time/period,value)
         if speed > local.peak {
             local.peak = speed
             local.time = s.time/period
         }
         if report is .Speeds { .. } && speed >= 2.0 { inspect_velocity(mut local,s,depth,omega*a) }
     }
+    if report is .Cycles { count, .. } { assert window.number == count+1; return }
     let ts = r.times
     let peaks = r.peaks
     assert r.time >= 1.0 && r.crossings == 3 && ts[0] > 0.0 && ts[0] < ts[1] && ts[1] < ts[2]
@@ -122,17 +161,32 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
         return
     }
     if report is .Verify {
-        assert std.f64.abs(ratio-1.0) < 0.06 && rms < 0.15
-        for peak in peaks { assert peak > 0.8 && peak < 1.2 }
-        assert maxvel < 2.5
+        assert std.f64.abs(ratio-1.0) < 0.02 && rms < 0.05
+        for peak in peaks { assert peak > 0.9 && peak < 1.1 }
+        assert maxvel < 1.5
         return
     }
-    let mode = if kind == 0 { "gravity" } else if kind == 1 { "capillary" } else { "combined" }
     std.sys.Stdio.write_out("$n,$mode,$amplitude,$period,${s.tick},${ts[0]},${ts[1]},${ts[2]},$ratio,${peaks[0]},${peaks[1]},${peaks[2]},$maxvel,$rms\n")?
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
     let args = std.os.args()
+    if !args.is_empty() && args[0] == "cycles" {
+        if args.len() > 4 { fail std.Malformed { at:4 } }
+        let n = if args.len() >= 2 { std.num.parse_u64(args[1])? } else { 24u64 }
+        if n != 16 && n != 24 && n != 32 && n != 48 && n != 64 { fail std.Malformed { at:1 } }
+        let count = if args.len() >= 3 { std.num.parse_u64(args[2])? } else { 8u64 }
+        if count == 0 || count > 16 { fail std.Malformed { at:2 } }
+        if args.len() == 4 && args[3] != mode_name(0) && args[3] != mode_name(1) && args[3] != mode_name(2) {
+            fail std.Malformed { at:3 }
+        }
+        std.sys.Stdio.write_out("cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio\n")?
+        for mode in 0..3u64 {
+            if args.len() == 4 && args[3] != mode_name(mode) { continue }
+            standing(n,mode,0.02,.Cycles { count,check:false,layout:.Standard })?
+        }
+        return
+    }
     if !args.is_empty() && args[0] == "speeds" {
         if args.len() > 2 { fail std.Malformed { at:2 } }
         let n = if args.len() == 2 { std.num.parse_u64(args[1])? } else { 64u64 }
@@ -143,16 +197,48 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.
     }
     if args.len() > 1 { fail std.Malformed { at:1 } }
     if !args.is_empty() && args[0] == "pool" { hydrostatics()?; return }
-    if !args.is_empty() && args[0] == "verify" {
-        for kind in [0u64,1,2] { standing(24,kind,0.02,.Verify)? }
-        std.sys.Stdio.write_out("Passed gravity, capillary and combined standing waves.\n")?
+    if !args.is_empty() && args[0] == "drift" { drift()?; return }
+    if !args.is_empty() && args[0] == "sampling" {
+        // Regular APIC is already in the cycles data. Change the
+        // transfer and marker placement independently, then together.
+        std.sys.Stdio.write_out("transfer,jitter,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio\n")?
+        for layout in [Layout.Flip,.Jitter,.FlipJitter] {
+            for mode in 0..3u64 {
+                let n = if mode == 0 { 32u64 } else { 24u64 }
+                standing(n,mode,0.02,.Cycles { count:8,check:false,layout })?
+            }
+        }
         return
     }
-    let n = if args.is_empty() { 24u64 } else { std.num.parse_u64(args[0])? }
+    if !args.is_empty() && args[0] == "verify" {
+        for kind in [0u64,1,2] { standing(24,kind,0.02,.Verify)? }
+        // Catch excessive filtering on a short capillary wave and a
+        // local velocity spike on a well-resolved gravity wave.
+        standing(16,1,0.02,.Verify)?
+        standing(48,0,0.02,.Verify)?
+        // A spatially varying filter can excite a wave as its curvature
+        // crosses a transition, even if the smaller amplitude passes.
+        standing(24,1,0.03,.Verify)?
+        // First-period accuracy can hide a growing surface current.
+        for layout in [Layout.Standard,.Flip] {
+            standing(32,0,0.02,.Cycles { count:8,check:true,layout })?
+        }
+        standing(24,1,0.02,.Cycles { count:8,check:true,layout:.Standard })?
+        std.sys.Stdio.write_out("Passed six standing waves and three eight-period checks, including peak speeds.\n")?
+        return
+    }
+    let amplitudes = !args.is_empty() && args[0] == "amplitudes"
+    let n = if args.is_empty() || amplitudes { 24u64 } else { std.num.parse_u64(args[0])? }
     if n != 8 && n != 12 && n != 16 && n != 24 && n != 32 && n != 48 && n != 64 {
         fail std.Malformed { at:0 }
     }
     std.sys.Stdio.write_out("cells,mode,A_over_L,reference_seconds,steps,first,second,third,period_ratio,peak1,peak2,peak3,max_speed_ratio,rms_first_period\n")?
+    if amplitudes {
+        for cells in [24u64,32,40] {
+            for a in [0.01f32,0.03,0.04,0.06] { standing(cells,1,a,.Periods)? }
+        }
+        return
+    }
     for amplitude in [0.005f32,0.02] {
         for kind in [0u64,1,2] { standing(n,kind,amplitude,.Periods)? }
     }

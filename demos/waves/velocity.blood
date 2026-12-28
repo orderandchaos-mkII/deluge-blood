@@ -4,6 +4,34 @@
 namespace waves
 
 @derive(Copy)
+priv struct WaveWindow {
+    number: u64 = 1
+    first: bool = true
+    trough: f64 = 0.0
+    crest: f64 = 0.0
+    peak: f32 = 0.0
+}
+
+priv fn observe_window(mut window: WaveWindow,value: f64,speed: f32) {
+    assert std.f64.is_finite(value) && std.f32.is_finite(speed)
+    window.trough = if window.first { value } else { std.num.min(window.trough,value) }
+    window.crest = if window.first { value } else { std.num.max(window.crest,value) }
+    window.peak = std.num.max(window.peak,speed)
+    window.first = false
+}
+
+test "a wave window reports actual extrema even when the mode never crosses zero" {
+    for sign in [-1.0f64,1.0] {
+        let w = WaveWindow {}
+        observe_window(mut w,sign*0.25,2.0)
+        observe_window(mut w,sign*0.5,1.0)
+        observe_window(mut w,sign*0.375,1.5)
+        assert w.peak == 2.0 && w.crest-w.trough == 0.25
+        assert sign*(w.crest+w.trough) == 0.75
+    }
+}
+
+@derive(Copy)
 priv struct VelocityProbe {
     peak: f32 = 0.0
     time: f64 = 0.0

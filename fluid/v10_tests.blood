@@ -2,7 +2,7 @@
 namespace deluge
 
 test "1.x SemVer constants, wire-format compatibility, and integrated multi-feature pipeline" {
-    assert VERSION == "1.1.0"
+    assert VERSION == "1.1.1"
     assert WEIGHTED_CHECKPOINT_FORMAT == "CKP3"
     assert FRAME_FORMAT == "DLG2" && WET_FORMAT == "WET2" && CHECKPOINT_FORMAT == "CKP2"
 

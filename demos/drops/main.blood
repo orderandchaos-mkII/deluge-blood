@@ -1,6 +1,6 @@
 // Free drops in a vacuum. Compare pressure with Young-Laplace and
 // the period of a small quadrupole perturbation with Rayleigh-Lamb.
-// See docs/AUDIT.md for the definitions and limitations of each test.
+// See docs/FREE_SURFACE.md for the definitions and limitations of each test.
 namespace drops
 
 priv const R: f32 = 0.25
@@ -16,6 +16,7 @@ priv fn period() -> f64 {
 priv struct Shape {
     tube: bool = false
     cavity: bool = false
+    offsets: bool = false
 }
 
 // Four placements at every radius. Change the offset and the sampling
@@ -32,13 +33,24 @@ priv fn make_shape(n: u64, placement: u64, shape: Shape, stretch: f32, tight: bo
         relative_tolerance:if tight { 1.0e-6f32 } else { 1.0e-4f32 },
         absolute_tolerance:if tight { 1.0e-9f32 } else { 1.0e-8f32 }
     }
-    if placement >= 2 { opt.seeding = .Stratified { seed:42,jitter:0.72 } }
+    if placement >= 2 {
+        opt.seeding = if shape.offsets { .Stratified { seed:16987,jitter:0.84 } }
+                      else { .Stratified { seed:42,jitter:0.72 } }
+    }
     let capacity = if shape.cavity || shape.tube { 8*g.size } else { 40*n*n*n }
     let s = deluge.Solver.new(g,capacity,opt)
     let delta = if placement%2 == 0 { 0.0f32 } else { h }
     let x0 = 0.37*delta
     let y0 = 0.5*width+0.22*delta
     let z0 = 0.5*depth-0.17*delta
+    if shape.offsets {
+        // Neither placement is centred. Vary the lattice phase and the
+        // random sample independently of the standard shape study.
+        let shift = if placement%2 == 0 { -0.475*h } else { h }
+        x0 = -0.285*shift
+        y0 = 0.5*width+0.425*shift
+        z0 = 0.5*depth+0.32*shift
+    }
     // Scale the polar axis by S and the equatorial axes by 1/sqrt(S).
     s.seed { x,y,z =>
         let a = x-x0
@@ -151,21 +163,29 @@ priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
     if check {
         assert v.isolated == 0
         assert std.f64.abs(v.centre-1.0) < 0.01 && std.f64.abs(v.mean-1.0) < 0.01
-        assert v.worst < 0.085 && v.rms < 0.001 && v.peak < 0.003
+        assert v.worst < 0.05 && v.rms < 0.001 && v.peak < 0.003
         return
     }
     std.sys.Stdio.write_out("$n,$placement,${v.centre},${v.mean},${v.worst},${v.rms},${v.peak},${v.residual},${v.marked},${v.cells}\n")?
 }
 
-priv fn shapes(n: u64, check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+@derive(Copy)
+priv enum Study { Standard, Offsets, Fine, Verify }
+
+priv fn shapes(n: u64, study: Study) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let offsets = study is .Offsets || study is .Fine
     for tube in [false,true] {
+        // The thin cylinder permits finer grids at modest memory cost.
+        if offsets && !tube && n > 20 { continue }
         let kind = if tube { "cylinder" } else { "sphere" }
         for cavity in [false,true] {
+            if study is .Fine && !cavity { continue }
             for placement in 0..4u64 {
-                let v = measure_jump(n,placement,Shape { tube,cavity })
-                if check {
+                let v = measure_jump(n,placement,Shape { tube,cavity,offsets })
+                if study is .Verify {
                     assert v.isolated == 0 && std.f64.abs(v.mean-1.0) < 0.01
-                    assert v.local_rms < 0.03 && v.worst < 0.12 && v.peak < 0.003
+                    assert v.local_rms < 0.03 && v.worst < 0.09 && v.peak < 0.0015
+                    if n == 24 { assert v.worst < 0.05 }
                 } else {
                     std.sys.Stdio.write_out("$n,$kind,$cavity,$placement,${v.cells},${v.isolated},${v.mean},${v.local_rms},${v.worst},${v.rms},${v.peak},${v.residual}\n")?
                 }
@@ -199,7 +219,7 @@ priv fn rest(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
     }
     mean /= limit
     if check {
-        assert worst < 0.01 && rms < 0.02 && peak < 0.09
+        assert worst < 0.01 && rms < 0.012 && peak < 0.03
         return
     }
     std.sys.Stdio.write_out("$n,$placement,${s.tick},$mean,$worst,$rms,$peak\n")?
@@ -274,15 +294,23 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.
         for n in [4u64,6,8,12,16,24] {
             for placement in 0..4u64 { jump(n,placement,true)? }
         }
-        shapes(8,true)?
+        for n in [8u64,12,24] { shapes(n,.Verify)? }
+        // A weakly curved closed surface and a flat sheet both have
+        // small mean curvature in cell units. This resolution exercises
+        // the long kernel on both regular and stratified markers.
+        for placement in 0..4u64 {
+            let v = measure_jump(128,placement,Shape { tube:true,cavity:true,offsets:true })
+            assert v.isolated == 0 && std.f64.abs(v.mean-1.0) < 0.02
+            assert v.local_rms < 0.03 && v.worst < 0.07 && v.peak < 0.00005
+        }
         rest(8,3,true)?
         oscillate(8,true)?
-        std.sys.Stdio.write_out("Passed 24 drop and 16 shape trials, one sustained rest and one oscillation.\n")?
+        std.sys.Stdio.write_out("Passed 24 drop, 48 shape and four fine cavity trials, one sustained rest and one oscillation.\n")?
         return
     }
     if what == "jump" {
         std.sys.Stdio.write_out("radius_cells,placement,centre_ratio,mean_cell_ratio,max_cell_error,rms_speed,peak_speed,residual,marker_cells,pressure_cells\n")?
-    } else if what == "shapes" {
+    } else if what == "shapes" || what == "offsets" || what == "fine" {
         std.sys.Stdio.write_out("radius_cells,shape,cavity,placement,pressure_cells,isolated,mean_cell_ratio,rms_cell_error,max_cell_error,rms_speed,peak_speed,residual\n")?
     } else if what == "rest" {
         std.sys.Stdio.write_out("radius_cells,placement,steps,mean_centre_ratio,max_centre_error,max_rms_speed,peak_speed\n")?
@@ -290,10 +318,22 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.
         std.sys.Stdio.write_out("radius_cells,markers,steps,initial_moment,first,second,third,period_ratio,negative_peak,return_peak\n")?
     } else { fail std.Malformed { at:0 } }
     let ran = false
+    if what == "offsets" || what == "fine" {
+        for n in [7u64,10,14,18,20,28,32,40,64,80,96,128,160,192,224,256,320,384] {
+            // Test the filter on finely resolved bends. Limit the
+            // three-dimensional volume to the outside of a cylinder.
+            if (n > 160) != (what == "fine") { continue }
+            if args.len() == 2 && n != only { continue }
+            shapes(n,if n > 160 { .Fine } else { .Offsets })?
+            ran = true
+        }
+        if !ran { fail std.Malformed { at:1 } }
+        return
+    }
     for n in [4u64,6,8,12,16,24] {
         if args.len() == 2 && n != only { continue }
         if what != "jump" && n < 6 { continue }
-        if what == "shapes" { shapes(n,false)? }
+        if what == "shapes" { shapes(n,.Standard)? }
         else if what == "oscillate" { oscillate(n,false)? }
         else {
             for placement in 0..4u64 {
@@ -304,6 +344,18 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.
         ran = true
     }
     if !ran { fail std.Malformed { at:1 } }
+}
+
+// Use the ordinary motion tolerance. The tighter single-step pressure
+// test can miss an excessively large initial residual on short cuts.
+test "cold capillary pressure stays accurate through the second projection" {
+    let (s,centre) = make_drop(12,1,1.0,false)
+    for _ in 0..2u64 {
+        let dt = 0.5*safe_step(s)
+        s.step(dt)
+        let ratio = s.pressure[centre].to_f64()/scaled_jump(s.grid.h,dt)
+        assert std.f64.abs(ratio-1.0) < 0.004
+    }
 }
 
 test "drop perturbation has constant volume and the expected quadrupole" {

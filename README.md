@@ -12,9 +12,9 @@ Deluge simulates 3D liquids in [Blood](https://blood-lang.org/). [Optics](render
 
 **[The Shinning Elevator · 28 seconds](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4)** · **[Technical showreel · 40 seconds](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4)** · [12 full-size PNGs](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Stills.zip) · [Render the scene](demos/README.md#elevator)
 
-The elevator film opens on a brass dial and follows the wave all the way to the lens. The separate [technical reel](demos/README.md#showreel) shows surface tension, buoyancy, viscosity, two liquids, whitewater, caustics, tone mapping and denoising. Both films run at 1080p and 24 fps with chapter marks and optional English visual descriptions.
+The elevator film opens on a brass dial and follows the wave all the way to the lens. The separate [technical reel](demos/README.md#showreel) shows surface tension, buoyancy, viscosity, two liquids, whitewater, caustics, tone mapping and denoising. Both films were rendered with v1.1.0 and run at 1080p and 24 fps with chapter marks and optional English visual descriptions.
 
-[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
+[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Free surfaces](docs/FREE_SURFACE.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
 
 | Clear water | Amber liquid | Thick black oil |
 | :---: | :---: | :---: |
@@ -28,8 +28,8 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later. Inside an existing Blood package, add `deluge` first. Add `optics` if you need the renderer. Give your package the `.Scheduler` capability if it has an explicit capability list. Rendering to a file also needs `.Fs`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.0 --name=deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.0 --name=optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.1 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.1 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -37,12 +37,12 @@ You can also add these dependencies to `package.blood` and run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.0", path: "fluid" }, caps: [.Scheduler] }
-    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.0", path: "render" }, caps: [.Scheduler] }
+    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.1", path: "fluid" }, caps: [.Scheduler] }
+    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.1", path: "render" }, caps: [.Scheduler] }
 ]
 ```
 
-The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/deluge-blood-1.1.0.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
+The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/deluge-blood-1.1.1.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
 
 ```sh
 tools/blood pkg fetch
@@ -58,7 +58,7 @@ The [demos](demos/README.md), [optional bindings](extras/cabi/) and [GPU preview
 | --- | --- |
 | [`deluge`](fluid/) | PIC, FLIP and APIC transfers on a 3D staggered grid, pressure projection, viscosity and surface tension. Includes moving bodies, multiphase flow, secondary particles, mesh extraction and restart files. |
 | [`optics`](render/) | Particle surfaces, dielectric ray tracing, HDR environments, floor lighting, caustics, foam, camera guides, denoising and PNG or PFM output. Depends on `deluge` for geometry and math. |
-| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-WebGPU.html). |
+| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-WebGPU.html). |
 | [`deluge.cabi`](extras/cabi/) | Optional Blood entry points for native and Wasm hosts. Blood emits the C11 header. A Python `ctypes` wrapper is included. |
 
 ### Use the solver independently
@@ -220,7 +220,9 @@ A small PIC component damps particle noise. The `floor_drag` option reduces the 
 
 The [pressure solve](fluid/pressure.blood) uses the scaled unknown $q=\Delta t\,p/(\rho_{ref} h)$. Each liquid row sums the conductances of its open faces on the diagonal. Its off-diagonal entries are the negative conductances to liquid neighbours. In a uniform liquid each interior conductance is one. With [multiple phases](fluid/phase.blood), let $r_i$ be the volume-weighted density relative to phase zero, with density ratios clamped to 0.05–20. The face shared by two liquid cells uses $2/(r_i+r_j)$. All phases share one velocity field.
 
-At air, the base conductance is $1/r_i$. The optional [ghost surface](fluid/capillary.blood) uses deposited marker volume to decide which centres need a pressure solve. It divides the conductance by a directional distance to the surface, clamped to 0.05–1 cell. Surface tension adds a curvature-dependent pressure jump. The linear system and the final face correction use the same conductance and jump. The [level-pool and wave tests](docs/AUDIT.md#level-pool-and-standing-waves) check hydrostatic balance and wave speed. [Free drops](docs/AUDIT.md#free-drops) expose local pressure errors, spurious currents and the effect of grid resolution on the oscillation period.
+At air, the base conductance is $1/r_i$. The optional [ghost surface](fluid/capillary.blood) uses deposited marker volume to choose pressure centres and divides the conductance by a directional distance, clamped to 0.001–1 cell. Surface tension adds a [filtered curvature jump](fluid/curvature.blood). The pressure equation and velocity update use the same conductance and jump. A marker can also sample a face between two air cells. Where the marker has deposited mass, the solver extends the pressure change to that face.
+
+The [free-surface study](docs/FREE_SURFACE.md) compares v1.1.1 with v1.1.0. On a 64-cell gravity wave, the fastest marker reached 1.12 times the reference speed, down from 3.13. Over twelve periods the peak still reached 2.26. The study also measures local pressure errors, residual motion in resting liquid and oscillation periods. [Download the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Measurements.zip) or [compare five matched splash frames](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Comparison.html) in a browser. The [release audit](docs/AUDIT.md) records the earlier method and results.
 
 The warm-started conjugate-gradient solve uses modified incomplete Cholesky or a geometric multigrid V-cycle for uniform density. The variable-density solve uses diagonal preconditioning. Each [sealed component](fluid/pressure_tests.blood) has one pressure reference. To handle incompatible fluxes, the solver subtracts each component’s mean right-hand side. Check `stats.sealed_regions` and `stats.flux_mismatch` alongside `stats.final_rms`. The mismatch reports the largest absolute mean removed, in m/s. The residual tracks convergence of the corrected system.
 
@@ -268,7 +270,7 @@ For several independent pivots, call `deluge.place_pivots(mut bodies, mut water)
 
 ## 3. Validation against a collapsing column
 
-We tested the water preset against [Martin and Moyce’s collapsing column](https://doi.org/10.1098/rsta.1952.0006) with a 57.15 mm base and twice that height. The table gives dimensionless travel times from the 1.44 station and the height remaining at two instants. The last column is the fall between those instants. The [full results](docs/AUDIT.md#collapsing-column-experiment) include both transfers, all three resolutions, the inviscid control, the measurement definitions and the comparison bands.
+The v1.1.0 release tested the water preset against [Martin and Moyce’s collapsing column](https://doi.org/10.1098/rsta.1952.0006) with a 57.15 mm base and twice that height. The table gives dimensionless travel times from the 1.44 station and the height remaining at two instants. The last column is the fall between those instants. The [full results](docs/AUDIT.md#collapsing-column-experiment) include both transfers, all three resolutions, the inviscid control, the measurement definitions and the comparison bands.
 
 | Model | Cells across base | ΔT to 3.00 | ΔT to 4.11 | H(1) | H(2) | Fall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -285,7 +287,9 @@ The inviscid control’s final height was 6.60% low with APIC and 6.55% low with
 
 Refining the grid did not consistently improve arrival times. The leading marker can detach and the eight-cell span changes physical width with resolution. All [48 square-reservoir trials](docs/AUDIT.md#sensitivity-to-marker-placement) met the bands across eight paired seeds per resolution. They also compare a median front across twelve strips and check [local marker counts](docs/AUDIT.md#square-reservoir).
 
-The [station plots](docs/AUDIT.md#station-by-station-comparison) show where the model deviates from the observations. [Download the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) or [run the benchmark](demos/README.md#dam-break) to reproduce the CSV series and compare serial with pooled execution. The [research audit](docs/AUDIT.md) also covers buoyancy, optics, surface quality, GPU dispatch and image error.
+The [station plots](docs/AUDIT.md#station-by-station-comparison) and [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) refer to v1.1.0. The [research audit](docs/AUDIT.md) also covers buoyancy, optics, surface quality, GPU dispatch and image error.
+
+With the updated free-surface solver, all six [water cases](docs/FREE_SURFACE.md#collapsing-column) still met the same bands. The largest arrival error for the default seed in the eight-cell slice was +11.37% at 24 cells with APIC. [Run the benchmark](demos/README.md#dam-break) to measure the current checkout and compare serial with pooled execution.
 
 ## 4. Performance
 

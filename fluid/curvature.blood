@@ -7,6 +7,7 @@ namespace deluge
 priv struct CurvatureSample {
     n: [f32;3]
     value: f32
+    component: u32 = 0
     sum: f32 = 0.0
     degree: f32 = 0.0
     delta: f32 = 0.0
@@ -103,31 +104,145 @@ priv fn link_surface(mut surf: SurfacePressure,mut ids: [u32],wet: [u8],solid: [
     for row in surf.rows { ids[row.cell.to_u64()] = 0u32 }
 }
 
-// A step in the Chebyshev angle, smoothed with Jackson weights (Weiße
-// et al., The Kernel Polynomial Method, eq. 71). The cutoff and order
-// are numerical choices. A tangent wave roughly thirteen cells long on
-// a flat surface lies near half response. Form suffix sums for the
-// difference recurrence below. Compute once for each pressure workspace.
-priv fn curvature_weights() -> [f32;47] {
-    let alpha = 2.0*std.f64.PI/17.0
-    let theta = std.f64.PI/49.0
+// The Jackson-damped low pass at a given Chebyshev angle, normalized
+// to preserve constants. Divide through by the angle so its zero-width
+// limit is the normalized Jackson kernel itself (Weiße et al., eq. 71).
+// The optional gain multiplies the series by 1 + gain*(1-X). Since
+// 2 X T_j = T_{j-1} + T_{j+1}, the correction telescopes in a suffix
+// sum. The product raises the degree of an n-term series by one.
+priv fn curvature_weights(angle: f64,gain: f64,n: u64) -> [f32;144] {
+    let length = (n+1).to_f64()
+    let theta = std.f64.PI/length
     let cot = std.f64.cos(theta)/std.f64.sin(theta)
-    let terms = [0.0f64;47]
-    let total = alpha
-    for i in 0..terms.len() {
-        let j = (i+1).to_f64()
-        let jackson = ((49.0-j)*std.f64.cos(j*theta)+cot*std.f64.sin(j*theta))/49.0
-        terms[i] = 2.0*jackson*std.f64.sin(j*alpha)/j
+    let terms = [0.0f64;145]
+    terms[0] = 2.0
+    let total = 1.0f64
+    for i in 1..n {
+        let j = i.to_f64()
+        let jackson = ((length-j)*std.f64.cos(j*theta)+cot*std.f64.sin(j*theta))/length
+        let x = j*angle
+        let sinc = if x == 0.0 { 1.0f64 } else { std.f64.sin(x)/x }
+        terms[i] = 2.0*jackson*sinc
         total += terms[i]
     }
-    let weights = [0.0f32;47]
+    let weights = [0.0f32;144]
     let sum = 0.0f64
-    for i in 0..terms.len() {
-        let j = terms.len()-1-i
+    for i in 0..n {
+        let j = n-i
         sum += terms[j]
-        weights[j] = (sum/total).to_f32()
+        weights[j-1] = ((sum+0.5*gain*(terms[j]-terms[j-1]))/total).to_f32()
     }
     weights
+}
+
+// On a plane the graph has 1-X = 2*(kh)^2/7 + O((kh)^4) along a
+// grid axis. Compensate the leading loss V*(kh)^2/2 of the smoothed
+// indicator inside each passband, where V = 3 + 1/6. The two
+// narrower kernels for large bends have no gain.
+priv fn curvature_bands() -> [[f32;144];4] {
+    let gain = (7.0/4.0)*(3.0+1.0/6.0)
+    [curvature_weights(2.0*std.f64.PI/17.0,gain,48),
+     curvature_weights(0.0,0.0,48),
+     curvature_weights(2.0*std.f64.PI/22.0,gain,48),
+     curvature_weights(0.0,0.0,144)]
+}
+
+// Choose one response on each connected surface. Varying it between
+// adjacent samples can amplify a wave as its crest moves through the
+// transition. With a common response the graph's weighted mean is
+// unchanged, and every nonconstant mode sees a convex combination of
+// the four frequency responses. Only linked vertices share a choice.
+@derive(Copy)
+priv struct CurvatureRegion {
+    degree: f64 = 0.0
+    integral: f64 = 0.0
+    normal: [f64;3] = [0.0;3]
+    count: u64 = 0
+    detail: f32 = 0.0
+    local: f32 = 0.0
+    fine: f32 = 0.0
+}
+
+// Each sample first stores a parent index. Shorten paths on lookup
+// and always join the larger root index to the smaller one.
+@inline
+priv fn surface_root(mut vertices: [CurvatureSample],start: u32) -> u32 {
+    let root = start
+    while vertices[root.to_u64()].component != root {
+        let up = vertices[root.to_u64()].component
+        let next = vertices[up.to_u64()].component
+        vertices[root.to_u64()].component = next
+        root = next
+    }
+    root
+}
+
+priv fn curvature_regions(mut surf: SurfacePressure) {
+    surf.regions.clear()
+    for i in 0..surf.vertices.len() { surf.vertices[i].component = i.to_u32() }
+    for edge in surf.links {
+        let a = surface_root(mut surf.vertices,edge.a)
+        let b = surface_root(mut surf.vertices,edge.b)
+        if a < b { surf.vertices[b.to_u64()].component = a }
+        if b < a { surf.vertices[a.to_u64()].component = b }
+    }
+    for i in 0..surf.vertices.len() {
+        let root = surface_root(mut surf.vertices,i.to_u32())
+        surf.vertices[i].component = root
+    }
+    // The first vertex of a region is its root. Replace root indices
+    // by dense region numbers, reusing the vector on later steps.
+    for i in 0..surf.vertices.len() {
+        let v = surf.vertices[i]
+        let root = v.component.to_u64()
+        if root == i {
+            surf.vertices[i].component = surf.regions.len().to_u32()
+            surf.regions.push(CurvatureRegion {})
+        } else {
+            surf.vertices[i].component = surf.vertices[root].component
+        }
+        let id = surf.vertices[i].component.to_u64()
+        surf.regions[id].count += 1
+        surf.regions[id].degree += v.degree.to_f64()
+        surf.regions[id].integral += v.degree.to_f64()*v.value.to_f64()
+        for k in 0..3u64 {
+            surf.regions[id].normal[k] += v.degree.to_f64()*v.n[k].to_f64()
+        }
+    }
+    // The mean normal has length one on a plane and vanishes on
+    // a symmetric closed surface. Both can have an arbitrarily
+    // small mean curvature in cell units as the grid is refined.
+    // Retain detail on sheets with aligned normals. Elsewhere use
+    // a short stencil for tight bends and a longer average for
+    // small curvatures. These transition widths are empirical.
+    for patch in mut surf.regions {
+        let bend = std.f64.abs(patch.integral/patch.degree).to_f32()
+        let norm2 = 0.0f64
+        for x in patch.normal { norm2 += x*x }
+        let coherence = (norm2/(patch.degree*patch.degree)).to_f32()
+        patch.detail = ease(3.0*coherence-1.0)
+        // These two bend ranges are disjoint. The longest kernel
+        // only contributes on surfaces larger than its order.
+        patch.local = (1.0-patch.detail)*ease((16.0*bend-0.5)/0.75)
+        patch.fine = (1.0-patch.detail)*ease(2.0-96.0*bend)*ease(patch.count.to_f32()/144.0-1.0)
+    }
+}
+
+priv fn filter_curvature(mut surf: SurfacePressure) {
+    if surf.links.is_empty() {
+        surf.regions.clear()
+        for i in 0..surf.rows.len() { surf.rows[i].jump = surf.vertices[i].value }
+        return
+    }
+    curvature_regions(mut surf)
+    if surf.coeff[0][0] == 0.0 { surf.coeff = curvature_bands() }
+    // Share a single graph traversal per degree and stop at 48
+    // unless at least one component needs the long kernel.
+    let terms = 48u64
+    for patch in surf.regions {
+        if patch.fine > 0.0 { terms = surf.coeff[3].len(); break }
+    }
+    evaluate_curvature(mut surf,terms)
 }
 
 // S averages the neighbouring values, including the central weight of
@@ -137,17 +252,12 @@ priv fn curvature_weights() -> [f32;47] {
 // Chebyshev series with delta_j = T_j(X) - T_{j-1}(X) so that a constant
 // jump, even on an isolated node, is preserved exactly in floating point.
 @overflow(wrap)
-priv fn filter_curvature(mut surf: SurfacePressure) {
-    if surf.links.is_empty() {
-        for i in 0..surf.rows.len() { surf.rows[i].jump = surf.vertices[i].value }
-        return
-    }
-    if surf.coeff[0] == 0.0 { surf.coeff = curvature_weights() }
+priv fn evaluate_curvature(mut surf: SurfacePressure,terms: u64) {
     for j in 0..surf.rows.len() {
         surf.vertices[j].degree = (8.0/7.0)/surf.vertices[j].degree
         surf.rows[j].jump = surf.vertices[j].value
     }
-    for step in 0..surf.coeff.len() {
+    for step in 0..terms {
         for link in surf.links {
             let a = link.a.to_u64()
             let b = link.b.to_u64()
@@ -155,11 +265,17 @@ priv fn filter_curvature(mut surf: SurfacePressure) {
             surf.vertices[a].sum += diff
             surf.vertices[b].sum -= diff
         }
+        let wide = surf.coeff[1][step]
+        let detail = surf.coeff[0][step]-wide
+        let local = surf.coeff[2][step]-wide
+        let fine = surf.coeff[3][step]-wide
         let scale = if step == 0 { 1.0f32 } else { 2.0f32 }
         for j in 0..surf.rows.len() {
             let v = surf.vertices[j]
             let delta = v.delta+scale*v.sum*v.degree
-            surf.rows[j].jump += surf.coeff[step]*delta
+            let patch = surf.regions[v.component.to_u64()]
+            let weight = wide+patch.detail*detail+patch.local*local+patch.fine*fine
+            surf.rows[j].jump += weight*delta
             surf.vertices[j].value += delta
             surf.vertices[j].delta = delta
             surf.vertices[j].sum = 0.0

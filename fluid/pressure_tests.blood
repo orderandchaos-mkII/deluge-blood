@@ -356,6 +356,118 @@ test "air extension averages the two impulses at a narrow gap and never changes 
     }
 }
 
+// One liquid face and one parallel, marker-supported air face. Gravity
+// on either side of a tank and a single preferred grid axis could mask
+// missing tangential gradients, so rotate and reflect this stencil.
+test "air extension preserves FLIP samples and transfers only a supported tangential impulse" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let strides = [1u64,g.nx,g.slab]
+    let air = g.cell(0.0625,0.5625,0.5625)
+    for axis in 0..3u64 {
+        let d = strides[axis]
+        let face = 3*air+axis
+        for normal in [(axis+1)%3,(axis+2)%3] {
+            let n = strides[normal]
+            for i in [air-n,air+n] {
+                let s = Solver.new(g,0,Options { ghost_surface:true,transfer:.Flip { fraction:1.0 } })
+                let w = [0.0f32;3]
+                w[normal] = 1.0
+                for j in [i-d,i] {
+                    s.occupied[j] = 1u8
+                    s.surface_pressure.rows.push(SurfaceRow { cell:j.to_u32(),slot:0,total:2.0,w,jump:0.0 })
+                }
+                s.pressure[i-d] = 1.25
+                s.pressure[i] = 0.5
+                s.velocity[face] = -0.25
+                s.original[face] = -0.5
+                project_surface(mut s)
+                assert s.velocity[face] == -0.25
+                s.mass[face] = 0.125
+                project_surface(mut s)
+                assert s.velocity[face] == 0.5 && s.original[face] == -0.5
+                assert s.velocity[3*i+axis] == 0.0 && s.mass[face] == 0.125
+                // Block the target or break the source pair. No pressure
+                // contribution may pass through a wall or active face.
+                for j in [air,air-d,i-d] {
+                    s.solid[j] = 1u8
+                    project_surface(mut s)
+                    assert s.velocity[face] == 0.5
+                    s.solid[j] = 0u8
+                }
+                s.occupied[air-d] = 1u8
+                project_surface(mut s)
+                assert s.velocity[face] == 0.5
+            }
+        }
+    }
+}
+
+test "air extension continues affine pressure increments on both sides of every axis" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let i = g.cell(0.0625,0.5625,0.5625)
+    let strides = [1u64,g.nx,g.slab]
+    for a in 0..3u64 {
+        let d = strides[a]
+        for pos in [true,false] {
+            let air = if pos { i+d } else { i-d }
+            let inner = if pos { i-d } else { i+d }
+            let sign = if pos { 1.0f32 } else { -1.0f32 }
+            let t = (a+1)%3
+            let b = strides[t]
+            let f = 3*(if pos { i+2*d } else { i-d })+a
+            let h = 3*air+t
+            let s = Solver.new(g,0,Options { ghost_surface:true })
+            let w = [0.0f32;3]
+            w[a] = 2.0
+            for j in [i,i-b,inner,inner-b] { s.occupied[j] = 1u8 }
+            s.surface_pressure.rows.push(SurfaceRow { cell:i.to_u32(),slot:0,total:2.0,w,jump:0.125 })
+            s.mass[f] = 0.5
+            s.mass[h] = 0.25
+            // Normal samples have magnitudes 1 and 1.25, including
+            // the nonzero capillary jump. Tangential samples are 0.25
+            // and 0.75. Moving one cell out continues both slopes.
+            s.pressure[inner] = 1.75
+            s.pressure[i] = 0.75
+            s.pressure[inner-b] = 2.0
+            s.pressure[i-b] = 1.5
+            project_surface(mut s)
+            assert s.velocity[f] == sign*1.5 && s.velocity[h] == 1.25
+            // Without an inward sample each extension is constant.
+            s.solid[inner] = 1u8
+            project_surface(mut s)
+            assert s.velocity[f] == sign*2.75 && s.velocity[h] == 2.0
+        }
+    }
+}
+
+test "air extension averages parallel density weighted impulses once at a step" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let air = g.cell(0.0625,0.5625,0.5625)
+    let s = Solver.new(g,1,Options { ghost_surface:true })
+    let _ = s.add_phase(Phase { density:1000.0 })
+    let heavy = s.add_phase(Phase { density:3000.0 })
+    s.add_phased(0.0625,0.4375,0.5625,0.0,0.0,0.0,heavy)
+    s.cell_density = Vec.filled<f32>(g.size,1.0)
+    let face = 3*air
+    s.mass[face] = 1.0
+    // Normal extension would contribute +5. The parallel liquid pairs
+    // supply +2 and -1 instead, with conductances 1/2 and 1.
+    let end = air-2
+    s.occupied[end] = 1u8
+    s.pressure[end] = 5.0
+    s.surface_pressure.rows.push(SurfaceRow { cell:end.to_u32(),slot:0,total:1.0,w:[1.0,0.0,0.0],jump:0.0 })
+    for i in [air+g.nx,air-g.nx] {
+        s.occupied[i] = 1u8
+        s.occupied[i-1] = 1u8
+        s.pressure[i] = 1.0
+        s.surface_pressure.rows.push(SurfaceRow { cell:i.to_u32(),slot:0,total:1.0,w:[0.0,1.0,0.0],jump:0.0 })
+    }
+    s.cell_density[air-g.nx] = 3.0
+    s.pressure[air-g.nx-1] = 5.0
+    project_surface(mut s)
+    assert s.velocity[face] == 0.5
+}
+
 test "binomial filtering mirrors repeatedly in channels one to five cells wide" {
     let g = Grid.new(1.0,1.0,1.0,0.125)
     let first = g.cell(-0.4375,0.0625,0.0625)
