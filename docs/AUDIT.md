@@ -2,9 +2,9 @@
 
 This review starts from [v1.0.1](https://github.com/orderandchaos-mkII/deluge-blood/tree/v1.0.1). It compares the implementation with its references, records failures found during the review and gives reproducible limits on the resulting claims. All numerical methods, including the benchmark reductions, are written in Blood.
 
-[Column experiment](#collapsing-column-experiment) · [Pool and waves](#level-pool-and-standing-waves) · [Free drops](#free-drops) · [Motion and materials](#motion-and-materials) · [Reconstruction and optics](#reconstruction-and-optics) · [Software and hardware](#software-and-hardware-checks)
+[Column experiment](#collapsing-column-experiment) · [Pool and waves](#level-pool-and-standing-waves) · [Free drops](#free-drops) · [Motion and materials](#motion-and-materials) · [Reconstruction and optics](#reconstruction-and-optics) · [Performance](#performance-measurements) · [Software and hardware](#software-and-hardware-checks)
 
-The [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) includes the time histories, station comparisons, seed trials, standing waves, drop experiments and elevator timing records. Use [one command](../demos/README.md#reproduce-the-measurements) to repeat the numerical measurements on a fresh checkout. The [elevator](../demos/README.md#elevator) has its own logging and render pipeline.
+The [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) includes the time histories, station comparisons, seed trials, standing waves, drop experiments, elevator timing records and performance logs. Use [one command](../demos/README.md#reproduce-the-measurements) to repeat the numerical measurements on a fresh checkout. The [elevator](../demos/README.md#elevator) has its own logging and render pipeline.
 
 ## Findings
 
@@ -370,6 +370,36 @@ The reference uses 128 rays per pixel and each input uses four. Seeds are indepe
 | History and two spatial passes | 0.001697 | 0.001223 |
 
 Adding history to the spatial filter reduced the first error by 25.6% and the second by 56.3%. The reference still contains sampling noise. This experiment isolates visibility and exact pixel motion. Deforming, reflected and refracted objects can have several motions at one pixel. The [temporal tests](../render/denoise_tests.blood) also cover fractional offsets, invalid guides, cuts and resizing. [Run the experiment](../demos/README.md#denoising-check) to inspect the per-frame results.
+
+## Performance measurements
+
+### What changes with the preset
+
+Each [materials study](../demos/materials/main.blood) starts with 167,280 markers and runs for 146 ms of simulated time. The three fluids take different numbers of steps. Changing the rendering preset leaves the solve alone. It changes the sample spacing in the density field, the number of rays, the light transport settings and the filter. In this demo Standard and Final also use ten smoothing passes and sample the floor lighting.
+
+| 640 × 400 image | Solver steps | Preview voxels | Standard voxels | Final voxels |
+| --- | ---: | ---: | ---: | ---: |
+| Water | 126 | 520,905 | 3,793,473 | 12,398,265 |
+| Amber | 88 | 284,889 | 1,866,465 | 6,427,313 |
+| Oil | 60 | 175,857 | 1,198,425 | 3,887,609 |
+
+The voxel count is the length of the density array. Other arrays, including the ray index, require additional memory. For water alone, storing one 32-bit density per voxel takes 1.99 MiB in Preview and 47.30 MiB in Final. The [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) separates solver time from view construction and tracing. The tracing timer includes the floor lighting and spatial filter when enabled. It stops before tone mapping, PNG compression and file output.
+
+### Comparing releases under load
+
+We used the same [solver](../fluid/bench_tests.blood) and [renderer](../render/bench_tests.blood) benchmarks in 1.0.1 and 1.1.0 with Blood 0.0.22 on a 12-core Apple M2 Max with 32 GiB of memory. We ran `tools/blood bench --samples 9` three times per version, alternating which version ran first in each pair. Each cell gives the median of the three run medians in milliseconds, followed by their range.
+
+| Operation | 1.0.1, ms | 1.1.0, ms |
+| --- | ---: | ---: |
+| APIC step | 3.770 (3.766–5.438) | 3.877 (3.859–3.921) |
+| 98% FLIP step | 4.421 (3.634–4.632) | 4.363 (3.855–4.830) |
+| Step with strain viscosity | 3.563 (2.071–3.837) | 1.271 (1.241–2.473) |
+| Surface reconstruction | 8.528 (6.645–10.108) | 6.750 (6.452–10.188) |
+| Volume index with field copy | 0.196 (0.189–0.261) | 0.202 (0.194–0.318) |
+| Serial exposure, 96 × 60, two rays per pixel | 5.200 (4.911–21.072) | 6.859 (6.855–9.133) |
+| RGB PNG, 320 × 200 | 0.082 (0.080–0.089) | 0.080 (0.078–0.088) |
+
+Other workloads were using the CPU throughout the comparison. All seven ranges overlap. In particular, serial exposure varied more than fourfold across the three runs of 1.0.1. These measurements cannot establish a speedup or a regression. For a local comparison, repeat the paired runs on an idle machine with the same compiler and power settings. The raw logs include the 95th percentile and peak process memory.
 
 ## Software and hardware checks
 

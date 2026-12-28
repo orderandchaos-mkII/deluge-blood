@@ -291,7 +291,9 @@ The [station plots](docs/AUDIT.md#station-by-station-comparison) show where the 
 
 [Particle transfers](fluid/concurrency_tests.blood) preserve the order of contributions to a given face across worker counts. Parallel work includes particle updates, grid operations, reconstruction, irradiance and tiled exposure. The checks compare serial and pooled results within a build. Floating-point results may vary by compiler, hardware and particle order.
 
-Run `tools/blood bench --samples 9` for the solver, reconstruction, volume, exposure and encoding microbenchmarks. For a complete scene, [render the materials study](demos/README.md#materials) and compare the reported construction and tracing times separately. Increasing field resolution changes the reconstructed geometry. More camera rays reduce sampling noise.
+For the water image above, switching from Preview to Final grew the density field from **520,905 to 12,398,265 voxels** at the same 640 × 400 output size. The solver still took 126 steps. If the field is too large, reduce `samples_per_cell`. If reflections look noisy, increase the ray budget. [Render the materials study](demos/README.md#materials) to see separate times for the solve, view construction and tracing.
+
+Run `tools/blood bench --samples 9` to measure individual operations. The [1.0.1 and 1.1.0 timing ranges](docs/AUDIT.md#performance-measurements) overlapped in all seven tests on a busy machine. The [allocation tests](render/workspace_tests.blood) check a separate property. Once warmed, a serial workspace can refresh a surface, render, filter and encode a PNG without allocating new Blood buffers.
 
 ## License
 
