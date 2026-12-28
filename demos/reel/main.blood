@@ -17,7 +17,7 @@ priv fn dip_to_black(n: u64) -> f32 {
 }
 
 priv fn attenuate(mut rgb: [u8],gain: f32) {
-    for i in 0..rgb.len() { rgb[i] = byte(rgb[i].to_f32()*gain) }
+    for channel in mut rgb { channel = byte(channel.to_f32()*gain) }
 }
 
 priv fn number(n: u64) -> str {
