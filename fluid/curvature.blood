@@ -153,7 +153,6 @@ priv fn curvature_bands() -> [[f32;144];4] {
 // transition. With a common response the graph's weighted mean is
 // unchanged, and every nonconstant mode sees a convex combination of
 // the four frequency responses. Only linked vertices share a choice.
-@derive(Copy)
 priv struct CurvatureRegion {
     degree: f64 = 0.0
     integral: f64 = 0.0
@@ -163,6 +162,8 @@ priv struct CurvatureRegion {
     local: f32 = 0.0
     fine: f32 = 0.0
     blend: f32 = 1.0
+    lower: [u32;3] = [4294967295u32;3]
+    upper: [u32;3] = [0;3]
 }
 
 // Each sample first stores a parent index. Shorten paths on lookup
@@ -277,8 +278,9 @@ priv fn evaluate_curvature(mut surf: SurfacePressure,terms: u64) {
         for j in 0..surf.rows.len() {
             let v = surf.vertices[j]
             let delta = v.delta+scale*v.sum*v.degree
-            let patch = surf.regions[v.component.to_u64()]
-            let weight = wide+patch.detail*detail+patch.local*local+patch.fine*fine
+            let id = v.component.to_u64()
+            let weight = wide+surf.regions[id].detail*detail+
+                         surf.regions[id].local*local+surf.regions[id].fine*fine
             surf.rows[j].jump += weight*delta
             surf.vertices[j].value += delta
             surf.vertices[j].delta = delta

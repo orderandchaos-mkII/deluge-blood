@@ -46,6 +46,15 @@ if [ "$scope" != surface ]; then
     rows "$out/width.csv" 41
     "$bin/drops" pair > "$out/pair.csv"
     rows "$out/pair.csv" 433
+    echo 'Sustained capillary waves and a mixed gravity and tension wave'
+    for n in 16 24 32 48 64; do
+        periods=16
+        if [ "$n" = 64 ]; then periods=8; fi
+        "$bin/waves" cycles "$n" "$periods" capillary > "$out/capillary-$n.csv"
+        rows "$out/capillary-$n.csv" "$((periods + 1))"
+    done
+    "$bin/waves" cycles 32 16 combined > "$out/combined-32.csv"
+    rows "$out/combined-32.csv" 17
     if [ "$scope" = stability ]; then
         echo "Stability measurements complete in $out"
         exit 0

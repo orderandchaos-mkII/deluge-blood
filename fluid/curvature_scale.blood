@@ -63,8 +63,46 @@ priv fn scale_confidence(base: CurvatureSample,wide: CurvatureSample,slope: f32)
     alignment*strength*agreement
 }
 
+// A long, gently sloping interface can carry persistent ripples in the
+// marker volume. Measure each connected patch in grid cells. A channel
+// with twice as many rows across its width need not be twice as long.
+priv fn measure_patches(mut surf: SurfacePressure,g: Grid) {
+    for k in 0..surf.rows.len() {
+        let id = surf.vertices[k].component.to_u64()
+        if surf.regions[id].detail == 0.0 || surf.regions[id].count <= 48 { continue }
+        let i = surf.rows[k].cell.to_u64()
+        let q = [(i%g.nx).to_u32(),((i%g.slab)/g.nx).to_u32(),(i/g.slab).to_u32()]
+        for a in 0..3u64 {
+            surf.regions[id].lower[a] = std.num.min(surf.regions[id].lower[a],q[a])
+            surf.regions[id].upper[a] = std.num.max(surf.regions[id].upper[a],q[a])
+        }
+    }
+}
+
+// The first wide estimate reaches six cells for the binomial passes,
+// six for the boxes and four for the derivatives. Retain the local
+// signal on aligned sheets until a full stencil fits along the patch.
+@inline
+priv fn wide_fraction(patch: CurvatureRegion) -> f32 {
+    if patch.count <= 48 { return 0.0 }
+    if patch.detail == 0.0 { return 1.0 }
+    let span = 0u32
+    for a in 0..3u64 { span = std.num.max(span,patch.upper[a]-patch.lower[a]+1) }
+    let aligned = 0.5*ease(span.to_f32()/16.0-2.0)
+    1.0-patch.detail+patch.detail*aligned
+}
+
+// The two boxes at radius seven add 14/3 times as much variance as
+// the two at radius three. On an aligned sheet, keep the weighted
+// contribution from that second stage within the first stage's budget.
+@inline
+priv fn outer_blend_limit(inner: f32,alignment: f32) -> f32 {
+    inner*(1.0-alignment+alignment*(3.0/14.0))
+}
+
 priv fn refine_curvature(mut surf: SurfacePressure,solid: [u8],g: Grid) {
     let strides = [1u64,g.nx,g.slab]
+    measure_patches(mut surf,g)
     let variance = INDICATOR_VARIANCE
     for radius in [3u64,7] {
         let factor = if radius == 3 { 32.0f32 } else { 128.0f32 }
@@ -72,7 +110,8 @@ priv fn refine_curvature(mut surf: SurfacePressure,solid: [u8],g: Grid) {
         let active = false
         for patch in mut surf.regions {
             let bend = std.f64.abs(patch.integral/patch.degree).to_f32()
-            let weight = (1.0-patch.detail)*ease(2.0-factor*bend)*ease(patch.count.to_f32()/extent-1.0)
+            let weight = wide_fraction(patch)*ease(2.0-factor*bend)*ease(patch.count.to_f32()/extent-1.0)
+            if radius == 7 { weight = std.num.min(weight,outer_blend_limit(patch.blend,patch.detail)) }
             patch.blend = std.num.min(patch.blend,weight)
             if patch.blend > 0.0 { active = true }
         }

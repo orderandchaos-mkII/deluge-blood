@@ -4,7 +4,7 @@ Run these commands from the repository root with Blood 0.0.22 and Clang. The dem
 
 ## Reproduce the measurements
 
-Run [`tools/measure.sh`](../tools/measure.sh) with a new directory to measure the current checkout. The `stability` option builds two Blood drivers for the [long wave and pressure study](../docs/STABILITY.md#reproduction) and saves six CSV files. The `surface` option saves 38 CSV files for the [earlier tests](../docs/FREE_SURFACE.md#reproduction) on pools, waves, drops and cavities. The full run also records column histories, station plots, square reservoirs, seed trials and moving-image errors. It can take hours. Choose one of the commands below or run an individual experiment.
+Run [`tools/measure.sh`](../tools/measure.sh) with a new directory to measure the current checkout. The `stability` option builds two Blood drivers for the [long wave and pressure study](../docs/STABILITY.md#reproduction) and saves twelve CSV files. The `surface` option saves 38 CSV files for the [earlier tests](../docs/FREE_SURFACE.md#reproduction) on pools, waves, drops and cavities. The full run also records column histories, station plots, square reservoirs, seed trials and moving-image errors. It can take hours. Choose one of the commands below or run an individual experiment.
 
 ```sh
 tools/measure.sh .work/stability-results stability
@@ -69,7 +69,7 @@ The [inviscid comparison](../docs/AUDIT.md#inviscid-control-settings) runs all e
 
 Compare [hydrostatic balance and wave periods](../docs/FREE_SURFACE.md) against their analytical values. `pool` samples the centre, edge and corner of the surface layer in a tank at rest. `drift` tracks jittered water at three levels for five seeds.
 
-`verify` checks 2% waves at 24 cells with gravity, surface tension and both together. It also checks a 16-cell capillary wave, a 48-cell gravity wave and a 3% capillary wave at 24 cells. The 32-cell gravity checks cover 32 periods with regular APIC markers, 16 with jittered APIC markers and eight with regular 98% FLIP markers. The 24-cell capillary check covers eight APIC periods. Every case checks the fastest marker.
+`verify` checks 2% waves at 24 cells with gravity, surface tension and both together. It also checks a 16-cell capillary wave, a 48-cell gravity wave and a 3% capillary wave at 24 cells. The 32-cell gravity checks cover 32 periods with regular APIC markers, 16 with jittered APIC markers and eight with regular 98% FLIP markers. The capillary checks with regular APIC markers cover eight periods at 24 cells and sixteen at both 32 and 48 cells. Every case checks the fastest marker.
 
 A cell count runs all three modes at two amplitudes and writes a CSV. The default is 24. Use `amplitudes` for capillary waves at 1%, 3%, 4% and 6% of the channel length on grids with 24, 32 and 40 cells along the channel. The channel holds half a wavelength.
 
@@ -92,10 +92,11 @@ The [local speed check](../docs/FREE_SURFACE.md#standing-waves) repeats the 2% g
 .work/waves/measure speeds 64 > .work/waves/speeds-64.csv
 ```
 
-Use `cycles [cells] [periods] [mode]` to track [sustained motion](../docs/FREE_SURFACE.md#sustained-motion) at 2% amplitude. Each row reports the trough, crest and fastest marker over one theoretical period. Choose 16, 24, 32, 48 or 64 cells, 1–16 periods and `gravity`, `capillary` or `combined`. The defaults are 24 cells, eight periods and all three modes.
+Use `cycles [cells] [periods] [mode]` to track [sustained motion](../docs/FREE_SURFACE.md#sustained-motion) at 2% amplitude. Each row reports the trough, crest and fastest marker over one theoretical period. Choose a multiple of eight from 16 to 64 cells, 1–16 periods and `gravity`, `capillary` or `combined`. The defaults are 24 cells, eight periods and all three modes.
 
 ```sh
 .work/waves/measure cycles 32 > .work/waves/cycles-32.csv
+.work/waves/measure cycles 32 16 capillary > .work/waves/capillary-32.csv
 .work/waves/measure cycles 64 12 gravity > .work/waves/gravity-64.csv
 ```
 

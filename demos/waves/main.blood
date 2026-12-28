@@ -220,7 +220,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.
     if !args.is_empty() && args[0] == "cycles" {
         if args.len() > 4 { fail std.Malformed { at:4 } }
         let n = if args.len() >= 2 { std.num.parse_u64(args[1])? } else { 24u64 }
-        if n != 16 && n != 24 && n != 32 && n != 48 && n != 64 { fail std.Malformed { at:1 } }
+        if n < 16 || n > 64 || n%8 != 0 { fail std.Malformed { at:1 } }
         let count = if args.len() >= 3 { std.num.parse_u64(args[2])? } else { 8u64 }
         if count == 0 || count > 16 { fail std.Malformed { at:2 } }
         if args.len() == 4 && args[3] != mode_name(0) && args[3] != mode_name(1) && args[3] != mode_name(2) {
@@ -270,7 +270,12 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.
         standing(32,0,0.02,.Cycles { count:8,check:true,layout:.Flip })?
         standing(32,0,0.02,.Cycles { count:16,check:true,layout:.Jitter })?
         standing(24,1,0.02,.Cycles { count:8,check:true,layout:.Standard })?
-        std.sys.Stdio.write_out("Passed six standing waves and four sustained checks of 8 to 32 periods, including peak speeds.\n")?
+        // A capillary wave can pass the first crossing checks, develop
+        // speed spikes by period eight and collapse several periods later.
+        for n in [32u64,48] {
+            standing(n,1,0.02,.Cycles { count:16,check:true,layout:.Standard })?
+        }
+        std.sys.Stdio.write_out("Passed six standing waves and six sustained checks of 8 to 32 periods, including peak speeds.\n")?
         return
     }
     let amplitudes = !args.is_empty() && args[0] == "amplitudes"

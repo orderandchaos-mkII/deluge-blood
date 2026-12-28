@@ -449,10 +449,50 @@ test "a wider contour needs a reliable slope, direction and interface location" 
     assert scale_confidence(base,wide,1.0) == 0.0
 }
 
-// Force two regions through the same flat volume signal. An inconsistent
-// normal in just one region must disable its entire blend, at both scales.
+test "the wider surface estimate uses each patch span independently on all three axes" {
+    let g = Grid.new(56.0,60.0,64.0,1.0)
+    let d = [1u64,g.nx,g.slab]
+    for a in 0..3u64 {
+        let surf = SurfacePressure {}
+        // The shortest patch has the most vertices. Visit alternate
+        // patches in opposite orders and leave a gap between them.
+        let lengths = [32u64,40,48]
+        let widths = [8u64,4,2]
+        for id in 0..3u64 {
+            let start = 3*(1+g.nx+g.slab)+id*10*d[(a+2)%3]
+            let n = lengths[id]
+            surf.regions.push(CurvatureRegion { detail:1.0,count:n*widths[id] })
+            for k in 0..n {
+                let x = if id == 1 { n-1-k } else { k }
+                for y in 0..widths[id] {
+                    let i = start+x*d[a]+y*d[(a+1)%3]
+                    let slot = surf.rows.len().to_u32()
+                    surf.vertices.push(CurvatureSample { n:[0.0;3],value:0.0,component:id.to_u32() })
+                    surf.rows.push(SurfaceRow { cell:i.to_u32(),slot,w:[0.0;3],total:1.0,jump:0.0 })
+                }
+            }
+        }
+        measure_patches(mut surf,g)
+        assert wide_fraction(surf.regions[0]) == 0.0
+        assert wide_fraction(surf.regions[1]) == 0.25
+        assert wide_fraction(surf.regions[2]) == 0.5
+        surf.regions[1].detail = 0.5
+        assert wide_fraction(surf.regions[1]) == 0.625
+    }
+    assert wide_fraction(CurvatureRegion { count:48,detail:1.0 }) == 0.0
+    assert wide_fraction(CurvatureRegion { count:256,detail:0.0 }) == 1.0
+    assert outer_blend_limit(0.0,1.0) == 0.0
+    assert outer_blend_limit(0.375,0.0) == 0.375
+    let outer = outer_blend_limit(0.5,1.0)
+    assert std.f32.abs(outer*(112.0/3.0)-0.5*8.0) < 0.000001
+    assert std.f32.abs(outer_blend_limit(0.5,0.5)-0.5*(outer+0.5)) < 0.000001
+}
+
+// Give three 64 by 5 patches the same small curvature error over a flat
+// volume signal. The first has one bad normal. The second accepts both
+// wide estimates. The last uses the weights for a long aligned sheet.
 test "wide curvature uses the weakest confidence per region and clears the recurrence scratch" {
-    let g = Grid.new(0.125,0.125,1.0,0.03125)
+    let g = Grid.new(2.0,0.53125,1.0,0.03125)
     let wall = g.boundary()
     let surf = SurfacePressure {
         color:Vec.filled<f32>(g.size,0.0),scratch:Vec.filled<f32>(g.size,0.0)
@@ -461,23 +501,31 @@ test "wide curvature uses the weakest confidence per region and clears the recur
         if i/g.slab < g.nz/2 && wall[i] == 0 { surf.color[i] = 1.0 }
     }
     smooth_surface(mut surf,wall,g)
-    let first = g.cell(-0.046875,0.015625,0.484375)
-    for k in 0..4u64 {
-        let i = first+k
-        let sample = surface_curvature(surf.color,wall,i,[1u64,g.nx,g.slab])
-        sample.component = (k%2).to_u32()
-        sample.value = 0.01
-        if k == 2 { sample.n[2] = -1.0 }
-        surf.vertices.push(sample)
-        surf.rows.push(SurfaceRow { cell:i.to_u32(),slot:k.to_u32(),w:[0.0;3],total:1.0,jump:0.0 })
+    let first = g.cell(-0.984375,0.015625,0.484375)
+    let error = 0.003125f32
+    for id in 0..3u64 {
+        surf.regions.push(CurvatureRegion { degree:320.0,count:320,integral:1.0 })
+        for k in 0..320u64 {
+            let i = first+k%64+(6*id+k/64)*g.nx
+            let sample = surface_curvature(surf.color,wall,i,[1u64,g.nx,g.slab])
+            sample.component = id.to_u32()
+            sample.degree = 1.0
+            sample.value = error
+            if id == 0 && k == 2 { sample.n[2] = -1.0 }
+            let slot = surf.rows.len().to_u32()
+            surf.vertices.push(sample)
+            surf.rows.push(SurfaceRow { cell:i.to_u32(),slot,w:[0.0;3],total:1.0,jump:0.0 })
+        }
     }
-    for _ in 0..2u64 { surf.regions.push(CurvatureRegion { degree:320.0,count:320,integral:1.0 }) }
+    surf.regions[2].detail = 1.0
     refine_curvature(mut surf,wall,g)
     assert surf.regions[0].blend == 0.0 && surf.regions[1].blend > 0.99
-    for k in 0..4u64 {
-        let v = surf.vertices[k]
+    let outer = outer_blend_limit(0.5,1.0)
+    assert std.f32.abs(surf.regions[2].blend-outer) < 0.000001
+    for v in surf.vertices {
         assert v.delta == 0.0
-        if k%2 == 0 { assert v.value == 0.01 }
-        else { assert std.f32.abs(v.value) < 0.00001 }
+        if v.component == 0 { assert v.value == error }
+        if v.component == 1 { assert std.f32.abs(v.value) < 0.00001 }
+        if v.component == 2 { assert std.f32.abs(v.value-error*0.5*(1.0-outer)) < 0.00001 }
     }
 }

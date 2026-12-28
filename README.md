@@ -228,7 +228,9 @@ The [stability study](docs/STABILITY.md) follows a standing wave for 100 periods
 
 [![Wave amplitude and peak marker speed over 100 periods for both releases](docs/stability.svg)](docs/STABILITY.md#standing-waves)
 
-In a fixed-size cylindrical cavity at 256 cells per radius, the worst pressure error fell from 8.89% to 0.42%. The [comparison charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) cover twelve wave runs, ten cavity resolutions and pairs of cylinders. The Splash tab shows five matched renders from each version. Download the HTML file and open it locally, or [inspect the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip). The [v1.1.1 study](docs/FREE_SURFACE.md) includes the earlier [splash comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Comparison.html).
+In a [48-cell wave driven by surface tension](docs/STABILITY.md#surface-tension), peak marker speed fell from 41.15 to 1.58 times the reference over 16 periods. Long runs improved at some cost to timing. Across 42 short tests, median absolute period error rose from 0.49% to 0.58%.
+
+In a fixed-size cylindrical cavity at 256 cells per radius, the worst pressure error fell from 8.89% to 0.42%. The [comparison charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) cover twelve gravity waves and six runs with surface tension, plus ten cavity resolutions and pairs of cylinders. The Splash tab shows five matched renders from each version. Download the HTML file and open it locally, or [inspect the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip). The [v1.1.1 study](docs/FREE_SURFACE.md) includes the earlier [splash comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Comparison.html).
 
 The warm-started conjugate-gradient solve uses modified incomplete Cholesky or a geometric multigrid V-cycle for uniform density. The variable-density solve uses diagonal preconditioning. Each [sealed component](fluid/pressure_tests.blood) has one pressure reference. To handle incompatible fluxes, the solver subtracts each component’s mean right-hand side. Check `stats.sealed_regions` and `stats.flux_mismatch` alongside `stats.final_rms`. The mismatch reports the largest absolute mean removed, in m/s. The residual tracks convergence of the corrected system.
 
@@ -283,11 +285,11 @@ We tested the v1.1.2 water preset against [Martin and Moyce’s collapsing colum
 | Experiment | | 1.320 | 2.140 | 0.806 | 0.500 | 0.306 |
 | Water, APIC | 12 | 1.363 | 2.172 | 0.804 | 0.497 | 0.307 |
 | Water, APIC | 24 | 1.451 | 2.257 | 0.801 | 0.496 | 0.306 |
-| Water, APIC | 48 | 1.437 | 2.212 | 0.802 | 0.497 | 0.305 |
-| Water, 98% FLIP | 48 | 1.445 | 2.230 | 0.802 | 0.497 | 0.305 |
+| Water, APIC | 48 | 1.441 | 2.212 | 0.802 | 0.497 | 0.305 |
+| Water, 98% FLIP | 48 | 1.449 | 2.235 | 0.802 | 0.497 | 0.305 |
 | Inviscid, APIC | 48 | 1.385 | 2.137 | 0.801 | 0.467 | 0.334 |
 
-All six water runs met the [FieldCraft comparison bands](https://tangency-labs.github.io/fieldcraft/oracle.html). At 48 cells with APIC, the water preset took 8.88% longer than measured to reach 3.00 and 3.36% longer to reach 4.11.
+All six water runs met the [FieldCraft comparison bands](https://tangency-labs.github.io/fieldcraft/oracle.html). At 48 cells with APIC, the water preset took 9.14% longer than measured to reach 3.00 and 3.35% longer to reach 4.11.
 
 The inviscid control’s final height was 6.60% low with APIC and 6.55% low with FLIP. In the v1.1.0 [controlled comparison](docs/AUDIT.md#inviscid-control-settings), changing only the initial marker placement to stratified sampling brought both of those height errors below 1%.
 
@@ -299,7 +301,7 @@ In the eight-cell slice, the largest arrival error with the default water preset
 
 ## 4. Performance
 
-On seven [wave and drop benchmarks](docs/STABILITY.md#cpu-cost), median user CPU time increased by 7.4–14.7% from v1.1.1 to v1.1.2. The largest increase was for closely spaced cylinders.
+On seven [wave and drop benchmarks](docs/STABILITY.md#cpu-cost), median user CPU time increased by 4.4–11.4% from v1.1.1 to v1.1.2. The largest increase was in `drops pair 32`.
 
 [Particle transfers](fluid/concurrency_tests.blood) preserve the order of contributions to a given face across worker counts. Parallel work includes particle updates, grid operations, reconstruction, irradiance and tiled exposure. The checks compare serial and pooled results within a build. Floating-point results may vary by compiler, hardware and particle order.
 

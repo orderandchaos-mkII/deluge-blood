@@ -6,7 +6,7 @@ How long can a wave keep moving before the solver changes its shape? In v1.1.1 a
 
 A second experiment holds the size of a cylindrical cavity fixed while refining the grid. At 256 cells per radius the worst pressure error in any one cell fell from **8.89% to 0.42%**. A pair of nearby cylinders is harder. The worst error at a three-cell gap is still **10.62%**.
 
-[Waves](#standing-waves) · [Cavities](#fixed-size-cavities) · [Gaps](#neighbouring-cylinders) · [Splash](#visual-comparison) · [Column](#collapsing-column) · [Method](#marker-volume) · [Model checking](#model-checking) · [CPU cost](#cpu-cost) · [Reproduction](#reproduction)
+[Waves](#standing-waves) · [Tension](#surface-tension) · [Cavities](#fixed-size-cavities) · [Gaps](#neighbouring-cylinders) · [Splash](#visual-comparison) · [Column](#collapsing-column) · [Method](#marker-volume) · [Model checking](#model-checking) · [CPU cost](#cpu-cost) · [Reproduction](#reproduction)
 
 ## Standing waves
 
@@ -56,7 +56,34 @@ The [controls](../demos/waves/sustained.blood) use 32 cells and 40 periods. Five
 | Step ceiling $P/96$ | 1.4% → 87.3% | 7.04 → 1.56 |
 | Step ceiling $P/384$ | 44.5% → 97.6% | 2.64 → 1.25 |
 
-The small-amplitude case overshoots and its peak speed increases. The long tests isolate gravity. For the shorter capillary and combined runs compare `cycles-*.csv` and `sampling.csv`. On the jittered 24-cell combined FLIP run the eight-period amplitude fell from 80.87% to 79.84% and peak speed increased from 1.31 to 1.37.
+The small-amplitude case overshoots and its peak speed increases. All the long runs above isolate gravity.
+
+### Surface tension
+
+The [capillary wave](FREE_SURFACE.md#standing-waves) uses the same channel, amplitude and regular APIC markers with $\sigma=\gamma/\rho=0.0000728$ m³/s². The first five comparisons set gravity to zero. The last adds $g=9.81$ m/s². For each case use $\omega^2=(gk+\sigma k^3)\tanh(kD)$ to set the reference period and speed. The capillary step limit raises the cost of the fine grids. At 48 cells the 16 periods take 31,430 steps. As in the gravity table, the amplitude is the half-range in the final reference period. The peak speed covers the entire run.
+
+| Cells along $L$ | Periods | Forces | Final amplitude, v1.1.1 → v1.1.2 | Peak speed, v1.1.1 → v1.1.2 |
+| ---: | ---: | --- | ---: | ---: |
+| 16 | 16 | Tension | 86.68% → 86.74% | 1.04 → 1.04 |
+| 24 | 16 | Tension | 93.73% → 93.75% | 1.32 → 1.22 |
+| 32 | 16 | Tension | 95.22% → 94.88% | 2.36 → 1.48 |
+| 48 | 16 | Tension | 68.41% → 97.26% | 41.15 → 1.58 |
+| 64 | 8 | Tension | 99.95% → 99.21% | 1.82 → 1.61 |
+| 32 | 16 | Tension and gravity | 96.84% → 95.86% | 1.24 → 1.22 |
+
+The 48-cell case shows how much an early check can miss. On v1.1.1 the peak speed in the first window was 1.42 times the reference. It reached 11.02 in period eight and 41.15 in period sixteen. On v1.1.2 it stayed below 1.59 throughout the run. The Tension tab in the [offline charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) shows every window. The release checks bound both extrema of the fundamental and the fastest marker in each of 16 periods at 32 and 48 cells.
+
+We also checked two intermediate resolutions for twelve periods. At 40 cells the final amplitude changed from 91.97% to 96.11% and the peak speed from 3.19 to 1.48. At 56 cells the final amplitude changed from 59.80% to 98.30% and the peak speed from 16.61 to 1.50. These two pairs of CSV files are under `checks/` in the measurement archive.
+
+In the [42 short tests](FREE_SURFACE.md#period-and-displacement) at seven resolutions, the absolute period error increased in 26 cases. Its median rose from 0.49% to 0.58%. The first-period RMS elevation error increased in 19 cases. Its median rose from 1.26% to 1.64% of $A$. These are paired comparisons against v1.1.1, before rounding. The CSVs are named `waves-*.csv`.
+
+Smoothing can change the wave period. In the short capillary test at 64 cells with $A/L=0.02$, the period error changed from -0.10% to +0.52%. The first-period RMS error rose from 0.21% to 1.60% of $A$.
+
+Marker placement and transfer still matter. In the eight-period, jittered, 24-cell combined FLIP test the final amplitude changed from 80.87% to 81.16% and peak speed rose from 1.31 to 1.35. Compare the shorter runs in `cycles-*.csv` and `sampling.csv`.
+
+### Resting water
+
+The [pool tests](FREE_SURFACE.md#resting-water) repeated the same pressure and speed measurements with the ghost surface enabled. On both versions with regular markers the relative pressure error at the sampled cells stayed below $7\times10^{-7}$ and the maximum speed at those steps stayed below $2.6\times10^{-7}$ m/s. With stratified markers the worst speed across five seeds and three fill levels fell from 13.35% to 11.91% of $\sqrt{gh}$. Four of the fifteen runs had a higher peak. See `pool.csv` and `drift.csv`.
 
 ## Fixed-size cavities
 
@@ -79,7 +106,9 @@ Divide every pressure by its signed target. For each placement compute the absol
 
 The worst local error still rises from 32 to 48 and from 128 through 192 cells per radius. This sweep establishes no convergence order. In the [earlier four-layer test](FREE_SURFACE.md#finer-grids-and-different-marker-placements) at 192–384 cells per radius, the worst cell over 20 placements fell from 14.10% to 1.08%. That test changes the physical width with resolution.
 
-Static pressure and motion give different answers. For the [stretched drop](FREE_SURFACE.md#drops-and-cavities) at 24 cells per radius the period error relative to the linear quadrupole prediction rose from +3.17% to +3.68%. At 12 cells per radius the largest centre-pressure error of the resting drop over one reference period rose from 0.29% to 0.67%.
+We also repeated all [244 single-step trials](FREE_SURFACE.md#drops-and-cavities) from v1.1.1. The pressure cell counts matched in every pair. The worst local pressure error decreased in 112 trials and stayed the same in 132. Its maximum across the full set fell from 14.10% to 7.72%. Other measures can disagree. Absolute mean pressure error increased in ten trials, RMS pressure error in one and peak marker speed in one. See `shapes-*.csv`, `offsets.csv` and `fine.csv`.
+
+The [stretched drop](FREE_SURFACE.md#drops-and-cavities) measures motion as well as pressure. At 24 cells per radius the period error against the linear quadrupole prediction changed from +3.17% to +3.14%. At six cells it rose from +31.24% to +31.89%. At 24 cells per radius the largest centre-pressure error in the resting sphere over one reference period fell from 0.220% to 0.205%, while peak speed rose from 3.515% to 3.516% of $\sqrt{\sigma/R}$.
 
 ## Neighbouring cylinders
 
@@ -102,7 +131,7 @@ Both runs ended with 167,531 markers. A separate still render at frame 57 matche
 
 ## Collapsing column
 
-All six water cases in the [eight-cell slice](../README.md#3-validation-against-a-collapsing-column) and all six in the [square reservoir](AUDIT.md#square-reservoir) passed the same bands used for v1.1.1. The largest error in travel time from station 1.44 to 3.00 fell from +11.37% to +9.95% in the slice and from +11.48% to +11.42% in the square. Both maxima occurred at 24 cells with APIC. The front remains late. At 48 cells with APIC the square's time to 4.11 moved slightly further from experiment, from +3.36% to +3.38%.
+All six water cases in the [eight-cell slice](../README.md#3-validation-against-a-collapsing-column) and all six in the [square reservoir](AUDIT.md#square-reservoir) passed the same bands used for v1.1.1. The largest travel time error from station 1.44 to 3.00 fell from +11.37% to +9.95% in the slice and from +11.48% to +11.43% in the square. Both maxima occurred at 24 cells with APIC. The front remains late. At 48 cells with APIC the travel time error to 4.11 in the square changed from +3.36% to +3.37%.
 
 The six inviscid controls matched v1.1.1 to the reported precision. Their separate regression bounds allow the 48-cell final height to remain about 6.6% low. The [test](../demos/dam_break/verify.blood) compares pooled and serial runs of the slice at each sample and on the final checkpoint. These are single-seed results. The [earlier seed study](FREE_SURFACE.md#collapsing-column) belongs to v1.1.1.
 
@@ -116,14 +145,20 @@ With `ghost_surface` enabled, [deposit](../fluid/capillary.blood) marker volumes
 2. **Limit local crowding.** In a pressure cell start with $e_i=c_i-1$. Ignore deficits next to an unmarked open neighbour with $c_j<0.25$, since the interface may cut the cell. Set the defect to zero outside the pressure domain. For each axis take the larger absolute pressure impulse on either face shared with liquid, in velocity units. Sum those three values to get $J_i$. Compute the [bounded correction](../fluid/volume.blood) in grid coordinates $q_p=x_p/h$.
 
 $$
-d_i=\operatorname{clamp}(e_i,-1/8,1/8)\min\left(1/8,\sqrt{J_i\Delta t/h}\right),
+r_i=\min\left(1/8,\sqrt{J_i\Delta t/h}\right).
+$$
+
+When surface tension is active, moving a marker also affects the next curvature estimate. Limit $r_i$ to $J_i/u_{\sigma,i}$, where $u_{\sigma,i}=\sqrt{\sigma/(h\,s_i)}$ and $s_i$ is the same relative density used by the pressure solve, or one for a single liquid. This speed scale follows from the [dispersion relation, equation 11.137](https://ocw.mit.edu/courses/8-03sc-physics-iii-vibrations-and-waves-fall-2016/ef731c1b91d77a6db003f6c27e300d25_MIT8_03SCF16_Textbook.pdf#page=304) with zero gravity, deep water and $k=1/h$. Using it to limit the shift is an empirical choice. For a weak gradient the new limit is linear in the impulse.
+
+$$
+d_i=\operatorname{clamp}(e_i,-1/8,1/8)\,r_i,
 \qquad
 \delta x_p=-h\sum_i d_i\nabla_{q_p}w_{ip}.
 $$
 
 A constant pressure offset cancels. Uniform free fall with zero pressure gradient gets no shift. Each derivative blends differences of two values bounded by $1/64$, so each displacement component is at most $h/32$. Add it to the [advection displacement](../fluid/grid.blood) before the usual 0.97-cell travel limit and contact handling. The shift does not directly alter transfer velocities, marker weights or the FLIP residual. Future transfers will see the new positions. This is a numerical correction and can change energy and angular momentum.
 
-The [tests](../fluid/volume_tests.blood) compare the displacement with differences of the deposition function in eight octants and 128 local wall configurations. A hydrostatic case removes marker centres from two adjacent submerged cells while preserving their volume support. It checks the pressure head and density in both cells.
+The [tests](../fluid/volume_tests.blood) compare the displacement with differences of the deposition function in eight octants and 128 local wall configurations. A hydrostatic case removes marker centres from two adjacent submerged cells while preserving their volume support. It checks the pressure head and density in both cells. A separate test applies a shared pressure impulse to two cells with a fourfold density contrast and checks each capillary limit.
 
 ## Curvature
 
@@ -132,6 +167,18 @@ The [tests](../fluid/volume_tests.blood) compare the displacement with differenc
 **Scale.** Start with the [local curvature](FREE_SURFACE.md#curvature) and form connected patches with the existing surface graph. The [wider estimates](../fluid/curvature_scale.blood) use two box passes along each axis at radius three, then two more at radius seven. Both stages use reflected samples at the ends of nonsolid runs and double-precision running sums. Each stage adds $2r(r+1)/3$ to the per-axis variance in cell units, starting from $3+1/6$. The slope and interface offset estimates use this cumulative variance.
 
 Large, gently curved patches can accept the wider estimate. A change in normal, weak gradient or displaced interface reduces confidence. Use the lowest confidence on the patch, with the previous scale as an upper bound. Applying different weights at adjacent vertices could itself introduce a jump. The [surface filter](../fluid/curvature.blood) then acts on the revised samples.
+
+Long, nearly flat sheets also benefit from a wider estimate. The first wider stencil reaches 16 cells in either direction, six for the original binomial smoothing, six for the two box passes and four for differentiation. Use the largest axis span $S$ of each connected patch, in cells, to decide how much smoothing an aligned sheet can accept. Counting rows alone would give a short, wide sheet the same weight as a long, narrow one.
+
+Let $a$ be the [normal alignment weight](FREE_SURFACE.md#curvature), $E$ the clamped smoothstep from that section, $N$ the number of pressure rows on the patch and $b$ its absolute mean signed curvature in cell units. Before the confidence checks the two weights are
+
+$$
+\left(1-a+\tfrac12 a E(S/16-2)\right) E(2-Bb) E(N/M-1),
+$$
+
+with $(B,M)=(32,48)$ at radius three and $(128,144)$ at radius seven. This retains the local estimate on short aligned sheets and allows up to half of the first wider estimate on long ones. The thresholds are empirical. The axis span depends on orientation.
+
+The second stage adds $112/3$ cells squared of variance per axis, compared with $8$ in the first stage. To limit the change in wave period, cap its weight at $w_3(1-a+3a/14)$, where $w_3$ is the weight actually used at radius three. On a fully aligned sheet the ratio $3/14$ keeps the weighted variance increment of the second stage no larger than the first. This is a smoothing rule. The two nonlinear curvature estimates do not combine like two linear filters.
 
 **Separation.** A wide stencil can see liquid on the other side of a gap. [Coyajee and Boersma](https://www.sciencedirect.com/science/article/pii/S0021999109001363) track separate interfaces with multiple marker functions. Here we [label connected liquid](../fluid/curvature_band.blood) during each pressure solve, starting at opposing surfaces across one to five cells of air along a grid axis. Connectivity uses open liquid faces. A label has no lifetime beyond that solve.
 
@@ -150,34 +197,43 @@ The [two models](../fluid/verify_tests.blood) recreate a representative solver s
 | Four slots on the minimum-X boundary, two speeds, clear | 634 | 5,706 | Preserve insertion order, last speed, face indices and reverse lookup, including empty states before and after allocation. |
 | Two pivots at distinct quarter turns, including a swap | 12 | 84 | The entire interior mask matches the two footprints and two fixed pegs, including one inside a possible footprint. |
 
+We can count the states independently. The boundary table can be empty before allocation or after a clear. With one to four entries, the possible orders and speeds give 8, 48, 192 and 384 more states. Each state admits eight writes and a clear. The first pivot has four positions and the second has three that avoid overlap. From each pair, either pivot can take three legal positions, including its current one, and the two can swap.
+
+For example, prescribe a speed on one face and then clear the table. A solver that discards the list but leaves the reverse index pointing at the old entry appears empty. The model also checks the index, so those two actions expose the fault.
+
 As a sensitivity check, apply one deliberate fault at a time in a temporary copy. The v1.1.1 model tests passed all four faulty variants. The expanded tests failed as expected. Skipping a reverse-table clear and writing the wrong replacement speed each took two actions. Losing a peg and retaining a vacated mask each took one. The [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip) includes the four patches, logs and a reproduction script under `models/`.
 
 These results cover the chosen abstractions and transitions. They exclude arbitrary hidden histories, other geometries, continuous rotation and the fluid equations. The experiments above supply separate evidence about numerical behaviour.
 
 ## CPU cost
 
-Each version ran the same seven commands four times on a shared Apple M2 Max. We alternated the order in pairs, compared the repeated CSVs byte for byte within each version and recorded user CPU, system CPU and elapsed time with `/usr/bin/time -p`. These are **median user CPU seconds** for each whole command. They include the diagnostics. The machine was also running other simulations. The raw timings and `time.sh` are in the [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip).
+Each version ran the same seven commands four times on a shared Apple M2 Max. We alternated the order in pairs, compared the repeated CSVs byte for byte within each version and recorded user CPU, system CPU and elapsed time with `/usr/bin/time -p`. These are **median user CPU seconds** for each whole command. The machine was also running other simulations. The raw timings and `time.sh` are in the [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip).
 
 | Command | v1.1.1 | v1.1.2 | Change |
 | --- | ---: | ---: | ---: |
-| `waves 24` | 7.240 | 7.990 | +10.4% |
-| `waves sustained 32 2` | 5.015 | 5.520 | +10.1% |
-| `drops rest 8` | 5.630 | 6.080 | +8.0% |
-| `drops shapes 16` | 1.075 | 1.155 | +7.4% |
-| `drops fine 192` | 2.335 | 2.545 | +9.0% |
-| `drops width 96` | 3.135 | 3.395 | +8.3% |
-| `drops pair 32` | 3.035 | 3.480 | +14.7% |
+| `waves 24` | 6.800 | 7.410 | +9.0% |
+| `waves sustained 32 2` | 4.780 | 5.175 | +8.3% |
+| `drops rest 8` | 5.710 | 6.100 | +6.8% |
+| `drops shapes 16` | 1.140 | 1.190 | +4.4% |
+| `drops fine 192` | 2.430 | 2.700 | +11.1% |
+| `drops width 96` | 3.065 | 3.345 | +9.1% |
+| `drops pair 32` | 2.980 | 3.320 | +11.4% |
 
-The largest increase was in the paired-cylinder sweep. Elapsed times were more variable. These measurements cover the selected simulation cases and exclude rendering.
+The largest increase was in `drops pair 32`. These measurements include the diagnostics for each case and exclude rendering.
 
 ## Reproduction
 
-Use the full v1.1.2 repository, the v1.1.1 tag and Blood 0.0.22. The reference runs used build `609f4152` on an Apple M2 Max with macOS arm64 and `--opt 3`. Run both versions with the same drivers. Each scope needs a fresh directory. The two scopes together write 44 CSV files with 2,398 data rows per version. The longest tests can take hours.
+Use the full v1.1.2 repository, the v1.1.1 tag and Blood 0.0.22. The reference runs used build `609f4152` on an Apple M2 Max with macOS arm64 and `--opt 3`. Run both versions with the same drivers. Each scope needs a fresh directory. The two scopes together write 50 CSV files with 2,486 data rows per version. The two extra channel lengths add 24 rows per version under `checks/`. The longest tests can take hours.
 
 ```sh
 tools/blood pkg fetch
 tools/measure.sh .work/new-stability stability
 tools/measure.sh .work/new-surface surface
+tools/blood --frozen build waves.main --opt 3 -o .work/extra-waves
+mkdir -p .work/checks/updated .work/checks/v1.1.1
+for n in 40 56; do
+    .work/extra-waves cycles "$n" 12 capillary > ".work/checks/updated/capillary-$n.csv"
+done
 baseline=$(mktemp -d .work/baseline.XXXXXXXX)
 git archive v1.1.1 | tar -xf - -C "$baseline"
 cp demos/waves/*.blood "$baseline/demos/waves/"
@@ -188,10 +244,16 @@ cp tools/measure.sh "$baseline/tools/"
     tools/blood pkg fetch
     tools/measure.sh ../old-stability stability
     tools/measure.sh ../old-surface surface
+    tools/blood --frozen build waves.main --opt 3 -o .work/extra-waves
+    for n in 40 56; do
+        .work/extra-waves cycles "$n" 12 capillary > "../checks/v1.1.1/capillary-$n.csv"
+    done
 )
 ```
 
-For a shorter check, run the [individual commands](../demos/README.md#standing-waves) or use the [release script](../tools/verify-release.sh). To repeat just the model checks, or to regenerate the column tables, use the following commands in either checkout.
+For a shorter check, run the [individual commands](../demos/README.md#standing-waves) or use the [release script](../tools/verify-release.sh). A sample of seven v1.1.2 commands produced identical CSVs on macOS and Ubuntu 24.04 on arm64. The [archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip) includes the commands and checksums for these 255 data rows. Other hardware and compiler builds can produce different floating-point results.
+
+To repeat just the model checks, or to regenerate the column tables, use the following commands in either checkout.
 
 ```sh
 tools/blood check

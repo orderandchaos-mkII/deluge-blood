@@ -134,6 +134,40 @@ test "the volume correction is pressure-gauge independent and bounded on short c
     }
 }
 
+test "capillary motion limits the volume correction by impulse and local density" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let i = g.cell(0.0625,0.5625,0.5625)
+    for tagged in [false,true] {
+        let s = Solver.new(g,2,Options { ghost_surface:true,surface_tension:0.5 })
+        if tagged {
+            let light = s.add_phase(Phase { density:500.0 })
+            let heavy = s.add_phase(Phase { density:2000.0 })
+            s.add_phased(0.0625,0.5625,0.5625,0.0,0.0,0.0,light)
+            s.add_phased(0.1875,0.5625,0.5625,0.0,0.0,0.0,heavy)
+            s.cell_density = Vec.filled<f32>(g.size,1.0)
+            s.cell_density[i+1] = 4.0
+        }
+        s.surface_pressure.defect = Vec.filled<f32>(g.size,0.0)
+        s.active[0] = i.to_u32()
+        s.active[1] = (i+1).to_u32()
+        s.wet = 2
+        s.occupied[i] = 1u8
+        s.occupied[i+1] = 1u8
+        // At this spacing the capillary speed is 2 in the reference
+        // liquid and 1 in the heavier one. Both see the same face impulse.
+        for impulse in [0.0f32,0.015625,0.03125] {
+            s.pressure[i] = 8.0
+            s.pressure[i+1] = 8.0-impulse*(if tagged { 2.5f32 } else { 1.0f32 })
+            s.surface_pressure.defect[i] = 0.125
+            s.surface_pressure.defect[i+1] = -0.125
+            scale_defects(mut s,g.h/8.0)
+            assert s.surface_pressure.defect[i] == impulse/16.0
+            let divisor = if tagged { 8.0f32 } else { 16.0f32 }
+            assert s.surface_pressure.defect[i+1] == -impulse/divisor
+        }
+    }
+}
+
 test "the volume correction moves only the trial position and honours mode changes and contact" {
     let g = Grid.new(1.0,1.0,1.0,0.125)
     let start = 0.09375f32
