@@ -100,7 +100,7 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 
 ## Elevator
 
-[*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) is a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and the project’s original 24-second recording. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
+[*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) is a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
 ![The geometric set in four stages, from the empty brass and enamel lobby through the incoming wave and spray](elevator/lobby.jpg)
 
@@ -136,7 +136,7 @@ To rebuild the README layouts without rendering the scene, extract the [twelve r
 
 [Download the 64-second film](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4). A brass dial opens the title at 0:00, then the full elevator take plays from 0:04. Each study lasts four seconds. The closing card starts at 1:00. Select the optional English subtitle track for [timed visual descriptions](reel/description.vtt).
 
-The title plays in silence. The elevator uses the same recording as the standalone shot. A new orchestral cue generated with Sound begins at 0:28 and continues through the closing card. The edit uses music alone. Deluge and Optics produce no audio.
+The title plays in silence. At 0:04 the elevator recording begins. In the standalone film the audio fades over the final 1.25 seconds. The showreel keeps the tail of the same recording and crossfades it into an orchestral cue generated with Sound from 0:28 to 0:29.95. The strings continue through the closing card. Deluge and Optics produce no audio.
 
 | Start | Study | What to watch |
 | --- | --- | --- |
