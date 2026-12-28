@@ -10,7 +10,7 @@ Deluge simulates 3D liquids in [Blood](https://blood-lang.org/). [Optics](render
   <img src="docs/elevator.jpg" width="100%" alt="Twelve frames from the elevator render. A dark red surge erupts beside two elevator doors, curls across the lobby, strikes a chair and washes over the lens.">
 </picture>
 
-**[Watch the 64-second showreel](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4)** · 1080p at 24 fps · [Silent elevator scene](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) · [12 full-size PNGs](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Stills.zip) · [Render the scene](demos/README.md#elevator)
+**[Watch the 64-second showreel](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Showreel.mp4)** · 1080p at 24 fps · [24-second elevator film](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) · [12 full-size PNGs](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Stills.zip) · [Render the scene](demos/README.md#elevator)
 
 *The Shinning Elevator* starts at 0:04. At 0:28, eight short studies show surface tension, buoyancy, viscosity, two liquids, whitewater, caustics, tone mapping and denoising. See the [render notes](demos/README.md#showreel) or turn on the film’s English subtitles for [timed visual descriptions](demos/reel/description.vtt).
 
