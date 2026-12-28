@@ -32,7 +32,7 @@ priv fn check_manifold(m: Mesh) {
         assert edges[e]%2 == 0 && edges[e]+1 == edges[e+1]
         if j > 0 { assert edges[e-1] < edges[e] }
     }
-    // Sphere topology has V - E + F = 2.
+    // The sphere and cube are both closed genus-zero surfaces.
     assert n + m.triangle_count() == edges.len()/2 + 2
 }
 
@@ -88,7 +88,12 @@ test "voxelization handles centres on shared triangle diagonals at any scale or 
     let cube = "v -2 2 2\nv 2 2 2\nv 2 6 2\nv -2 6 2\nv -2 2 6\nv 2 2 6\nv 2 6 6\nv -2 6 6\nf 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n"
     for h in [1.0f32,0.000001,10000.0] {
         let g = Grid.new(8.0*h,8.0*h,8.0*h,h)
-        let m = parse_obj(cube)?
+        // Parse afresh for each scale. Check the imported geometry before
+        // changing its coordinates or reversing the triangle winding.
+        let .Ok(m) = try parse_obj(cube) else { assert false; return }
+        assert m.vertex_count() == 8 && m.triangle_count() == 12
+        assert m.normals.len() == 24 && (try m.validate()).is_ok()
+        check_manifold(m)
         for v in mut m.positions { v *= h }
         for _ in 0..2u64 {
             let solid = g.boundary()
