@@ -1,0 +1,104 @@
+// Differentiate a smoother volume field on well-resolved bends. Noise
+// already present in the normals can survive even a long surface filter.
+// The support and confidence tests are empirical. See docs/STABILITY.md.
+namespace deluge
+
+// Reflect the samples about the faces bounding a run. A window can
+// cross both ends several times, including on a single free voxel.
+@inline(always)
+@overflow(wrap)
+priv fn reflected_index(i: u64,count: u64) -> u64 {
+    if i < count { i } else { 2*count-1-i }
+}
+
+@overflow(wrap)
+priv fn average_run(src: [f32],mut dst: [f32],first: u64,stride: u64,count: u64,radius: u64) {
+    let span = 2*count
+    let width = 2*radius+1
+    let left = (span-radius%span)%span
+    let right = left
+    // Accumulate in double precision so the second differences used for
+    // curvature do not amplify rounding drift along a long scan line.
+    let sum = 0.0f64
+    for _ in 0..width {
+        sum += src[first+stride*reflected_index(right,count)].to_f64()
+        right += 1
+        if right == span { right = 0 }
+    }
+    let scale = 1.0/width.to_f64()
+    for j in 0..count {
+        dst[first+stride*j] = (sum*scale).to_f32()
+        sum += src[first+stride*reflected_index(right,count)].to_f64()
+        sum -= src[first+stride*reflected_index(left,count)].to_f64()
+        left += 1
+        right += 1
+        if left == span { left = 0 }
+        if right == span { right = 0 }
+    }
+}
+
+// Two box passes give a triangular kernel. Finish both on the same
+// uninterrupted run, so neither pass uses a sample beyond a solid.
+@overflow(wrap)
+priv fn widen_indicator(mut color: [f32],mut scratch: [f32],solid: [u8],step: u64,slab: u64,radius: u64) {
+    for i in slab..color.len()-slab {
+        if solid[i] != 0 || solid[i-step] == 0 { continue }
+        let count = 1u64
+        while i+count*step < solid.len() && solid[i+count*step] == 0 { count += 1 }
+        if count == 1 { continue }
+        average_run(color,mut scratch,i,step,count,radius)
+        average_run(scratch,mut color,i,step,count,radius)
+    }
+}
+
+// A nearby interface can rotate a normal, weaken the volume gradient
+// or displace the apparent boundary. Compare each wider estimate to the
+// original local measurement, including the direction of the normal.
+@inline
+priv fn scale_confidence(base: CurvatureSample,wide: CurvatureSample,slope: f32) -> f32 {
+    let dot = base.n[0]*wide.n[0]+base.n[1]*wide.n[1]+base.n[2]*wide.n[2]
+    let alignment = ease((dot-0.9)/0.1)
+    let strength = ease((slope-0.76)/0.12)
+    let agreement = ease(1.75-3.0*std.f32.abs(wide.offset-base.offset))
+    alignment*strength*agreement
+}
+
+priv fn refine_curvature(mut surf: SurfacePressure,solid: [u8],g: Grid) {
+    let strides = [1u64,g.nx,g.slab]
+    let variance = INDICATOR_VARIANCE
+    for radius in [3u64,7] {
+        let factor = if radius == 3 { 32.0f32 } else { 128.0f32 }
+        let extent = if radius == 3 { 48.0f32 } else { 144.0f32 }
+        let active = false
+        for patch in mut surf.regions {
+            let bend = std.f64.abs(patch.integral/patch.degree).to_f32()
+            let weight = (1.0-patch.detail)*ease(2.0-factor*bend)*ease(patch.count.to_f32()/extent-1.0)
+            patch.blend = std.num.min(patch.blend,weight)
+            if patch.blend > 0.0 { active = true }
+        }
+        if !active { return }
+        for step in strides {
+            widen_indicator(mut surf.color,mut surf.scratch,solid,step,g.slab,radius)
+        }
+        // The variance of a box on [-r,r] is r(r+1)/3 per axis.
+        variance += 2.0*(radius*(radius+1)).to_f32()/3.0
+        // A different blend at each vertex creates artificial jumps.
+        // Use the weakest confidence in each connected region. Keep the
+        // same upper bound at the next, even broader scale.
+        for k in 0..surf.rows.len() {
+            let v = surf.vertices[k]
+            let id = v.component.to_u64()
+            if surf.regions[id].blend == 0.0 { continue }
+            let i = surf.rows[k].cell.to_u64()
+            let (wide,slope) = curvature_at_scale(surf.color,solid,i,strides,variance)
+            let trust = scale_confidence(v,wide,slope)
+            surf.regions[id].blend = std.num.min(surf.regions[id].blend,trust)
+            surf.vertices[k].delta = wide.value-v.value
+        }
+        // Return the temporary difference to zero before graph filtering.
+        for v in mut surf.vertices {
+            v.value += surf.regions[v.component.to_u64()].blend*v.delta
+            v.delta = 0.0
+        }
+    }
+}

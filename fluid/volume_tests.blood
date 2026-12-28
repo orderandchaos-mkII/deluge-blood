@@ -1,0 +1,195 @@
+namespace deluge
+
+// Differentiate a single marker's actual weighted volume scatter by
+// central differences. All inputs are dyadic, so even the comparisons
+// against the analytic, folded stencil can be exact.
+priv fn scatter_work(mut s: Solver,mut color: [f32],field: [f32],p: [f32;3]) -> f64 {
+    s.particles.x[0] = p[0]
+    s.particles.y[0] = p[1]
+    s.particles.z[0] = p[2]
+    deposit_indicator(mut color,s.particles,s.particle_weights,s.solid,s.grid)
+    let sum = 0.0f64
+    for i in 0..color.len() { sum += color[i].to_f64()*field[i].to_f64() }
+    sum
+}
+
+test "marker shift differentiates the exact scatter in all octants and all 128 local solid masks" {
+    let g = Grid.new(1.0,1.0,1.0,0.25)
+    let s = Solver.new(g,1,Options {})
+    let color = Vec.filled<f32>(g.size,0.0)
+    let field = Vec.filled<f32>(g.size,0.0)
+    for j in 0..g.size { field[j] = ((j*37)%17).to_f32()/512.0-0.015625 }
+    let i = g.cell(-0.125,0.375,0.375)
+    s.add(-0.125,0.375,0.375,0.0,0.0,0.0)
+    s.particle_weights.push(2.0)
+    for octant in 0..8u64 {
+        let x = if octant%2 == 0 { i+1 } else { i-1 }
+        let y = if (octant/2)%2 == 0 { i+g.nx } else { i-g.nx }
+        let z = if octant < 4 { i+g.slab } else { i-g.slab }
+        let neighbours = [x,y,z,x+y-i,y+z-i,z+x-i,x+y+z-2*i]
+        let p = [-0.125f32,0.375,0.375]
+        for j in 0..3u64 { p[j] += if neighbours[j] > i { 0.0625f32 } else { -0.0625f32 } }
+        for mask in 0..128u64 {
+            for j in 0..7u64 { s.solid[neighbours[j]] = ((mask>>j)&1).to_u8() }
+            let shift = marker_shift(field,s.solid,g.nx,g.slab,4.0*p[0]+4.0,4.0*p[1]+2.0,4.0*p[2]+2.0)
+            for j in 0..3u64 {
+                let lo = p
+                let hi = p
+                lo[j] -= g.h/16.0
+                hi[j] += g.h/16.0
+                let a = scatter_work(mut s,mut color,field,lo)
+                let b = scatter_work(mut s,mut color,field,hi)
+                // Divide by a span of 1/8 cell and volume weight 2/8.
+                assert shift[j].to_f64() == (a-b)*32.0
+                assert std.f32.abs(shift[j]) <= 0.03125
+            }
+        }
+        for j in neighbours { s.solid[j] = 0u8 }
+    }
+}
+
+test "a marker-free pair of volume-supported cells keeps its hydrostatic head and relative density" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let a = g.cell(-0.0625,0.4375,0.3125)
+    let b = a+g.nx
+    let dt = 0.002f32
+    for tagged in [false,true] {
+        let s = Solver.new(g,0,Options { ghost_surface:true,transfer:.Apic,
+            relative_tolerance:1.0e-6,absolute_tolerance:1.0e-9,max_iterations:240 })
+        let rho = if tagged { 2.0f32 } else { 1.0f32 }
+        if tagged {
+            let _ = s.add_phase(Phase { density:500.0 })
+            let phase = s.add_phase(Phase { density:1000.0 })
+            s.seed_phase(phase) { _,_,z => if z < 0.75 { .Some([0.0,0.0,0.0]) } else { .None } }
+        } else {
+            s.seed { _,_,z => if z < 0.75 { .Some([0.0,0.0,0.0]) } else { .None } }
+        }
+        // Move the eight markers of each cell just across its X faces.
+        for j in 0..s.particles.len() {
+            let p = s.particles.at(j)
+            let index = g.cell(p.x,p.y,p.z)
+            if index != a && index != b { continue }
+            s.particles.x[j] += if p.x < -0.0625 { -0.26*g.h } else { 0.26*g.h }
+            let next = g.cell(s.particles.x[j],p.y,p.z)
+            assert next != a && next != b
+        }
+        let volume = s.volume()
+        s.step(dt)
+        assert s.wet == 384 && s.volume() == volume && s.speed() < 0.000002
+        for i in [a,b] {
+            assert s.occupied[i] == 1 && s.surface_pressure.color[i] > 0.75
+            if tagged { assert s.phase_volume[i] == 0.0 && s.cell_density[i] == rho }
+            let expected = (0.75-0.3125)*9.81*dt*rho/g.h
+            assert std.f32.abs(s.pressure[i]-expected) < 0.000002
+        }
+    }
+}
+
+test "supported interiors exclude real air pockets, free surfaces and open guards" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { ghost_surface:true,gravity:0.0 })
+    let empty = g.cell(-0.0625,0.4375,0.3125)
+    s.seed { x,y,z =>
+        if z < 0.75 && g.cell(x,y,z) != empty { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    s.step(0.002)
+    assert s.wet == 383 && s.occupied[empty] == 0
+    let c = Vec.filled<f32>(g.size,1.0)
+    let origin = g.cell(-0.4375,0.0625,0.0625)
+    assert supported_interior(c,s.solid,g,origin)
+    for d in [1u64,g.nx,g.slab] {
+        for j in [empty-d,empty+d] {
+            c[j] = 0.49
+            assert !supported_interior(c,s.solid,g,empty)
+            c[j] = 1.0
+        }
+        for j in [origin-d,origin+8*d] {
+            s.solid[j] = 0u8
+            assert !supported_interior(c,s.solid,g,j)
+        }
+    }
+}
+
+test "the volume correction is pressure-gauge independent and bounded on short cuts" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { ghost_surface:true })
+    let i = g.cell(0.0,0.5,0.5)
+    s.surface_pressure.defect = Vec.filled<f32>(g.size,0.0)
+    s.active[0] = i.to_u32()
+    s.active[1] = (i+1).to_u32()
+    s.wet = 2
+    s.occupied[i] = 1u8
+    s.occupied[i+1] = 1u8
+    for base in [0.0f32,-1.0,16.0] {
+        s.pressure[i] = base
+        for jump in [0.0f32,0.03125,100.0] {
+            s.pressure[i+1] = base+jump
+            s.surface_pressure.defect[i] = 1.0
+            s.surface_pressure.defect[i+1] = -0.875
+            scale_defects(mut s,g.h/8.0)
+            let expect = if jump == 0.0 { 0.0f32 } else if jump > 1.0 { 0.015625f32 } else { 0.0078125f32 }
+            assert s.surface_pressure.defect[i] == expect
+            assert s.surface_pressure.defect[i+1] == -expect
+        }
+    }
+}
+
+test "the volume correction moves only the trial position and honours mode changes and contact" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let start = 0.09375f32
+    let dt = 0.0625f32
+    let i = g.cell(start,0.5625,0.5625)
+    let field = Vec.filled<f32>(g.size,0.0)
+    for j in 0..g.size { field[j] = if j%g.nx == i%g.nx { 0.015625f32 } else { -0.015625f32 } }
+    for advection in [Advection.Euler,.Midpoint] {
+        let s = Solver.new(g,1,Options { advection,transfer:.Flip { fraction:0.5 },restitution:[0.5;3] })
+        s.add(start,0.5625,0.5625,0.25,0.0,0.0)
+        let original = s.particles.at(0)
+        let old = Vec.filled<f32>(3*g.size,0.0)
+        for j in 0..g.size { s.velocity[3*j] = 0.125; old[3*j] = 0.125 }
+        for enabled in [true,false,true] {
+            s.config.ghost_surface = enabled
+            s.particles.put(0,original)
+            soa_gather(mut s.particles,s.velocity,old,s.solid,field,g,s.config,dt)
+            let p = s.particles.at(0)
+            let shift = if enabled { g.h/32.0 } else { 0.0f32 }
+            assert p.x == start+0.125*dt+shift && p.y == 0.5625 && p.z == 0.5625
+            assert p.vx == 0.1875 && p.vy == 0.0 && p.vz == 0.0
+        }
+        for j in 0..g.size { s.velocity[3*j] = 4.0 }
+        s.particles.put(0,original)
+        soa_gather(mut s.particles,s.velocity,old,s.solid,field,g,s.config,dt)
+        assert s.particles.x[0] == start+0.97*g.h
+        s.solid[i+1] = 1u8
+        s.particles.put(0,original)
+        soa_gather(mut s.particles,s.velocity,old,s.solid,field,g,s.config,dt)
+        let p = s.particles.at(0)
+        assert p.x < g.h && p.x > start && g.cell(p.x,p.y,p.z) == i
+        assert p.vx == -0.5*(0.97*g.h/dt)
+    }
+}
+
+test "an underfilled surface never attracts markers from a genuine void" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options {})
+    let i = g.cell(0.0,0.5,0.5)
+    let c = Vec.filled<f32>(g.size,1.0)
+    std.slice.fill(mut s.occupied,1u8)
+    for j in [i-1,i+1,i-g.nx,i+g.nx,i-g.slab,i+g.slab] {
+        c[i] = 0.75
+        c[j] = 0.125
+        s.occupied[j] = 0u8
+        assert volume_defect(c,s.solid,s.occupied,g,i) == 0.0
+        c[i] = 1.125
+        assert volume_defect(c,s.solid,s.occupied,g,i) == 0.125
+        c[i] = 0.75
+        c[j] = 0.25
+        assert volume_defect(c,s.solid,s.occupied,g,i) == -0.25
+        c[j] = 0.0
+        s.solid[j] = 1u8
+        assert volume_defect(c,s.solid,s.occupied,g,i) == -0.25
+        s.solid[j] = 0u8
+        s.occupied[j] = 1u8
+        c[j] = 1.0
+    }
+}

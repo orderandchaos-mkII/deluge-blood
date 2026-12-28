@@ -1,0 +1,104 @@
+// Marker volume control for the subcell free surface. A small MAC
+// divergence alone does not keep an advected marker distribution uniform.
+// See docs/STABILITY.md for the measured effects and limits.
+namespace deluge
+
+// A full cell can briefly lack a marker centre when the distribution
+// straddles a face. Treating it as air releases the entire pressure head.
+// Require three quarters of a cell of volume at the missing centre and
+// at least half at every open neighbour, independent of scan order.
+@overflow(wrap)
+priv fn supported_interior(c: [f32],solid: [u8],g: Grid,i: u64) -> bool {
+    let x = i%g.nx
+    let y = (i%g.slab)/g.nx
+    let z = i/g.slab
+    // An outlet may have an open inner guard. It must remain air.
+    if solid[i] != 0 || x < 2 || y < 2 || z < 2 || x >= g.nx-2 || y >= g.ny-2 || z >= g.nz-2 { return false }
+    for d in [1u64,g.nx,g.slab] {
+        if solid[i-d] == 0 && c[i-d] < 0.5 { return false }
+        if solid[i+d] == 0 && c[i+d] < 0.5 { return false }
+    }
+    true
+}
+
+// A node supported only by its neighbours has no local phase tags.
+// Use the same relative inertia and volume as the six MAC faces.
+@overflow(wrap)
+priv fn supported_density(s: Solver,i: u64) -> f32 {
+    let strides = [1u64,s.grid.nx,s.grid.slab]
+    let mass = 0.0f32
+    let volume = 0.0f32
+    for a in 0..3u64 {
+        for j in [i,i+strides[a]] {
+            mass += s.face_inertia[3*j+a]
+            volume += s.mass[3*j+a]
+        }
+    }
+    if volume > 0.0 { cap(mass/volume,0.05,20.0) } else { 1.0f32 }
+}
+
+// A deficit next to air can represent a correctly sampled surface.
+// Do not attract markers to it. On a regular half-cell lattice the
+// adjacent hat contains a quarter cell as the inner one reaches unity.
+@inline
+@overflow(wrap)
+priv fn volume_defect(c: [f32],solid: [u8],wet: [u8],g: Grid,i: u64) -> f32 {
+    if c[i] < 1.0 {
+        for j in [i-1,i+1,i-g.nx,i+g.nx,i-g.slab,i+g.slab] {
+            if solid[j] == 0 && wet[j] == 0 && c[j] < 0.25 { return 0.0 }
+        }
+    }
+    c[i]-1.0
+}
+
+// Scale the local correction by dt*sqrt(a/h). Estimate a from pressure
+// differences between liquid cells in the same velocity units as the
+// projection. This is independent of the pressure gauge, vanishes in
+// free fall and avoids counting a capillary jump as a bulk acceleration.
+@overflow(wrap)
+priv fn scale_defects(mut s: Solver,dt: f32) {
+    let g = s.grid
+    for slot in s.active[..s.wet] {
+        let i = slot.to_u64()
+        let defect = s.surface_pressure.defect[i]
+        if defect == 0.0 { continue }
+        let impulse = 0.0f32
+        for d in [1u64,g.nx,g.slab] {
+            let lo = if s.occupied[i-d] != 0 { std.f32.abs(pair_impulse(s,i,d)) } else { 0.0f32 }
+            let hi = if s.occupied[i+d] != 0 { std.f32.abs(pair_impulse(s,i+d,d)) } else { 0.0f32 }
+            impulse += std.num.max(lo,hi)
+        }
+        let rate = std.num.min(0.125f32,std.f32.sqrt(impulse*dt/g.h))
+        s.surface_pressure.defect[i] = cap(defect,-0.125,0.125)*rate
+    }
+}
+
+@inline(always)
+priv fn signed_shift(i: u64,j: u64,delta: f32) -> f32 {
+    if i == j { 0.0f32 } else if j < i { -delta } else { delta }
+}
+
+// Negative gradient of the weighted cell defects in grid coordinates.
+// Each derivative is the difference across a pair of cell centres,
+// interpolated bilinearly in the other two directions. The bounds above
+// limit each component to 1/32 of a cell before collision handling.
+@inline
+@overflow(wrap)
+priv fn marker_shift(error: [f32],solid: [u8],nx: u64,slab: u64,x: f32,y: f32,z: f32) -> [f32;3] {
+    let (q,t) = volume_stencil(solid,nx,slab,x,y,z)
+    let a = error[q[0]]
+    let b = error[q[1]]
+    let c = error[q[2]]
+    let d = error[q[3]]
+    let e = error[q[4]]
+    let f = error[q[5]]
+    let g = error[q[6]]
+    let h = error[q[7]]
+    let dx = t[0]
+    let dy = t[1]
+    let dz = t[2]
+    let sx = (1.0-dz)*((1.0-dy)*(a-b)+dy*(c-d))+dz*((1.0-dy)*(e-f)+dy*(g-h))
+    let sy = (1.0-dz)*((1.0-dx)*(a-c)+dx*(b-d))+dz*((1.0-dx)*(e-g)+dx*(f-h))
+    let sz = (1.0-dy)*((1.0-dx)*(a-e)+dx*(b-f))+dy*((1.0-dx)*(c-g)+dx*(d-h))
+    [signed_shift(q[0],q[1],sx),signed_shift(q[0],q[2],sy),signed_shift(q[0],q[4],sz)]
+}

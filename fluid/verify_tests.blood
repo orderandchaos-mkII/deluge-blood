@@ -105,11 +105,14 @@ test "verify compare: SIMD vector ops match scalar reference across arbitrary le
     )
 }
 
-// Finite-state model checking of Solver.prescribe / clear_boundary slot table.
+// One corner of MinX, four slots, two speeds. A state retains insertion
+// order, every speed and whether the reverse table was ever allocated.
+// A fresh table and an empty table after clear exercise different paths.
 @derive(Copy, Eq, Hash)
 priv struct BoundaryState {
-    mask: u8
-    count: u8
+    entries: [u8;4] = [0;4]
+    warm: bool = false
+    valid: bool = true
 }
 
 @derive(Copy, Eq)
@@ -121,60 +124,126 @@ priv enum BoundaryAct {
 @derive(Copy)
 priv struct BoundaryModel {}
 
+// Codes 1..4 write the slow speed, 5..8 the fast speed to the same
+// four positions. Zero terminates the ordered list.
+priv fn model_write(mut sim: Solver,code: u8) {
+    let corner = (code.to_u64()-1)%4
+    sim.prescribe(.MinX,corner%2,corner/2,if code <= 4 { 1.0f32 } else { 2.5f32 })
+}
+
+priv fn boundary_matches(s: BoundaryState,sim: Solver) -> bool {
+    let g = sim.grid
+    let count = 0u64
+    for code in s.entries {
+        if code == 0 { break }
+        if count >= sim.imposed.len() { return false }
+        let corner = (code.to_u64()-1)%4
+        let u = corner%2
+        let v = corner/2
+        let flux = sim.imposed[count]
+        let speed = if code <= 4 { 1.0f32 } else { 2.5f32 }
+        let slot = u+v*(g.ny-4)
+        let dof = 3*(2+(u+2)*g.nx+(v+2)*g.slab)
+        if flux.dof != dof || flux.speed != speed || flux.slot != slot { return false }
+        count += 1
+        if slot >= sim.flux_slots.len() || sim.flux_slots[slot].to_u64() != count { return false }
+    }
+    if count != sim.imposed.len() { return false }
+    // In particular a clear must remove every stale reverse entry.
+    for slot in 0..sim.flux_slots.len() {
+        let index = sim.flux_slots[slot].to_u64()
+        if index > count || (index > 0 && sim.imposed[index-1].slot != slot) { return false }
+    }
+    true
+}
+
 impl verify.Model<BoundaryState, BoundaryAct> for BoundaryModel {
     fn init(_m: BoundaryModel, mut out: Vec<BoundaryState>) {
-        out.push(BoundaryState { mask: 0u8, count: 0u8 })
+        out.push(BoundaryState {})
     }
     fn actions(_m: BoundaryModel, _s: BoundaryState, mut out: Vec<BoundaryAct>) {
-        for slot in 0..4u8 { out.push(.Set(slot)) }
+        for code in 1..=8u8 { out.push(.Set(code)) }
         out.push(.Clear)
     }
     fn step(_m: BoundaryModel, s: BoundaryState, a: BoundaryAct) -> Option<BoundaryState> {
-        let g = Grid.new(0.4, 0.4, 0.4, 0.1)
-        let sim = Solver.new(g, 0, Options {})
-        for bit in 0..4u8 {
-            if (s.mask & (1u8 << bit)) != 0u8 {
-                sim.prescribe(.MinX, (bit % 2).to_u64(), (bit / 2).to_u64(), 1.0)
-            }
+        let sim = Solver.new(Grid.new(0.4,0.4,0.4,0.1),0,Options {})
+        if s.warm && s.entries[0] == 0 {
+            model_write(mut sim,1)
+            sim.clear_boundary()
         }
+        for code in s.entries {
+            if code > 0 { model_write(mut sim,code) }
+        }
+        let next = s
         match a {
-            .Set(slot) => {
-                sim.prescribe(.MinX, (slot % 2).to_u64(), (slot / 2).to_u64(), 2.5)
-                .Some(BoundaryState { mask: s.mask | (1u8 << slot), count: sim.imposed.len().to_u8() })
+            .Set(code) => {
+                model_write(mut sim,code)
+                next.warm = true
+                for i in 0..4u64 {
+                    if s.entries[i] == 0 || s.entries[i]%4 == code%4 {
+                        next.entries[i] = code
+                        break
+                    }
+                }
             },
             .Clear => {
                 sim.clear_boundary()
-                .Some(BoundaryState { mask: 0u8, count: sim.imposed.len().to_u8() })
+                next.entries = [0;4]
             },
         }
+        next.valid = boundary_matches(next,sim)
+        .Some(next)
     }
     fn check(_m: BoundaryModel, s: BoundaryState, mut broken: Vec<verify.FailureId>) {
-        let pop = 0u8
-        for bit in 0..4u8 { if (s.mask & (1u8 << bit)) != 0u8 { pop += 1u8 } }
-        if s.count != pop {
-            broken.push(verify.FailureId.invariant("prescribe", .Custom("slot_count_mismatch")))
+        if !s.valid {
+            broken.push(verify.FailureId.invariant("prescribe", .Custom("inconsistent_boundary_table")))
         }
     }
 }
 
-test "verify model: exhaustive exploration proves boundary slot table never duplicates or leaks" {
+test "verify model: four boundary slots retain order, reverse indices and the last speed across clears" {
     let sp = verify.spec<BoundaryModel, BoundaryState, BoundaryAct>(BoundaryModel {})
     let space = sp.explore(verify.ExploreOptions { name: "boundary_slots" })
-    assert space.is_exhausted() && space.states_len() == 16
+    // Two empty states plus P(4,k) * 2^k lists of each length 1 to 4.
+    assert space.is_exhausted() && space.states_len() == 2+8+48+192+384
+    assert space.generated_edges() == 634*9
 }
 
-// Finite-state model checking of multi-body place_pivots around a static solid peg.
+// Quarter turns give known axis-aligned footprints. Include a peg
+// inside the first pose and another at the hub. Compare all interior
+// cells, including vacated positions, with an independent geometric mask.
+priv fn pivot_mask_matches(sim: Solver,a: u8,b: u8,hub: u64,tip: u64) -> bool {
+    let g = sim.grid
+    let x = [0.3f32,0.0,-0.3,0.0]
+    let y = [0.6f32,0.9,0.6,0.3]
+    let first = bounds(x[a.to_u64()],y[a.to_u64()],0.3,0.18,0.18,0.18)
+    let second = bounds(x[b.to_u64()],y[b.to_u64()],0.3,0.18,0.18,0.18)
+    for iz in 2..g.nz-2 {
+        for iy in 2..g.ny-2 {
+            for ix in 2..g.nx-2 {
+                let i = ix+iy*g.nx+iz*g.slab
+                let (cx,cy,cz) = g.center(i)
+                let fixed = i == hub || i == tip
+                let expected = fixed || first.contains(cx,cy,cz) || second.contains(cx,cy,cz)
+                if sim.solid[i] != (if expected { 1u8 } else { 0u8 }) { return false }
+            }
+        }
+    }
+    true
+}
+
 @derive(Copy, Eq, Hash)
 priv struct PivotState {
     a0: u8
     a1: u8
-    peg_intact: bool
+    mask_valid: bool
 }
 
 @derive(Copy, Eq)
 priv enum PivotAct {
     Turn0(u8)
     Turn1(u8)
+    Swap
 }
 
 @derive(Copy)
@@ -182,22 +251,25 @@ priv struct PivotModel {}
 
 impl verify.Model<PivotState, PivotAct> for PivotModel {
     fn init(_m: PivotModel, mut out: Vec<PivotState>) {
-        out.push(PivotState { a0: 0u8, a1: 2u8, peg_intact: true })
+        out.push(PivotState { a0: 0u8, a1: 2u8, mask_valid: true })
     }
     fn actions(_m: PivotModel, _s: PivotState, mut out: Vec<PivotAct>) {
+        out.push(.Swap)
         for q in 0..4u8 {
             out.push(.Turn0(q))
             out.push(.Turn1(q))
         }
     }
     fn step(_m: PivotModel, s: PivotState, a: PivotAct) -> Option<PivotState> {
-        let next0 = match a { .Turn0(q) => q, _ => s.a0 }
-        let next1 = match a { .Turn1(q) => q, _ => s.a1 }
+        let next0 = match a { .Turn0(q) => q, .Swap => s.a1, _ => s.a0 }
+        let next1 = match a { .Turn1(q) => q, .Swap => s.a0, _ => s.a1 }
         if next0 == next1 { return .None }
         let g = Grid.new(1.2, 1.2, 0.6, 0.1)
         let sim = Solver.new(g, 0, Options {})
         let peg = g.cell(0.0, 0.6, 0.3)
+        let tip = g.cell(0.25,0.65,0.35)
         sim.solid[peg] = 1
+        sim.solid[tip] = 1
         let p0 = Pivot.new(0.0, 0.6, 1.0)
         p0.pieces.push(bounds(0.3, 0.6, 0.3, 0.18, 0.18, 0.18))
         p0.angle = s.a0.to_f32() * 1.5707963
@@ -206,20 +278,22 @@ impl verify.Model<PivotState, PivotAct> for PivotModel {
         p1.angle = s.a1.to_f32() * 1.5707963
         let bodies = [p0, p1]
         place_pivots(mut bodies, mut sim)
+        let before = pivot_mask_matches(sim,s.a0,s.a1,peg,tip)
         bodies[0].angle = next0.to_f32() * 1.5707963
         bodies[1].angle = next1.to_f32() * 1.5707963
         place_pivots(mut bodies, mut sim)
-        .Some(PivotState { a0: next0, a1: next1, peg_intact: sim.solid[peg] == 1 })
+        .Some(PivotState { a0: next0, a1: next1, mask_valid: before && pivot_mask_matches(sim,next0,next1,peg,tip) })
     }
     fn check(_m: PivotModel, s: PivotState, mut broken: Vec<verify.FailureId>) {
-        if !s.peg_intact {
-            broken.push(verify.FailureId.invariant("place_pivots", .Custom("static_peg_erased")))
+        if !s.mask_valid {
+            broken.push(verify.FailureId.invariant("place_pivots", .Custom("unexpected_pivot_mask")))
         }
     }
 }
 
-test "verify model: exhaustive exploration proves place_pivots preserves static obstacles" {
+test "verify model: two quarter-turn pivots preserve pegs and exchange occupied cells" {
     let sp = verify.spec<PivotModel, PivotState, PivotAct>(PivotModel {})
     let space = sp.explore(verify.ExploreOptions { name: "pivot_masks" })
     assert space.is_exhausted() && space.states_len() == 12
+    assert space.generated_edges() == 12*7
 }

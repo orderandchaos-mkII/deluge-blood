@@ -4,14 +4,15 @@ Run these commands from the repository root with Blood 0.0.22 and Clang. The dem
 
 ## Reproduce the measurements
 
-Run [`tools/measure.sh`](../tools/measure.sh) with a new directory to measure the current checkout. The `surface` option builds the two Blood drivers for the [free-surface study](../docs/FREE_SURFACE.md#reproduction) and saves 38 CSV files covering pools, waves, drops and cavities. The full run also records column histories, station plots, square reservoirs, seed trials and moving-image errors. It can take hours. Choose one of the commands below or run an individual experiment.
+Run [`tools/measure.sh`](../tools/measure.sh) with a new directory to measure the current checkout. The `stability` option builds two Blood drivers for the [long wave and pressure study](../docs/STABILITY.md#reproduction) and saves six CSV files. The `surface` option saves 38 CSV files for the [earlier tests](../docs/FREE_SURFACE.md#reproduction) on pools, waves, drops and cavities. The full run also records column histories, station plots, square reservoirs, seed trials and moving-image errors. It can take hours. Choose one of the commands below or run an individual experiment.
 
 ```sh
+tools/measure.sh .work/stability-results stability
 tools/measure.sh .work/surface-results surface
 tools/measure.sh .work/results
 ```
 
-The [v1.1.1 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Measurements.zip) contains paired results for both solver versions, including the additional column seeds. The [v1.1.0 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) covers the [release audit](../docs/AUDIT.md), including the 1.0.1 controls and the release elevator logs. Repeating the current library measurements does not require a background image or video encoder. Elapsed times depend on the machine and its workload.
+The [v1.1.2 measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip) compare v1.1.1 and v1.1.2 using the same drivers. Download the [interactive charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) and open them locally to compare wave amplitude, peak speeds and pressure errors. The [v1.1.1 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Measurements.zip) contains paired results for both solver versions, including the additional column seeds. The [v1.1.0 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) covers the [release audit](../docs/AUDIT.md), including the 1.0.1 controls and the release elevator logs. Repeating the current library measurements does not require a background image or video encoder. Elapsed times depend on the machine and its workload.
 
 ## Materials
 
@@ -68,7 +69,7 @@ The [inviscid comparison](../docs/AUDIT.md#inviscid-control-settings) runs all e
 
 Compare [hydrostatic balance and wave periods](../docs/FREE_SURFACE.md) against their analytical values. `pool` samples the centre, edge and corner of the surface layer in a tank at rest. `drift` tracks jittered water at three levels for five seeds.
 
-`verify` checks 2% waves at 24 cells with gravity, surface tension and both together. It also checks a 16-cell capillary wave, a 48-cell gravity wave and a 3% capillary wave at 24 cells. Three further runs follow a 32-cell gravity wave with APIC and 98% FLIP and a 24-cell capillary wave with APIC for eight periods each. Every case checks the fastest marker.
+`verify` checks 2% waves at 24 cells with gravity, surface tension and both together. It also checks a 16-cell capillary wave, a 48-cell gravity wave and a 3% capillary wave at 24 cells. The 32-cell gravity checks cover 32 periods with regular APIC markers, 16 with jittered APIC markers and eight with regular 98% FLIP markers. The 24-cell capillary check covers eight APIC periods. Every case checks the fastest marker.
 
 A cell count runs all three modes at two amplitudes and writes a CSV. The default is 24. Use `amplitudes` for capillary waves at 1%, 3%, 4% and 6% of the channel length on grids with 24, 32 and 40 cells along the channel. The channel holds half a wavelength.
 
@@ -100,13 +101,22 @@ Use `cycles [cells] [periods] [mode]` to track [sustained motion](../docs/FREE_S
 
 The [sampling experiment](../docs/FREE_SURFACE.md#transfer-and-marker-placement) changes the transfer method, marker placement or both. Run `.work/waves/measure sampling > .work/waves/sampling.csv` for the nine additional eight-period cases. The regular APIC references are in `cycles 24` and `cycles 32`.
 
+Use `sustained [cells] [periods]` for [long gravity waves](../docs/STABILITY.md#standing-waves). Choose 24, 32, 48 or 64 cells and up to 100 periods. The defaults are 32 cells and 40 periods. Each run compares APIC and 98% FLIP on a regular lattice and with jitter. Each row includes the number and depth of fast markers, transverse speed and an energy diagnostic. The `controls` command repeats 40 periods at 32 cells with additional seeds, amplitudes, channel widths and step limits.
+
+```sh
+.work/waves/measure sustained 32 100 > .work/waves/sustained-32.csv
+.work/waves/measure controls > .work/waves/controls.csv
+```
+
 ## Free drops
 
-Measure [surface pressure and spurious motion](../docs/FREE_SURFACE.md#drops-and-cavities) on a sphere and compare the oscillation period of a stretched drop with the small-amplitude prediction. `verify` checks 24 pressure jumps, 48 shape trials, four cylindrical cavities at 128 cells per radius, a drop initially at rest and a stretched drop. `jump`, `rest` and `oscillate` write CSV data. `shapes` tests all four placements of a sphere and a cylinder, each filled with liquid or cut out of it. The cavity reverses the pressure difference. The cylinder has just one curved direction. Omit the optional radius in cells for the full sweep. The standard sweep ends at 24 cells per radius and can take several minutes.
+Measure [surface pressure and spurious motion](../docs/FREE_SURFACE.md#drops-and-cavities) on a sphere and compare the oscillation period of a stretched drop with the small-amplitude prediction. `verify` checks 24 pressure jumps, 48 shape trials, twelve cavities at 96, 128 and 192 cells per radius, eight pairs of cylinders, a drop initially at rest and a stretched drop. `jump`, `rest` and `oscillate` write CSV data. `shapes` tests all four placements of a sphere and a cylinder, each filled with liquid or cut out of it. The cavity reverses the pressure difference. The cylinder has just one curved direction. Omit the optional radius in cells for the full sweep. The standard sweep ends at 24 cells per radius and can take several minutes.
 
 `offsets` repeats the pressure measurement with two new translations and a different random seed. Radii 7, 10, 14, 18 and 20 include both shapes. Radii 28, 32, 40, 64, 80, 96, 128 and 160 use cylinders alone to limit memory use. Pass a radius to isolate one case or omit it for all 144 trials.
 
 `fine` measures cylindrical cavities with the same four marker placements as `offsets`. Choose a radius of 192, 224, 256, 320 or 384 cells, or omit it for all 20 trials. The largest grids require considerably more memory. The physical span of the cylinder shrinks with the cell size.
+
+Use `width` for [cylindrical cavities](../docs/STABILITY.md#fixed-size-cavities) in the same physical box at every resolution. Choose 16, 24, 32, 48, 64, 96, 128, 160, 192 or 256 cells per radius, or omit the argument to run all 40 trials. Use `pair` for [neighbouring cylinders](../docs/STABILITY.md#neighbouring-cylinders) separated by 2–48 cells of air. Choose 32, 64 or 96 cells per larger radius, or run all three. Each pair yields a row for each cylinder. The peak speed covers the whole pair.
 
 ```sh
 mkdir -p .work/drops
@@ -116,13 +126,15 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 .work/drops/measure shapes 8 > .work/drops/shapes.csv
 .work/drops/measure offsets > .work/drops/offsets.csv
 .work/drops/measure fine 192 > .work/drops/fine-192.csv
+.work/drops/measure width 96 > .work/drops/width-96.csv
+.work/drops/measure pair 32 > .work/drops/pair-32.csv
 .work/drops/measure rest 12 > .work/drops/rest.csv
 .work/drops/measure oscillate 12 > .work/drops/period.csv
 ```
 
 ## Elevator
 
-The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.1.1 so you can keep both sets.
+The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.1.2 so you can keep both sets.
 
 [*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
@@ -203,8 +215,8 @@ Both edits start with four seconds of silence. To add sound, pass a local WAV as
 
 | Edit | Default file under `output/showcase/` | Frames | Chapters | Description cues |
 | --- | --- | ---: | ---: | ---: |
-| `elevator` | `Deluge-v1.1.1-Elevator.mp4` | 672 | 2 | 7 |
-| `studies` | `Deluge-v1.1.1-Showreel.mp4` | 960 | 10 | 10 |
+| `elevator` | `Deluge-v1.1.2-Elevator.mp4` | 672 | 2 | 7 |
+| `studies` | `Deluge-v1.1.2-Showreel.mp4` | 960 | 10 | 10 |
 
 Set `OUTPUT` to change the destination. Blood streams the edit to FFmpeg. Set `KEEP_CACHE=1` to keep a second set of PNGs with the graphics baked in. Before installing the film, the encoder checks the frame sequence, decodes the visual descriptions and verifies the audio timing when present.
 
@@ -230,7 +242,7 @@ tools/blood build preview.main --opt 3 -o .work/preview-export
 .work/preview-export .work/preview
 ```
 
-Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
+Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
 
 ## Interactive terminal viewer
 

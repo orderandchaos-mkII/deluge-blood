@@ -1,0 +1,126 @@
+namespace deluge
+
+// Compare two sparse convolutions against two independent whole-domain
+// indicators. Include air tails, an interior wall with a free end and a
+// gas outlet. Reconnect the bodies, then split them using the same storage.
+test "separate surface bands match full fields through split, join and split" {
+    let g = Grid.new(2.0,1.0,1.0,0.0625)
+    let s = Solver.new(g,0,Options {})
+    s.add_outflow(.MinX)
+    set_outflow_guards(mut s,true)
+    for z in 2..g.nz-2 {
+        for y in 2..g.ny/2 { s.solid[6+y*g.nx+z*g.slab] = 1u8 }
+    }
+    let labels = Vec.filled<u32>(g.size,0)
+    let field = SurfacePressure { color:Vec.filled<f32>(g.size,0.0) }
+    let ref = SurfacePressure { color:Vec.filled<f32>(g.size,0.0) }
+    let centre = g.nx/2
+    for joined in [false,true,false] {
+        field.rows.clear()
+        std.slice.fill(mut s.occupied,0u8)
+        std.slice.fill(mut field.color,0.0)
+        for z in 2..g.nz-2 {
+            for y in 2..g.ny-2 {
+                for x in 2..g.nx-2 {
+                    let i = x+y*g.nx+z*g.slab
+                    if s.solid[i] != 0 { continue }
+                    let gap = x == centre-1 || x == centre
+                    let bridge = joined && y == g.ny/2 && z == g.nz/2
+                    if gap && !bridge {
+                        field.color[i] = if x < centre { 0.0625f32 } else { 0.125f32 }
+                    } else {
+                        s.occupied[i] = 1u8
+                        field.color[i] = 0.875+((13*i)%9).to_f32()/32.0
+                    }
+                }
+            }
+        }
+        for i in g.slab..g.size-g.slab {
+            if s.occupied[i] == 0 { continue }
+            for j in [i-1,i+1,i-g.nx,i+g.nx,i-g.slab,i+g.slab] {
+                if s.solid[j] == 0 && s.occupied[j] == 0 {
+                    field.rows.push(SurfaceRow { cell:i.to_u32(),slot:0,total:1.0,w:[1.0;3],jump:0.0 })
+                    break
+                }
+            }
+        }
+        let raw = field.color.clone()
+        sample_surfaces(mut field,mut labels,s.occupied,s.solid,g)
+        assert field.vertices.len() == field.rows.len() && !field.rows.is_empty()
+        assert field.band.bodies.len() == (if joined { 1u64 } else { 2u64 })
+        for body in field.band.bodies { assert body.blend == (if joined { 0.0f32 } else { 1.0f32 }) }
+        for i in 0..g.size { assert labels[i] == 0 && field.band.seen[i] == 0 }
+        for left in [true,false] {
+            for i in 0..g.size {
+                ref.color[i] = if joined || ((i%g.nx < centre) == left) { raw[i] } else { 0.0f32 }
+            }
+            smooth_surface(mut ref,s.solid,g)
+            for k in 0..field.rows.len() {
+                let i = field.rows[k].cell.to_u64()
+                if (i%g.nx < centre) != left { continue }
+                let v = surface_curvature(ref.color,s.solid,i,[1u64,g.nx,g.slab])
+                let actual = field.vertices[k]
+                assert v.value == actual.value && v.offset == actual.offset
+                for a in 0..3u64 { assert v.n[a] == actual.n[a] }
+            }
+        }
+    }
+}
+
+test "a solid cuts the search across an air gap and a tiny body keeps its local estimate" {
+    let g = Grid.new(1.0,1.0,1.0,0.0625)
+    let solid = g.boundary()
+    let wet = Vec.filled<u8>(g.size,0)
+    let labels = Vec.filled<u32>(g.size,0)
+    let band = SurfaceBand {}
+    let i = g.cell(-0.15625,0.28125,0.28125)
+    let rows = [SurfaceRow { cell:i.to_u32(),slot:0,total:1.0,w:[1.0;3],jump:0.0 }]
+    wet[i] = 1u8
+    for d in [1u64,g.nx,g.slab] {
+        for gap in 1..=6u64 {
+            let j = i+(gap+1)*d
+            wet[j] = 1u8
+            solid[i+d] = 1u8
+            assert !close_bodies(mut band,mut labels,rows,wet,solid,g)
+            assert band.bodies.is_empty()
+            solid[i+d] = 0u8
+            assert !close_bodies(mut band,mut labels,rows,wet,solid,g)
+            assert band.bodies.len() == (if gap > 5 { 0u64 } else { 2u64 })
+            labels[i] = 0u32
+            labels[j] = 0u32
+            wet[j] = 0u8
+        }
+    }
+}
+
+test "the volume tail in a one-cell gap shares exact ties without crossing a solid corner" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let i = g.cell(-0.0625,0.4375,0.4375)
+    let solid = g.boundary()
+    let c = Vec.filled<f32>(g.size,0.0)
+    let labels = Vec.filled<u32>(g.size,0)
+    let wet = Vec.filled<u8>(g.size,0)
+    c[i] = 0.25
+    for a in [1u64,g.nx,g.slab] {
+        for j in [i-a,i+a] { wet[j] = 1u8; c[j] = 1.0 }
+        labels[i-a] = 1u32
+        labels[i+a] = 2u32
+        for id in [1u32,2] { assert body_volume(c,labels,wet,solid,g,i,id) == 0.125 }
+        c[i+a] = 1.25
+        assert body_volume(c,labels,wet,solid,g,i,1) == 0.0
+        assert body_volume(c,labels,wet,solid,g,i,2) == 0.25
+        for j in [i-a,i+a] { wet[j] = 0u8; c[j] = 0.0; labels[j] = 0u32 }
+    }
+    let j = i+1+g.nx+g.slab
+    wet[j] = 1u8
+    labels[j] = 1u32
+    c[j] = 1.0
+    assert body_volume(c,labels,wet,solid,g,i,1) == 0.25
+    for d in [1u64,g.nx,g.slab] {
+        for wall in [i+d,j-d] {
+            solid[wall] = 1u8
+            assert body_volume(c,labels,wet,solid,g,i,1) == 0.0
+            solid[wall] = 0u8
+        }
+    }
+}

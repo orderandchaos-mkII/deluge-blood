@@ -1,0 +1,79 @@
+// Track the particles independently of the MAC field and any mesh.
+// This diagnostic uses equal-volume markers and omits the affine part
+// of APIC kinetic energy. Zero potential at the initial mean height.
+namespace waves
+
+priv const MOTION_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio\n"
+
+@derive(Copy)
+priv struct WaveSettings {
+    seed: u64 = 93871
+    width: u64 = 4
+    intervals: u64 = 192
+}
+
+// Hold the longitudinal resolution fixed. Vary marker placement, then
+// change just width, amplitude or the step ceiling on regular APIC.
+priv fn wave_controls() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(MOTION_HEADER)?
+    for seed in [519u64,3307,27331,88807,424081] {
+        for layout in [Layout.Jitter,.FlipJitter] {
+            standing(32,0,0.02,.Sustained { count:40,layout,settings:WaveSettings { seed } })?
+        }
+    }
+    for width in [2u64,8] {
+        standing(32,0,0.02,.Sustained { count:40,layout:.Standard,settings:WaveSettings { width } })?
+    }
+    for a in [0.01f32,0.03] {
+        standing(32,0,a,.Sustained { count:40,layout:.Standard,settings:WaveSettings {} })?
+    }
+    for intervals in [96u64,384] {
+        standing(32,0,0.02,.Sustained { count:40,layout:.Standard,settings:WaveSettings { intervals } })?
+    }
+}
+
+@derive(Copy)
+priv struct Motion {
+    square: f64 = 0.0
+    height: f64 = 0.0
+    transverse: f32 = 0.0
+}
+
+priv fn motion(s: deluge.Solver) -> Motion {
+    let p = s.particles.view_of()
+    let result = Motion {}
+    for i in 0..p.x.len() {
+        let x = p.vx[i].to_f64()
+        let y = p.vy[i].to_f64()
+        let z = p.vz[i].to_f64()
+        result.square += x*x+y*y+z*z
+        result.height += p.z[i].to_f64()
+        result.transverse = std.num.max(result.transverse,std.f32.abs(p.vx[i]))
+    }
+    result
+}
+
+@derive(Copy)
+priv struct EnergyRange {
+    first: bool = true
+    low: f64 = 0.0
+    high: f64 = 0.0
+    transverse: f32 = 0.0
+}
+
+priv fn measure_motion(mut range: EnergyRange,start: Motion,now: Motion,gravity: f32,unit: f32) {
+    let value = (now.square+2.0*gravity.to_f64()*(now.height-start.height))/start.square
+    assert std.f64.is_finite(value)
+    range.low = if range.first { value } else { std.num.min(range.low,value) }
+    range.high = if range.first { value } else { std.num.max(range.high,value) }
+    range.first = false
+    range.transverse = std.num.max(range.transverse,now.transverse/unit)
+}
+
+test "the wave diagnostic reports drift below the initial potential baseline" {
+    let initial = Motion { square:4.0,height:3.0 }
+    let energy = EnergyRange {}
+    measure_motion(mut energy,initial,Motion { square:2.0,height:2.0,transverse:0.25 },2.0,0.5)
+    measure_motion(mut energy,initial,Motion { square:1.0,height:1.0 },2.0,0.5)
+    assert energy.low == -1.75 && energy.high == -0.5 && energy.transverse == 0.5
+}

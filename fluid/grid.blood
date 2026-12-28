@@ -443,11 +443,25 @@ priv fn traverse_contact(solid: [u8],nx: u64,slab: u64,
 
 @inline(always)
 @overflow(wrap)
-priv fn step_particle_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], p: u64, solid: [u8], nx: u64, slab: u64, half: f32, inv: f32, dt: f32, limit: f32, radius: f32, floor_drag: f32, restitution: [f32; 3], x: f32, y: f32, z: f32, u: f32, v: f32, w: f32) {
+priv fn step_particle_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], p: u64, solid: [u8], defect: [f32], nx: u64, slab: u64, half: f32, inv: f32, dt: f32, limit: f32, radius: f32, floor_drag: f32, restitution: [f32; 3], x: f32, y: f32, z: f32, u: f32, v: f32, w: f32) {
     // Test face crossings in each direction.
-    let tx = px[p] + dt * cap(u, -limit, limit)
-    let ty = py[p] + dt * cap(v, -limit, limit)
-    let tz = pz[p] + dt * cap(w, -limit, limit)
+    let tx = px[p]
+    let ty = py[p]
+    let tz = pz[p]
+    if defect.is_empty() {
+        tx += dt * cap(u, -limit, limit)
+        ty += dt * cap(v, -limit, limit)
+        tz += dt * cap(w, -limit, limit)
+    } else {
+        // Keep the transfer velocity and the FLIP residual unchanged.
+        // Use the original position where the indicator was deposited,
+        // then apply the same travel and contact limits to the full move.
+        let delta = marker_shift(defect,solid,nx,slab,x,y,z)
+        let bound = 0.97/inv
+        tx += cap(dt*u+delta[0]/inv,-bound,bound)
+        ty += cap(dt*v+delta[1]/inv,-bound,bound)
+        tz += cap(dt*w+delta[2]/inv,-bound,bound)
+    }
     let ix = x.to_u64()
     let iy = y.to_u64()
     let iz = z.to_u64()
@@ -508,7 +522,7 @@ priv fn step_particle_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: 
 }
 
 @overflow(wrap)
-priv fn transport_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, floor_drag: f32, restitution: [f32; 3]) {
+priv fn transport_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], defect: [f32], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, floor_drag: f32, restitution: [f32; 3]) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
     let slab3 = slab * 3
@@ -534,7 +548,7 @@ priv fn transport_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32
             u += advect * free * mix * du
             v += advect * free * mix * dv
             w += advect * free * mix * dw
-            step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, floor_drag, restitution, x, y, z, u, v, w)
+            step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, defect, nx, slab, half, inv, dt, limit, radius, floor_drag, restitution, x, y, z, u, v, w)
         }
     } else {
         for p in 0..n {
@@ -547,14 +561,14 @@ priv fn transport_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32
             pvx[p] = cap(u, -limit, limit)
             pvy[p] = cap(v, -limit, limit)
             pvz[p] = cap(w, -limit, limit)
-            step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, floor_drag, restitution, x, y, z, u, v, w)
+            step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, defect, nx, slab, half, inv, dt, limit, radius, floor_drag, restitution, x, y, z, u, v, w)
         }
     }
 }
 
 // Second-order midpoint (RK2) particle advection directly over native SoA columns.
 @overflow(wrap)
-priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, floor_drag: f32, restitution: [f32; 3]) {
+priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], defect: [f32], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, floor_drag: f32, restitution: [f32; 3]) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
     let slab3 = slab * 3
@@ -603,7 +617,7 @@ priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut 
         let u = sample_field(g, 0, row3, slab3, mx, my - 0.5, mz - 0.5) + residual*du
         let v = sample_field(g, 1, row3, slab3, mx - 0.5, my, mz - 0.5) + residual*dv
         let w = sample_field(g, 2, row3, slab3, mx - 0.5, my - 0.5, mz) + residual*dw
-        step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, nx, slab, half, inv, dt, limit, radius, floor_drag, restitution, x, y, z, u, v, w)
+        step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, defect, nx, slab, half, inv, dt, limit, radius, floor_drag, restitution, x, y, z, u, v, w)
     }
 }
 

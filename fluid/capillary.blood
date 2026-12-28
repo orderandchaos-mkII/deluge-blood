@@ -20,6 +20,8 @@ priv struct SurfacePressure {
     coeff: [[f32;144];4] = [[0.0;144];4]
     color: Vec<f32> = []
     scratch: Vec<f32> = []
+    defect: Vec<f32> = []
+    band: SurfaceBand = SurfaceBand {}
 }
 
 // Two passes of the order-six binomial kernel along each axis give
@@ -29,14 +31,49 @@ priv struct SurfacePressure {
 priv fn smooth_indicator(src: [f32], mut dst: [f32], solid: [u8], step: u64, slab: u64) {
     for i in slab..src.len()-slab {
         if solid[i] != 0 { continue }
-        let l = if solid[i-step] == 0 { i-step } else { i }
-        let r = if solid[i+step] == 0 { i+step } else { i }
-        let ll = if l == i { r } else if solid[l-step] == 0 { l-step } else { l }
-        let rr = if r == i { l } else if solid[r+step] == 0 { r+step } else { r }
-        let lll = if l == i { rr } else if ll == l { i } else if solid[ll-step] == 0 { ll-step } else { ll }
-        let rrr = if r == i { ll } else if rr == r { i } else if solid[rr+step] == 0 { rr+step } else { rr }
-        dst[i] = (src[lll]+src[rrr]+6.0*(src[ll]+src[rr])+15.0*(src[l]+src[r])+20.0*src[i])/64.0
+        dst[i] = binomial_at(src,solid,i,step)
     }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn binomial_at(src: [f32],solid: [u8],i: u64,step: u64) -> f32 {
+    let l = if solid[i-step] == 0 { i-step } else { i }
+    let r = if solid[i+step] == 0 { i+step } else { i }
+    let ll = if l == i { r } else if solid[l-step] == 0 { l-step } else { l }
+    let rr = if r == i { l } else if solid[r+step] == 0 { r+step } else { r }
+    let lll = if l == i { rr } else if ll == l { i } else if solid[ll-step] == 0 { ll-step } else { ll }
+    let rrr = if r == i { ll } else if rr == r { i } else if solid[rr+step] == 0 { rr+step } else { rr }
+    (src[lll]+src[rrr]+6.0*(src[ll]+src[rr])+15.0*(src[l]+src[r])+20.0*src[i])/64.0
+}
+
+// Share the exact trilinear support between volume scatter and the
+// position correction. Fold blocked axes and corners back onto liquid.
+@inline(always)
+@overflow(wrap)
+priv fn volume_stencil(solid: [u8],nx: u64,slab: u64,x: f32,y: f32,z: f32) -> ([u64;8],[f32;3]) {
+    let a = x.to_u64()
+    let b = y.to_u64()
+    let c = z.to_u64()
+    let i = a+nx*b+slab*c
+    let fx = x-a.to_f32()-0.5
+    let fy = y-b.to_f32()-0.5
+    let fz = z-c.to_f32()-0.5
+    let px = if fx < 0.0 { i-1 } else { i+1 }
+    let py = if fy < 0.0 { i-nx } else { i+nx }
+    let pz = if fz < 0.0 { i-slab } else { i+slab }
+    if solid[px] != 0 { px = i; fx = 0.0 }
+    if solid[py] != 0 { py = i; fy = 0.0 }
+    if solid[pz] != 0 { pz = i; fz = 0.0 }
+    let xy = px+py-i
+    let yz = py+pz-i
+    let zx = pz+px-i
+    let xyz = xy+pz-i
+    let corner = if (solid[xy] | solid[yz] | solid[zx] | solid[xyz]) == 0 { xyz } else { i }
+    if solid[xy] != 0 { xy = i }
+    if solid[yz] != 0 { yz = i }
+    if solid[zx] != 0 { zx = i }
+    ([i,px,py,xy,pz,zx,yz,corner],[std.f32.abs(fx),std.f32.abs(fy),std.f32.abs(fz)])
 }
 
 @overflow(wrap)
@@ -48,42 +85,26 @@ priv fn deposit_indicator(mut color: [f32], particles: Particle.SoA, weights: [f
         let x = p.x[j]*inv+0.5*g.nx.to_f32()
         let y = p.y[j]*inv+2.0
         let z = p.z[j]*inv+2.0
-        let a = x.to_u64()
-        let b = y.to_u64()
-        let c = z.to_u64()
-        let i = a+g.nx*b+g.slab*c
-        // Scatter h^3/8 times the relative marker volume onto cell
-        // centres. Never lose a weight through a solid. A wall rolls
-        // the stencil back onto the adjacent layer of liquid.
-        let fx = x-a.to_f32()-0.5
-        let fy = y-b.to_f32()-0.5
-        let fz = z-c.to_f32()-0.5
-        let px = if fx < 0.0 { i-1 } else { i+1 }
-        let py = if fy < 0.0 { i-g.nx } else { i+g.nx }
-        let pz = if fz < 0.0 { i-g.slab } else { i+g.slab }
-        let dx = if solid[px] == 0 { std.f32.abs(fx) } else { 0.0f32 }
-        let dy = if solid[py] == 0 { std.f32.abs(fy) } else { 0.0f32 }
-        let dz = if solid[pz] == 0 { std.f32.abs(fz) } else { 0.0f32 }
+        let (q,t) = volume_stencil(solid,g.nx,g.slab,x,y,z)
+        let dx = t[0]
+        let dy = t[1]
+        let dz = t[2]
+        // Scatter h^3/8 times the relative marker volume.
         let w = if weights.is_empty() { 0.125f32 } else { 0.125*weights[j] }
-        let xy = px+py-i
-        let yz = py+pz-i
-        let zx = pz+px-i
-        let xyz = xy+pz-i
-        let corner = if (solid[xy] | solid[yz] | solid[zx] | solid[xyz]) == 0 { xyz } else { i }
         let low = w-w*dz
         let high = w*dz
         let a0 = low-low*dy
         let a1 = low*dy
         let a2 = high-high*dy
         let a3 = high*dy
-        color[i] += a0-a0*dx
-        color[px] += a0*dx
-        color[py] += a1-a1*dx
-        color[if solid[xy] == 0 { xy } else { i }] += a1*dx
-        color[pz] += a2-a2*dx
-        color[if solid[zx] == 0 { zx } else { i }] += a2*dx
-        color[if solid[yz] == 0 { yz } else { i }] += a3-a3*dx
-        color[corner] += a3*dx
+        color[q[0]] += a0-a0*dx
+        color[q[1]] += a0*dx
+        color[q[2]] += a1-a1*dx
+        color[q[3]] += a1*dx
+        color[q[4]] += a2-a2*dx
+        color[q[5]] += a2*dx
+        color[q[6]] += a3-a3*dx
+        color[q[7]] += a3*dx
     }
 }
 
@@ -116,12 +137,24 @@ priv fn pressure_domain(mut s: Solver) {
     }
     deposit_indicator(mut s.surface_pressure.color,s.particles,s.particle_weights,s.solid,g)
     if !s.config.ghost_surface { return }
+    if s.surface_pressure.defect.len() != g.size {
+        s.surface_pressure.defect = Vec.filled<f32>(g.size,0.0)
+    }
     // Queue changes in the not-yet-assembled active list so that no
     // eligibility decision sees the result of a previous decision.
     let c = s.surface_pressure.color.view_of()
     let count = 0u64
     for i in g.slab..g.size-g.slab {
-        if s.occupied[i] == 0 || c[i] >= 0.5 { continue }
+        s.surface_pressure.defect[i] = 0.0
+        if s.occupied[i] == 0 {
+            if c[i] >= 0.75 && supported_interior(c,s.solid,g,i) {
+                s.active[count] = i.to_u32()
+                count += 1
+            }
+            continue
+        }
+        s.surface_pressure.defect[i] = volume_defect(c,s.solid,s.occupied,g,i)
+        if c[i] >= 0.5 { continue }
         let exposed = false
         let supported = false
         for d in [1u64,g.nx,g.slab] {
@@ -151,10 +184,24 @@ priv fn pressure_domain(mut s: Solver) {
             count += 1
         }
     }
-    for i in s.active[..count] { s.occupied[i.to_u64()] = 0u8 }
+    let multiphase = s.is_multiphase()
+    for slot in s.active[..count] {
+        let i = slot.to_u64()
+        if s.occupied[i] != 0 {
+            s.occupied[i] = 0u8
+            s.surface_pressure.defect[i] = 0.0
+        } else {
+            s.occupied[i] = 1u8
+            s.surface_pressure.defect[i] = c[i]-1.0
+            if multiphase { s.cell_density[i] = supported_density(s,i) }
+        }
+    }
 }
 
 // Use the raw field for height first. Curvature alone needs the filter.
+// The trilinear hat adds 1/6 to the binomial variance in each direction.
+priv const INDICATOR_VARIANCE: f32 = 3.0+1.0/6.0
+
 priv fn smooth_surface(mut surface: SurfacePressure,solid: [u8],g: Grid) {
     if surface.scratch.len() != g.size { surface.scratch = Vec.filled<f32>(g.size,0.0) }
     for step in [1u64,g.nx,g.slab] {
@@ -188,10 +235,17 @@ priv fn outward_normal(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> 
 // h*kappa = (I - n n^T) : Dn in cell units. The tangential projection
 // excludes changes of normal along itself, including a sign reversal
 // across a thin flat sheet. Convex drops have positive pressure jumps.
-@overflow(wrap)
 priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) -> CurvatureSample {
+    let (sample,_) = curvature_at_scale(color,solid,i,strides,INDICATOR_VARIANCE)
+    sample
+}
+
+// Return the slope relative to a blurred half space as well as the
+// curvature. A second interface within the stencil can cancel the slope.
+@overflow(wrap)
+priv fn curvature_at_scale(color: [f32], solid: [u8], i: u64, strides: [u64; 3], variance: f32) -> (CurvatureSample,f32) {
     let n = outward_normal(color,solid,i,strides)
-    if n[3] == 0.0 { return CurvatureSample { n:[0.0,0.0,0.0],value:0.0 } }
+    if n[3] == 0.0 { return (CurvatureSample { n:[0.0,0.0,0.0],value:0.0 },0.0) }
     let k = 0.0f32
     let dnormal = [[0.0f32;3];3]
     for a in 0..3u64 {
@@ -219,10 +273,10 @@ priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) 
     // Estimate the distance to the interface, positive inside. For
     // a smooth boundary blurred with variance V, the planar
     // inverse slope is sqrt(2*pi*V) and the first curvature shift is
-    // V*k/2. The trilinear hat adds 1/6 to the binomial variance.
-    let variance = 3.0f32+1.0/6.0
+    // V*k/2. Keep the unbounded estimate to compare scales.
     let slope = std.f32.sqrt(2.0*std.f32.PI*variance)
-    let distance = cap((color[i]-0.5)*slope+0.5*variance*k,-0.8660254,0.8660254)
+    let offset = (color[i]-0.5)*slope+0.5*variance*k
+    let distance = cap(offset,-0.8660254,0.8660254)
     // Fade the jump when opposing gradients cancel. Small sampling
     // errors otherwise produce a full-strength force on a single layer.
     // Reach full strength at half the nominal planar slope.
@@ -243,7 +297,7 @@ priv fn surface_curvature(color: [f32], solid: [u8], i: u64, strides: [u64; 3]) 
     let x = 0.5*k+delta
     let y = 0.5*k-delta
     let value = mask*(x/std.num.max(0.5f32,1.0+x*distance)+y/std.num.max(0.5f32,1.0+y*distance))
-    CurvatureSample { n:[n[0],n[1],n[2]],value }
+    (CurvatureSample { n:[n[0],n[1],n[2]],value,offset },n[3]*slope)
 }
 
 // Measure the distance from a liquid centre to the air interface, in
@@ -352,19 +406,16 @@ priv fn apply_surface_terms(mut s: Solver,dt: f32) {
         s.surface_pressure.rows.push(SurfaceRow { cell:s.active[j],slot:j.to_u32(),w,total,jump:0.0 })
     }
     if scale <= 0.0 || s.surface_pressure.rows.is_empty() { return }
-    smooth_surface(mut s.surface_pressure,s.solid,g)
-    s.surface_pressure.vertices.clear()
-    s.surface_pressure.vertices.reserve(s.surface_pressure.rows.len())
-    for row in s.surface_pressure.rows {
-        let i = row.cell.to_u64()
-        let sample = surface_curvature(s.surface_pressure.color,s.solid,i,strides)
-        s.surface_pressure.vertices.push(sample)
-    }
     // The projector clears its map after each solve. Return it in
     // the same state before assigning pressure equation numbers.
     if s.pcg.map.len() != g.size { s.pcg.map = Vec.filled<u32>(g.size,0) }
+    sample_surfaces(mut s.surface_pressure,mut s.pcg.map,s.occupied,s.solid,g)
     link_surface(mut s.surface_pressure,mut s.pcg.map,s.occupied,s.solid,g)
-    filter_curvature(mut s.surface_pressure)
+    if !s.surface_pressure.links.is_empty() {
+        curvature_regions(mut s.surface_pressure)
+        refine_curvature(mut s.surface_pressure,s.solid,g)
+    }
+    filter_regions(mut s.surface_pressure)
     for row in mut s.surface_pressure.rows {
         row.jump *= scale
         let j = 2*row.slot.to_u64()

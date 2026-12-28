@@ -28,8 +28,14 @@ tools/blood --frozen test --engine native --release --guard
 echo "=== 2. Free drops, standing waves, dam break, moving image, GPU preview and viewer ==="
 tools/blood --frozen build drops.main --opt 3 -o "$stage/drops"
 "$stage/drops" verify
+"$stage/drops" width 16 > "$stage/width.csv"
+test "$(wc -l < "$stage/width.csv")" -eq 5
+"$stage/drops" pair 32 > "$stage/pair.csv"
+test "$(wc -l < "$stage/pair.csv")" -eq 145
 tools/blood --frozen build waves.main --opt 3 -o "$stage/waves"
 "$stage/waves" verify
+"$stage/waves" sustained 24 1 > "$stage/sustained.csv"
+test "$(wc -l < "$stage/sustained.csv")" -eq 5
 "$stage/waves" speeds 32 > "$stage/speeds.csv"
 test "$(wc -l < "$stage/speeds.csv")" -eq 5
 tools/blood --frozen build dam.main --opt 3 -o "$stage/dam"
@@ -62,6 +68,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
     cd "$stage"/unpacked/deluge-blood-*
     test ! -d .blood && test ! -d extras && test ! -d demos || exit 1
     test -s docs/FREE_SURFACE.md && test -s docs/gravity.svg || exit 1
+    test -s docs/STABILITY.md && test -s docs/stability.svg || exit 1
     cp package.lock ../pinned
     tools/blood pkg fetch
     tools/blood check

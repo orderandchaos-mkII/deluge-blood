@@ -3,8 +3,8 @@
 # All simulations, statistics and plots are produced by the Blood programs.
 set -eu
 scope=${2-full}
-if [ "$#" -gt 2 ] || [ -z "${1-}" ] || { [ "$scope" != full ] && [ "$scope" != surface ]; }; then
-    echo 'Usage: tools/measure.sh NEW_DIRECTORY [full|surface]' >&2
+if [ "$#" -gt 2 ] || [ -z "${1-}" ] || { [ "$scope" != full ] && [ "$scope" != surface ] && [ "$scope" != stability ]; }; then
+    echo 'Usage: tools/measure.sh NEW_DIRECTORY [full|surface|stability]' >&2
     exit 2
 fi
 case "$1" in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
@@ -29,6 +29,28 @@ rows() {
         exit 1
     fi
 }
+
+if [ "$scope" != surface ]; then
+    for n in 32 48 64; do
+        periods=40
+        if [ "$n" = 32 ]; then periods=100; fi
+        echo "Four gravity wave layouts at $n cells for $periods periods"
+        "$bin/waves" sustained "$n" "$periods" > "$out/sustained-$n.csv"
+        rows "$out/sustained-$n.csv" "$((4 * periods + 1))"
+    done
+    echo 'Marker, width, amplitude and time step controls at 32 cells'
+    "$bin/waves" controls > "$out/controls.csv"
+    rows "$out/controls.csv" 641
+    echo 'Fixed-domain cavities and pairs of separate cylinders'
+    "$bin/drops" width > "$out/width.csv"
+    rows "$out/width.csv" 41
+    "$bin/drops" pair > "$out/pair.csv"
+    rows "$out/pair.csv" 433
+    if [ "$scope" = stability ]; then
+        echo "Stability measurements complete in $out"
+        exit 0
+    fi
+fi
 
 echo 'Free surfaces and pressure checks'
 "$bin/waves" pool > "$out/pool.csv"

@@ -62,7 +62,8 @@ pub struct Options {
     pub vorticity: f32 = 0.0
     /// Kinematic surface tension gamma/rho in m³/s² (e.g. 0.0000728 for water).
     pub surface_tension: f32 = 0.0
-    /// Use marker volume to locate active pressure nodes and subcell air boundaries.
+    /// Use marker volume for subcell pressure boundaries and bounded
+    /// position correction in liquid under a pressure gradient.
     pub ghost_surface: bool = false
     /// Kinematic viscosity in m²/s. Zero disables diffusion unless rheology is non-Newtonian.
     pub viscosity: f32 = 0.0
@@ -445,7 +446,8 @@ priv fn project_phases(mut s: Solver) {
     project_multiphase(mut s.velocity,s.pressure,s.cell_density,cells,s.solid,s.occupied,g.nx,g.slab)
 }
 
-priv fn finish_grid(mut s: Solver) {
+priv fn finish_grid(mut s: Solver,dt: f32) {
+    if s.config.ghost_surface { scale_defects(mut s,dt) }
     if s.config.ghost_surface || s.config.surface_tension > 0.0 { project_surface(mut s) }
     free_slip(mut s.velocity,mut s.original,s.mass,s.solid,s.grid.nx,s.grid.slab)
 }
@@ -475,11 +477,7 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
         }
         project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     }
-    finish_grid(mut s)
-}
-
-priv fn gather(mut particles: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
-    soa_gather(mut particles, v, old, walls, g, cfg, dt)
+    finish_grid(mut s,dt)
 }
 
 /// Narrow-band helper: prune excess particles deeper than `band_cells` inside
@@ -541,16 +539,12 @@ pub fn Solver.step(mut s: Solver, dt: f32) {
     solve_grid(mut s,dt)
     if s.particles.is_empty() { return }
     if s.config.transfer.is_affine() { affine_gradients(s.particles,s.velocity,mut s.gradients,s.grid) }
-    gather(mut s.particles,s.velocity,s.original,s.solid,s.grid,s.config,dt)
+    soa_gather(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.grid,s.config,dt)
     drain_outflows(mut s)
 }
 
 /// A task owns only the particles it advances. All tasks read the same
 /// projected field. A separate barrier protects APIC's gradient sampling.
-priv fn gather_parallel(mut particles: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) needs { std.tasks.Tasks } {
-    soa_gather_parallel(mut particles, v, old, walls, g, cfg, dt)
-}
-
 priv fn gradients_parallel(points: Particle.SoA, v: [f32], mut c: [f32], g: Grid) needs { std.tasks.Tasks } {
     let view = points.view_of()
     std.tasks.par_for_chunks_mut(mut c,9*4096) { i,mut part =>
@@ -587,7 +581,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
             project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
         }
     }
-    finish_grid(mut s)
+    finish_grid(mut s,dt)
 }
 
 pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
@@ -599,6 +593,6 @@ pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     if s.config.transfer.is_affine() {
         gradients_parallel(s.particles,s.velocity,mut s.gradients.slice_mut(0,9*s.particles.len()),s.grid)
     }
-    gather_parallel(mut s.particles,s.velocity,s.original,s.solid,s.grid,s.config,dt)
+    soa_gather_parallel(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.grid,s.config,dt)
     drain_outflows(mut s)
 }

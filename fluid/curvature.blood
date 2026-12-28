@@ -7,6 +7,7 @@ namespace deluge
 priv struct CurvatureSample {
     n: [f32;3]
     value: f32
+    offset: f32 = 0.0
     component: u32 = 0
     sum: f32 = 0.0
     degree: f32 = 0.0
@@ -161,6 +162,7 @@ priv struct CurvatureRegion {
     detail: f32 = 0.0
     local: f32 = 0.0
     fine: f32 = 0.0
+    blend: f32 = 1.0
 }
 
 // Each sample first stores a parent index. Shorten paths on lookup
@@ -228,13 +230,15 @@ priv fn curvature_regions(mut surf: SurfacePressure) {
     }
 }
 
-priv fn filter_curvature(mut surf: SurfacePressure) {
+// Use the regions and bands selected from the original normals and
+// curvatures. A wider estimate may change the input values, never the
+// graph or the choice of polynomial partway through the recurrence.
+priv fn filter_regions(mut surf: SurfacePressure) {
     if surf.links.is_empty() {
         surf.regions.clear()
         for i in 0..surf.rows.len() { surf.rows[i].jump = surf.vertices[i].value }
         return
     }
-    curvature_regions(mut surf)
     if surf.coeff[0][0] == 0.0 { surf.coeff = curvature_bands() }
     // Share a single graph traversal per degree and stop at 48
     // unless at least one component needs the long kernel.

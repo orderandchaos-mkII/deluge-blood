@@ -1,0 +1,231 @@
+// If two free surfaces approach across a narrow air gap, the two sides
+// of a derivative can see different bodies of liquid. Evaluate the local
+// indicator for each connected body in its own band, before graph filtering.
+namespace deluge
+
+@derive(Copy)
+priv struct SurfaceBody {
+    head: u32 = 0
+    resolution: f32 = 0.0
+    blend: f32 = 0.0
+}
+
+priv struct SurfaceBand {
+    bodies: Vec<SurfaceBody> = []
+    cells: Vec<u32> = []
+    seen: Vec<u8> = []
+    field: Vec<f32> = []
+}
+
+// Flood only from potential contacts. A label of zero means unvisited.
+// A connected liquid can have several air boundaries, including cavities.
+@overflow(wrap)
+priv fn body_label(mut band: SurfaceBand,mut labels: [u32],wet: [u8],solid: [u8],g: Grid,start: u64) -> u32 {
+    if labels[start] != 0 { return labels[start] }
+    band.bodies.push(SurfaceBody {})
+    let id = band.bodies.len().to_u32()
+    band.cells.clear()
+    band.cells.push(start.to_u32())
+    labels[start] = id
+    let head = 0u64
+    while head < band.cells.len() {
+        let i = band.cells[head].to_u64()
+        head += 1
+        for j in [i-1,i+1,i-g.nx,i+g.nx,i-g.slab,i+g.slab] {
+            if wet[j] == 0 || solid[j] != 0 || labels[j] != 0 { continue }
+            labels[j] = id
+            band.cells.push(j.to_u32())
+        }
+    }
+    // A separate convolution is expensive for swarms of droplets
+    // smaller than its support. Fade it in from 512 to 1536 pressure
+    // cells. The size and distance thresholds are empirical.
+    let count = band.cells.len().to_f32()
+    band.bodies[id.to_u64()-1].resolution = ease((count-512.0)/1024.0)
+    id
+}
+
+// Scan each gap once, in the positive direction. Even an open outlet
+// has a solid outer guard. Do not look past a wall or through liquid.
+@overflow(wrap)
+priv fn close_bodies(mut band: SurfaceBand,mut labels: [u32],rows: [SurfaceRow],wet: [u8],solid: [u8],g: Grid) -> bool {
+    band.bodies.clear()
+    let found = false
+    for row in rows {
+        let i = row.cell.to_u64()
+        for d in [1u64,g.nx,g.slab] {
+            if wet[i+d] != 0 || solid[i+d] != 0 { continue }
+            let j = i+d
+            for gap in 1..=5u64 {
+                j += d
+                if solid[j] != 0 { break }
+                if wet[j] == 0 { continue }
+                let a = body_label(mut band,mut labels,wet,solid,g,i)
+                let b = body_label(mut band,mut labels,wet,solid,g,j)
+                if a != b {
+                    let weight = ease((6.0-gap.to_f32())*0.5)
+                    for id in [a.to_u64()-1,b.to_u64()-1] {
+                        let body = band.bodies[id]
+                        let blend = std.num.max(body.blend,body.resolution*weight)
+                        band.bodies[id].blend = blend
+                        if blend > 0.0 { found = true }
+                    }
+                }
+                break
+            }
+        }
+    }
+    found
+}
+
+@inline
+priv fn include_cell(mut band: SurfaceBand,solid: [u8],i: u64) {
+    if solid[i] == 0 && band.seen[i] == 0 {
+        band.cells.push(i.to_u32())
+        band.seen[i] = 1u8
+    }
+}
+
+// Grow the dependency set backwards. The normal and its derivative
+// each reach two cells. Each binomial pass adds three cells only in
+// its own direction. The recorded prefixes contract on the way back.
+@overflow(wrap)
+priv fn band_support(mut band: SurfaceBand,solid: [u8],g: Grid) -> [u64;6] {
+    let first = 0u64
+    for _ in 0..4u64 {
+        let last = band.cells.len()
+        for k in first..last {
+            let i = band.cells[k].to_u64()
+            for j in [i-1,i+1,i-g.nx,i+g.nx,i-g.slab,i+g.slab] {
+                include_cell(mut band,solid,j)
+            }
+        }
+        first = last
+    }
+    let sizes = [0u64;6]
+    let pass = 6u64
+    for d in [g.slab,g.nx,1u64] {
+        for _ in 0..2u64 {
+            pass -= 1
+            sizes[pass] = band.cells.len()
+            for k in 0..sizes[pass] {
+                let i = band.cells[k].to_u64()
+                let l = i
+                let r = i
+                for _ in 0..3u64 {
+                    if solid[l-d] == 0 { l -= d; include_cell(mut band,solid,l) }
+                    if solid[r+d] == 0 { r += d; include_cell(mut band,solid,r) }
+                }
+            }
+        }
+    }
+    sizes
+}
+
+// A cut cell's volume can lie outside the pressure domain. Assign that
+// tail to its strongest adjacent liquid sample using tensor [1 2 1]
+// weights. Split ties so the grid scan cannot select a preferred side.
+@overflow(wrap)
+priv fn body_volume(c: [f32],labels: [u32],wet: [u8],solid: [u8],g: Grid,i: u64,id: u32) -> f32 {
+    if c[i] == 0.0 { return 0.0 }
+    if wet[i] != 0 { return if labels[i] == id { c[i] } else { 0.0f32 } }
+    let best = 0.0f32
+    let matches = 0.0f32
+    let total = 0.0f32
+    for z in [i-g.slab,i,i+g.slab] {
+        for y in [i-g.nx,i,i+g.nx] {
+            for x in [i-1,i,i+1] {
+                let j = x+y+z-i-i
+                if wet[j] == 0 || solid[j] != 0 { continue }
+                if (solid[x]|solid[y]|solid[z]|solid[x+y-i]|solid[y+z-i]|solid[z+x-i]) != 0 { continue }
+                let w = c[j]
+                if x == i { w *= 2.0 }
+                if y == i { w *= 2.0 }
+                if z == i { w *= 2.0 }
+                if w > best { best = w; matches = 0.0; total = 0.0 }
+                if w == best {
+                    total += 1.0
+                    if labels[j] == id { matches += 1.0 }
+                }
+            }
+        }
+    }
+    if total > 0.0 { c[i]*(matches/total) } else { 0.0f32 }
+}
+
+priv fn local_surface(mut surf: SurfacePressure,labels: [u32],wet: [u8],solid: [u8],g: Grid,id: u32) {
+    let strides = [1u64,g.nx,g.slab]
+    let body = surf.band.bodies[id.to_u64()-1]
+    let first = body.head
+    let next = first
+    surf.band.cells.clear()
+    while next != 0 {
+        let k = next.to_u64()-1
+        include_cell(mut surf.band,solid,surf.rows[k].cell.to_u64())
+        next = surf.vertices[k].component
+    }
+    let sizes = band_support(mut surf.band,solid,g)
+    for slot in surf.band.cells {
+        let i = slot.to_u64()
+        let value = body_volume(surf.color,labels,wet,solid,g,i,id)
+        surf.band.field[i] = value+(1.0-body.blend)*(surf.color[i]-value)
+    }
+    for axis in 0..3u64 {
+        let d = strides[axis]
+        for slot in surf.band.cells[..sizes[2*axis]] {
+            let i = slot.to_u64()
+            surf.scratch[i] = binomial_at(surf.band.field,solid,i,d)
+        }
+        for slot in surf.band.cells[..sizes[2*axis+1]] {
+            let i = slot.to_u64()
+            surf.band.field[i] = binomial_at(surf.scratch,solid,i,d)
+        }
+    }
+    next = first
+    while next != 0 {
+        let k = next.to_u64()-1
+        let i = surf.rows[k].cell.to_u64()
+        next = surf.vertices[k].component
+        surf.vertices[k] = surface_curvature(surf.band.field,solid,i,strides)
+    }
+    for slot in surf.band.cells { surf.band.seen[slot.to_u64()] = 0u8 }
+}
+
+// The pressure map and vertex component fields are empty before linking.
+// Use them as temporary body labels and singly linked row lists.
+priv fn sample_surfaces(mut surf: SurfacePressure,mut labels: [u32],wet: [u8],solid: [u8],g: Grid) {
+    let close = close_bodies(mut surf.band,mut labels,surf.rows,wet,solid,g)
+    surf.vertices.clear()
+    surf.vertices.reserve(surf.rows.len())
+    if close {
+        if surf.band.field.len() != g.size {
+            surf.band.field = Vec.filled<f32>(g.size,0.0)
+            surf.band.seen = Vec.filled<u8>(g.size,0)
+        }
+        if surf.scratch.len() != g.size { surf.scratch = Vec.filled<f32>(g.size,0.0) }
+        for k in 0..surf.rows.len() {
+            let id = labels[surf.rows[k].cell.to_u64()].to_u64()
+            let next = 0u32
+            if id != 0 && surf.band.bodies[id-1].blend > 0.0 {
+                next = surf.band.bodies[id-1].head
+                surf.band.bodies[id-1].head = (k+1).to_u32()
+            }
+            surf.vertices.push(CurvatureSample { n:[0.0,0.0,0.0],value:0.0,component:next })
+        }
+        for k in 0..surf.band.bodies.len() {
+            if surf.band.bodies[k].blend > 0.0 { local_surface(mut surf,labels,wet,solid,g,(k+1).to_u32()) }
+        }
+    }
+    // Retain the usual field for the wider confidence comparisons.
+    smooth_surface(mut surf,solid,g)
+    let strides = [1u64,g.nx,g.slab]
+    for k in 0..surf.rows.len() {
+        let i = surf.rows[k].cell.to_u64()
+        let id = labels[i].to_u64()
+        if id != 0 && surf.band.bodies[id-1].blend > 0.0 { continue }
+        let v = surface_curvature(surf.color,solid,i,strides)
+        if close { surf.vertices[k] = v }
+        else { surf.vertices.push(v) }
+    }
+    if !surf.band.bodies.is_empty() { std.slice.fill(mut labels,0u32) }
+}

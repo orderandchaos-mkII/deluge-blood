@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.2 (2026-12-28)
+
+This patch reduces local currents in sustained waves and improves pressure estimates on fine curved surfaces. Public Blood entry points, file formats and the host ABI are unchanged. Rebuild cached simulations before continuing a shot across versions.
+
+- Keep pressure in well-supported interior cells that temporarily lack marker centres. When `ghost_surface` is enabled, apply a bounded correction to marker positions under a pressure gradient.
+- Estimate curvature at wider scales where a connected patch supports it. Separate the local volume fields of nearby liquid bodies to reduce pressure errors across air gaps.
+- Track waves for up to 100 periods. Test fixed-size cavities, pairs of cylinders, and sensitivity to marker placement, amplitude, channel width and step size. The [study](docs/STABILITY.md) includes remaining errors and reproduction steps. [Compare the charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) or [download the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip).
+- Expand the Blood model checks for prescribed boundary speeds and moving solids. Check insertion order, reverse indices, clears, pose swaps and preservation of stationary obstacles.
+
 ## v1.1.1 (2026-12-28)
 
 This patch fixes pressure and motion at liquid surfaces. Public Blood entry points, checkpoint and frame formats, and the host ABI are unchanged. Rebuild simulation caches before continuing a shot with the updated solver.

@@ -99,20 +99,21 @@ pub fn Particle.SoA.max_speed(s: Particle.SoA) -> f32 {
 }
 
 /// Zero-allocation in-place advection directly across native SoA column slices.
-priv fn soa_gather(mut pts: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) {
+priv fn soa_gather(mut pts: Particle.SoA, v: [f32], old: [f32], walls: [u8], defect: [f32], g: Grid, cfg: Options, dt: f32) {
+    let balance = if cfg.ghost_surface { defect } else { defect[..0] }
     if cfg.advection is .Midpoint {
         transport_midpoint_soa(mut pts.x, mut pts.y, mut pts.z, mut pts.vx, mut pts.vy, mut pts.vz,
-                               v, old, walls, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
+                               v, old, walls, balance, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
                                cfg.residual_advection, cfg.floor_drag, cfg.restitution)
     } else {
         transport_soa(mut pts.x, mut pts.y, mut pts.z, mut pts.vx, mut pts.vy, mut pts.vz,
-                      v, old, walls, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
+                      v, old, walls, balance, g.nx, g.slab, 1.0 / g.h, dt, cfg.transfer.blend(),
                       cfg.residual_advection, cfg.floor_drag, cfg.restitution)
     }
 }
 
 /// Parallel chunked SoA gather bit-identical to serial `soa_gather`.
-priv fn soa_gather_parallel(mut pts: Particle.SoA, v: [f32], old: [f32], walls: [u8], g: Grid, cfg: Options, dt: f32) needs { std.tasks.Tasks } {
+priv fn soa_gather_parallel(mut pts: Particle.SoA, v: [f32], old: [f32], walls: [u8], defect: [f32], g: Grid, cfg: Options, dt: f32) needs { std.tasks.Tasks } {
     let n = pts.len()
     let chunk = 4096u64
     let nchunks = (n + chunk - 1) / chunk
@@ -126,7 +127,7 @@ priv fn soa_gather_parallel(mut pts: Particle.SoA, v: [f32], old: [f32], walls: 
     let updated = std.tasks.par_map_dynamic(ranges, 1) { rng =>
         let (s, e) = rng
         let batch = soa_slice_copy(view, s, e)
-        soa_gather(mut batch, v, old, walls, g, cfg, dt)
+        soa_gather(mut batch, v, old, walls, defect, g, cfg, dt)
         batch
     }
     for c in 0..nchunks {

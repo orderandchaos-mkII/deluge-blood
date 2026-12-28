@@ -1,0 +1,71 @@
+// Parallel liquid cylinders have independent pressure jumps sigma/R
+// and 2*sigma/R. Keep the left centre fixed relative to the lattice
+// and vary the gap. The speed is for the whole pair in units sqrt(sigma/R).
+namespace drops
+
+priv fn separated_cylinders(n: u64,gap: u64,degrees: u64,jitter: bool,check: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = R/n.to_f32()
+    // Grid.new rounds up and requires an even X count. Request the
+    // interior of the last cell to avoid rounding up an extra time.
+    let cells = 3*n+gap+gap%2+48
+    let width = cells.to_f32()*h
+    let g = deluge.Grid.new(width-0.25*h,width-0.25*h,4.0*h,h)
+    assert g.nx == cells+4 && g.ny == g.nx && g.nz == 8
+    let opt = deluge.Options {
+        gravity:0.0,transfer:.Apic,advection:.Midpoint,preconditioner:.Multigrid,
+        ghost_surface:true,surface_tension:SIGMA,max_iterations:240,
+        relative_tolerance:1.0e-6,absolute_tolerance:1.0e-9
+    }
+    if jitter { opt.seeding = .Stratified { seed:70213,jitter:0.76 } }
+    let s = deluge.Solver.new(g,0,opt)
+    let (sin,cos) = std.f32.sin_cos(degrees.to_f32()*std.f32.PI/180.0)
+    let u = 24.0*h+R
+    let left = -0.5*width+u
+    let separation = gap.to_f32()*h+1.5*R
+    let right = left+separation*cos
+    let top = u+separation*sin
+    // Leave at least 23 free cells on every side at every angle.
+    let margin = 23.0*h+0.5*R
+    assert right+margin < 0.5*width && top+margin < width
+    s.seed { x,y,_ =>
+        let a = x-left
+        let b = x-right
+        let d = y-u
+        let e = y-top
+        if a*a+d*d < R*R || b*b+e*e < 0.25*R*R { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    let dt = 0.2*safe_step(s)
+    s.step(dt)
+    let target = 0.5*scaled_jump(h,dt)
+    let count = [0u64;2]
+    let mean = [0.0f64;2]
+    let square = [0.0f64;2]
+    let peak = [0.0f64;2]
+    for slot in s.pressure_cells() {
+        let i = slot.to_u64()
+        let (x,y,_) = g.center(i)
+        let along = (x-left)*cos+(y-u)*sin
+        let id = if along < R+0.5*gap.to_f32()*h { 0u64 } else { 1u64 }
+        let ratio = s.pressure[i].to_f64()/(target*(1.0+id.to_f64()))
+        assert std.f64.is_finite(ratio)
+        count[id] += 1
+        mean[id] += ratio
+        square[id] += (ratio-1.0)*(ratio-1.0)
+        peak[id] = std.num.max(peak[id],std.f64.abs(ratio-1.0))
+    }
+    let (_,speed) = speed_ratios(s)
+    for i in 0..2u64 {
+        assert count[i] > 0
+        let pop = count[i].to_f64()
+        let m = mean[i]/pop
+        let rms = std.f64.sqrt(square[i]/pop)
+        if check {
+            assert std.f64.abs(m-1.0) < 0.015 && rms < 0.025 && peak[i] < 0.05
+            assert speed < 0.001
+        } else {
+            let tube = if i == 0 { "large" } else { "small" }
+            let amount = if jitter { 0.76f32 } else { 0.0f32 }
+            std.sys.Stdio.write_out("$n,$gap,$degrees,$amount,$tube,${count[i]},$m,$rms,${peak[i]},$speed,${s.stats.final_rms}\n")?
+        }
+    }
+}

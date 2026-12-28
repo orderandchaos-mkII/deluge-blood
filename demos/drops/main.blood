@@ -17,16 +17,22 @@ priv struct Shape {
     tube: bool = false
     cavity: bool = false
     offsets: bool = false
+    fixed: bool = false
 }
 
 // Four placements at every radius. Change the offset and the sampling
 // independently. Allow ten cells of air around the nominal sphere.
 priv fn make_shape(n: u64, placement: u64, shape: Shape, stretch: f32, tight: bool) -> (deluge.Solver,u64) {
     let h = R/n.to_f32()
-    let width = (2*n+20).to_f32()*h
-    // A cylinder spans four cells between neutral contact planes.
-    let depth = if shape.tube { 4.0*h } else { width }
+    // The original cylinders have four layers and ten cells of clearance.
+    // The fixed-domain study keeps both lengths constant in metres.
+    let width = if shape.fixed { 2.5f32*R } else { (2*n+20).to_f32()*h }
+    let depth = if shape.fixed { 0.125f32*R } else if shape.tube { 4.0*h } else { width }
     let g = deluge.Grid.new(width,width,depth,h)
+    if shape.fixed {
+        assert shape.tube && shape.cavity && !shape.offsets
+        assert g.nx == 5*n/2+4 && g.ny == g.nx && g.nz == n/8+4
+    }
     let opt = deluge.Options {
         gravity:0.0, transfer:.Apic, advection:.Midpoint, preconditioner:.Multigrid,
         ghost_surface:true, surface_tension:SIGMA, max_iterations:if shape.cavity { 240u64 } else { 160u64 },
@@ -34,10 +40,11 @@ priv fn make_shape(n: u64, placement: u64, shape: Shape, stretch: f32, tight: bo
         absolute_tolerance:if tight { 1.0e-9f32 } else { 1.0e-8f32 }
     }
     if placement >= 2 {
-        opt.seeding = if shape.offsets { .Stratified { seed:16987,jitter:0.84 } }
+        opt.seeding = if shape.fixed { .Stratified { seed:64391,jitter:0.72 } }
+                      else if shape.offsets { .Stratified { seed:16987,jitter:0.84 } }
                       else { .Stratified { seed:42,jitter:0.72 } }
     }
-    let capacity = if shape.cavity || shape.tube { 8*g.size } else { 40*n*n*n }
+    let capacity = if shape.fixed { 5*g.size } else if shape.cavity || shape.tube { 8*g.size } else { 40*n*n*n }
     let s = deluge.Solver.new(g,capacity,opt)
     let delta = if placement%2 == 0 { 0.0f32 } else { h }
     let x0 = 0.37*delta
@@ -50,6 +57,10 @@ priv fn make_shape(n: u64, placement: u64, shape: Shape, stretch: f32, tight: bo
         x0 = -0.285*shift
         y0 = 0.5*width+0.425*shift
         z0 = 0.5*depth+0.32*shift
+    }
+    if shape.fixed && placement%2 == 1 {
+        x0 = R/37.0
+        y0 = 0.5*width+R/23.0
     }
     // Scale the polar axis by S and the equatorial axes by 1/sqrt(S).
     s.seed { x,y,z =>
@@ -170,18 +181,19 @@ priv fn jump(n: u64, placement: u64, check: bool) needs { std.sys.Stdio } fails 
 }
 
 @derive(Copy)
-priv enum Study { Standard, Offsets, Fine, Verify }
+priv enum Study { Standard, Offsets, Fine, Width, Verify }
 
 priv fn shapes(n: u64, study: Study) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let offsets = study is .Offsets || study is .Fine
+    let fixed = study is .Width
     for tube in [false,true] {
         // The thin cylinder permits finer grids at modest memory cost.
-        if offsets && !tube && n > 20 { continue }
+        if !tube && (fixed || (offsets && n > 20)) { continue }
         let kind = if tube { "cylinder" } else { "sphere" }
         for cavity in [false,true] {
-            if study is .Fine && !cavity { continue }
+            if !cavity && (fixed || study is .Fine) { continue }
             for placement in 0..4u64 {
-                let v = measure_jump(n,placement,Shape { tube,cavity,offsets })
+                let v = measure_jump(n,placement,Shape { tube,cavity,offsets,fixed })
                 if study is .Verify {
                     assert v.isolated == 0 && std.f64.abs(v.mean-1.0) < 0.01
                     assert v.local_rms < 0.03 && v.worst < 0.09 && v.peak < 0.0015
@@ -299,25 +311,58 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.
         // small mean curvature in cell units. This resolution exercises
         // the long kernel on both regular and stratified markers.
         for placement in 0..4u64 {
-            let v = measure_jump(128,placement,Shape { tube:true,cavity:true,offsets:true })
-            assert v.isolated == 0 && std.f64.abs(v.mean-1.0) < 0.02
-            assert v.local_rms < 0.03 && v.worst < 0.07 && v.peak < 0.00005
+            for n in [96u64,128,192] {
+                let v = measure_jump(n,placement,Shape { tube:true,cavity:true,offsets:n != 96,fixed:n == 96 })
+                assert v.isolated == 0 && std.f64.abs(v.mean-1.0) < 0.005
+                assert v.local_rms < 0.008 && v.worst < 0.02 && v.peak < 0.00005
+            }
+        }
+        // A wide indicator can leak pressure between nearby surfaces.
+        for gap in [2u64,4] {
+            for angle in [0u64,45] {
+                for jitter in [false,true] { separated_cylinders(64,gap,angle,jitter,true)? }
+            }
         }
         rest(8,3,true)?
         oscillate(8,true)?
-        std.sys.Stdio.write_out("Passed 24 drop, 48 shape and four fine cavity trials, one sustained rest and one oscillation.\n")?
+        std.sys.Stdio.write_out("Passed 24 drop, 48 shape, 12 cavity and eight gap trials, one sustained rest and one oscillation.\n")?
         return
     }
     if what == "jump" {
         std.sys.Stdio.write_out("radius_cells,placement,centre_ratio,mean_cell_ratio,max_cell_error,rms_speed,peak_speed,residual,marker_cells,pressure_cells\n")?
-    } else if what == "shapes" || what == "offsets" || what == "fine" {
+    } else if what == "shapes" || what == "offsets" || what == "fine" || what == "width" {
         std.sys.Stdio.write_out("radius_cells,shape,cavity,placement,pressure_cells,isolated,mean_cell_ratio,rms_cell_error,max_cell_error,rms_speed,peak_speed,residual\n")?
+    } else if what == "pair" {
+        std.sys.Stdio.write_out("radius_cells,gap_cells,degrees,jitter,cylinder,pressure_cells,mean_cell_ratio,rms_cell_error,max_cell_error,pair_peak_speed,residual\n")?
     } else if what == "rest" {
         std.sys.Stdio.write_out("radius_cells,placement,steps,mean_centre_ratio,max_centre_error,max_rms_speed,peak_speed\n")?
     } else if what == "oscillate" {
         std.sys.Stdio.write_out("radius_cells,markers,steps,initial_moment,first,second,third,period_ratio,negative_peak,return_peak\n")?
     } else { fail std.Malformed { at:0 } }
     let ran = false
+    if what == "pair" {
+        for n in [32u64,64,96] {
+            if args.len() == 2 && n != only { continue }
+            for gap in [2u64,3,4,6,8,10,12,16,20,24,32,48] {
+                for angle in [0u64,15,30,45,60,75,90] {
+                    if angle != 0 && gap > 4 && gap != 8 { continue }
+                    for jitter in [false,true] { separated_cylinders(n,gap,angle,jitter,false)? }
+                }
+            }
+            ran = true
+        }
+        if !ran { fail std.Malformed { at:1 } }
+        return
+    }
+    if what == "width" {
+        for n in [16u64,24,32,48,64,96,128,160,192,256] {
+            if args.len() == 2 && n != only { continue }
+            shapes(n,.Width)?
+            ran = true
+        }
+        if !ran { fail std.Malformed { at:1 } }
+        return
+    }
     if what == "offsets" || what == "fine" {
         for n in [7u64,10,14,18,20,28,32,40,64,80,96,128,160,192,224,256,320,384] {
             // Test the filter on finely resolved bends. Limit the

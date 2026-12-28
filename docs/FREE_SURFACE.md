@@ -2,6 +2,8 @@
 
 **Deluge v1.1.1** · [Download the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Measurements.zip) · [Compare the splash renders](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Comparison.html)
 
+The [v1.1.2 follow-up](STABILITY.md) extends these tests to 100 periods, fixed-size cavities and pairs of neighbouring cylinders. The results below describe v1.1.1.
+
 In the [v1.1.0 audit](AUDIT.md), a standing wave got its period right to 0.14% while the fastest marker moved at **3.13 times** the reference speed. A cylindrical cavity missed the expected mean pressure by only 0.033%, yet one cell missed by **18.09%**. Those two runs motivated this change to Deluge's Blood solver.
 
 With the same settings, the new peak speed is **1.12 times** the reference and the worst error in that cavity is **2.50%**. The cavity's mean error rose to 0.249%. These examples show why the tests check whole trajectories and individual pressure cells alongside averages.
