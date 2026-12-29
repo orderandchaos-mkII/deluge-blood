@@ -1,0 +1,47 @@
+namespace deluge
+
+// This probe uses completely filled cells. Solver.seed visits their
+// x and y strata in the same order in the lower and upper halves.
+pub fn Solver.pair_horizontal_offsets(mut s: Solver) {
+    let g = s.grid
+    let count = s.particles.len()
+    assert s.tick == 0 && count%8 == 0
+    for m in 0..count/8 {
+        let start = 8*m
+        let cell = g.cell(s.particles.x[start],s.particles.y[start],s.particles.z[start])
+        let (x,y,z) = g.center(cell)
+        for j in 0..4u64 {
+            let lo = start+j
+            let hi = lo+4
+            let a = x+((j%2).to_f32()-0.5)*g.h*0.5
+            let b = y+((j/2).to_f32()-0.5)*g.h*0.5
+            let dx = s.particles.x[lo]-a
+            let dy = s.particles.y[lo]-b
+            assert std.f32.abs(dx) < 0.177*g.h && std.f32.abs(dy) < 0.177*g.h
+            assert s.particles.z[lo] < z && s.particles.z[hi] > z
+            s.particles.x[hi] = a-dx
+            s.particles.y[hi] = b-dy
+            assert g.cell(s.particles.x[hi],s.particles.y[hi],s.particles.z[hi]) == cell
+        }
+    }
+}
+
+test "paired static markers retain vertical sampling and cancel horizontal offsets within each stratum" {
+    let g = Grid.new(0.5,1.0,1.0,0.125)
+    let s = Solver.new(g,1024,Options { seeding:.Stratified { seed:9571,jitter:0.72 } })
+    s.seed { _,_,z => if z < 0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    let before = s.particles.clone_all()
+    s.pair_horizontal_offsets()
+    assert s.particles.len() == 1024 && s.speed() == 0.0
+    for i in 0..s.particles.len() {
+        assert s.particles.z[i] == before.z[i]
+        if i%8 >= 4 { continue }
+        assert s.particles.x[i] == before.x[i] && s.particles.y[i] == before.y[i]
+        let c = g.cell(before.x[i],before.y[i],before.z[i])
+        let (x,y,_) = g.center(c)
+        let ax = x+((i%2).to_f32()-0.5)*g.h*0.5
+        let ay = y+(((i/2)%2).to_f32()-0.5)*g.h*0.5
+        assert std.f32.abs(s.particles.x[i]+s.particles.x[i+4]-2.0*ax) < 1.0e-6
+        assert std.f32.abs(s.particles.y[i]+s.particles.y[i+4]-2.0*ay) < 1.0e-6
+    }
+}

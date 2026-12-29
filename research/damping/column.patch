@@ -1,0 +1,80 @@
+--- a/fluid/capillary.blood
++++ b/fluid/capillary.blood
+@@ -14,4 +14,5 @@
+
+ priv struct SurfacePressure {
++    study: ColumnStudy = ColumnStudy {}
+     rows: Vec<SurfaceRow> = []
+     heights: HeightWorkspace = HeightWorkspace {}
+@@ -443,5 +444,5 @@
+         let carry = s.config.transfer.blend()*(1.0-s.config.flip_filter)
+         resolve_heights(mut s.surface_pressure,mut s.pcg.map,s.solid,s.occupied,g,mut s.stencil,
+-                        s.config.transfer.is_affine(),carry)
++                        s.config.transfer.is_affine(),carry,s.particles)
+     }
+     if scale <= 0.0 || s.surface_pressure.rows.is_empty() { return }
+--- a/fluid/height.blood
++++ b/fluid/height.blood
+@@ -155,5 +155,5 @@
+ // Each surface row has at most one resolved normal. Corners with two
+ // valid normals use the original local reconstruction on every face.
+-priv fn resolve_heights(mut surf: SurfacePressure,mut ids: [u32],solid: [u8],wet: [u8],g: Grid,mut stencil: [f32],affine: bool,carry: f32) {
++priv fn resolve_heights(mut surf: SurfacePressure,mut ids: [u32],solid: [u8],wet: [u8],g: Grid,mut stencil: [f32],affine: bool,carry: f32,particles: Particle.SoA) {
+     for r in 0..surf.heights.columns.len() {
+         ids[surf.heights.columns[r].cell.to_u64()] = (r+1).to_u32()
+@@ -162,4 +162,5 @@
+     for col in surf.heights.columns { ids[col.cell.to_u64()] = 0 }
+     filter_heights(mut surf.heights,affine,carry,g)
++    correct_columns(mut surf,solid,wet,g,affine,particles)
+     for r in 0..surf.heights.columns.len() {
+         let col = surf.heights.columns[r]
+--- a/demos/waves/main.blood
++++ b/demos/waves/main.blood
+@@ -145,4 +145,5 @@
+     while s.time < period*duration && r.crossings < 3 {
+         let dt = channel_step(s,period,intervals)
++        assert dt == (period/intervals.to_f64()).to_f32()
+         s.step(dt)
+         assert s.particles.len() == n0 && s.tick < 100000
+@@ -170,5 +171,5 @@
+                     let amount = if jitter { 0.72f32 } else { 0.0f32 }
+                     let tail = if settings.study {
+-                        ",${settings.fraction},${settings.filter},${drift.rms},${drift.min_height},${drift.max_height},$harmonic_amplitude,$lead"
++                        ",${settings.fraction},${settings.filter},${drift.rms},${drift.min_height},${drift.max_height},$harmonic_amplitude,$lead${s.depth_tail()}"
+                     } else { "" }
+                     std.sys.Stdio.write_out("$transfer,$amount,$seed,$width,$intervals,$n,$mode,$amplitude,${window.number},${s.tick},${window.trough},${window.crest},${window.peak},${local.most},${local.depth},${energy.transverse},${energy.low},${energy.high}$tail\n")?
+--- a/demos/waves/transfer.blood
++++ b/demos/waves/transfer.blood
+@@ -3,5 +3,5 @@
+ namespace waves
+
+-priv const TRANSFER_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles\n"
++priv const TRANSFER_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles,columns,resolved,clipped,peak_cut,mean_drift\n"
+
+ @derive(Copy)
+--- a/demos/waves/balance.blood
++++ b/demos/waves/balance.blood
+@@ -61,5 +61,5 @@
+     let head = std.f64.sqrt(head_square/(n*width).to_f64())
+     assert std.f64.is_finite(head)
+-    std.sys.Stdio.write_out("transfer,cells,seed,markers,steps,head_rms_cells,head_max_cells,first_speed,peak_speed,peak_step,peak_sideways,peak_rms,mean_rms,last_rms\n")?
+-    std.sys.Stdio.write_out("$method,$n,$seed,$n0,${s.tick},$head,$head_max,$first,$peak,$when,$side,$maxrms,$mean,$rms\n")?
++    std.sys.Stdio.write_out("transfer,cells,seed,markers,steps,head_rms_cells,head_max_cells,first_speed,peak_speed,peak_step,peak_sideways,peak_rms,mean_rms,last_rms,columns,resolved,clipped,peak_cut,mean_drift\n")?
++    std.sys.Stdio.write_out("$method,$n,$seed,$n0,${s.tick},$head,$head_max,$first,$peak,$when,$side,$maxrms,$mean,$rms${s.depth_tail()}\n")?
+ }
+--- a/demos/waves/modes.blood
++++ b/demos/waves/modes.blood
+@@ -66,5 +66,5 @@
+     let g = deluge.Grid.new(L,L,L,L/n.to_f32())
+     let count = n*n*n*2*quarters
+-    std.sys.Stdio.write_out("transfer,cells,depth_quarters,seed,mx,my,markers,steps,period_seconds,crossings,period_ratio,harmonic_amplitude,phase_cycles,max_speed_ratio\n")?
++    std.sys.Stdio.write_out("transfer,cells,depth_quarters,seed,mx,my,markers,steps,period_seconds,crossings,period_ratio,harmonic_amplitude,phase_cycles,max_speed_ratio,columns,resolved,clipped,peak_cut,mean_drift\n")?
+     for mode in [[0u64,1],[1,1],[2,1],[1,2]] {
+         let mx = mode[0]
+@@ -100,5 +100,5 @@
+         let ratio = if wave.crossings == 3 { wave.times[2]-wave.times[0] } else { 0.0f64 }
+         let speed = peak.to_f64()/m.fastest
+-        std.sys.Stdio.write_out("$method,$n,$quarters,$seed,$mx,$my,$count,${s.tick},$period,${wave.crossings},$ratio,$strength,$lead,$speed\n")?
++        std.sys.Stdio.write_out("$method,$n,$quarters,$seed,$mx,$my,$count,${s.tick},$period,${wave.crossings},$ratio,$strength,$lead,$speed${s.depth_tail()}\n")?
+     }
+ }

@@ -1,0 +1,92 @@
+// An isolated adaptation of Sato et al. (2018), section 3.2.2.
+// The base step uses Deluge's volume defect, not pairwise repulsion.
+namespace deluge
+
+pub struct TransportStudy {
+    priv free: Particle.SoA
+    priv zero: Vec<f32>
+    priv gradients: Vec<f32>
+    priv initial: f64
+    priv unit: f64
+    priv peak: f64 = 0.0
+    priv change: f64 = 0.0
+    priv skipped: u64 = 0
+}
+
+priv fn norm2(x: f32,y: f32,z: f32) -> f64 {
+    let a = x.to_f64()
+    let b = y.to_f64()
+    let c = z.to_f64()
+    a*a+b*b+c*c
+}
+
+pub fn TransportStudy.new(s: Solver,unit: f32) -> TransportStudy {
+    assert s.config.ghost_surface && s.config.advection is .Midpoint
+    assert s.outflows.is_empty() && s.phases.is_empty() && s.particle_weights.is_empty()
+    let p = s.particles.view_of()
+    let initial = 0.0f64
+    for i in 0..p.x.len() { initial += norm2(p.vx[i],p.vy[i],p.vz[i]) }
+    assert initial > 0.0 && unit > 0.0
+    TransportStudy { free:s.particles.clone_all(),zero:Vec.filled<f32>(s.grid.size,0.0),
+                     gradients:Vec.filled<f32>(s.particles.len()*9,0.0),initial,unit:unit.to_f64() }
+}
+
+priv fn transport_velocity(mut p: Particle.SoA,mut q: TransportStudy,h: f32) {
+    let c = q.gradients.view_of()
+    let f = q.free.view_of()
+    for i in 0..p.len() {
+        if f.vx[i] != p.vx[i] || f.vy[i] != p.vy[i] || f.vz[i] != p.vz[i] {
+            q.skipped += 1
+            continue
+        }
+        let x = (p.x[i]-f.x[i])/h
+        let y = (p.y[i]-f.y[i])/h
+        let z = (p.z[i]-f.z[i])/h
+        let r = i*9
+        let u = c[r]*x+c[r+1]*y+c[r+2]*z
+        let v = c[r+3]*x+c[r+4]*y+c[r+5]*z
+        let w = c[r+6]*x+c[r+7]*y+c[r+8]*z
+        let initial = norm2(p.vx[i],p.vy[i],p.vz[i])
+        p.vx[i] += u
+        p.vy[i] += v
+        p.vz[i] += w
+        q.change += norm2(p.vx[i],p.vy[i],p.vz[i])-initial
+        q.peak = std.num.max(q.peak,norm2(u,v,w))
+    }
+    assert std.f64.is_finite(q.change)
+}
+
+pub fn transport_step(mut s: Solver,mut q: TransportStudy,dt: f32) {
+    solve_grid(mut s,dt)
+    if s.config.flip_filter > 0.0 && s.config.transfer.blend() > 0.0 { filter_flip(mut s) }
+    affine_gradients(s.particles,s.velocity,s.air_faces,mut q.gradients,s.grid)
+    if s.config.transfer.is_affine() { std.slice.copy_from(mut s.gradients,q.gradients) }
+    q.free.copy_all_from(s.particles)
+    soa_gather(mut q.free,s.velocity,s.original,s.solid,q.zero,s.air_faces,s.grid,s.config,dt)
+    soa_gather(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.air_faces,s.grid,s.config,dt)
+    transport_velocity(mut s.particles,mut q,s.grid.h)
+}
+
+pub fn TransportStudy.tail(q: TransportStudy) -> str {
+    let peak = std.f64.sqrt(q.peak)/q.unit
+    ",${q.change/q.initial},$peak,${q.skipped}"
+}
+
+test "velocity transport applies all three rows and respects contact" {
+    let s = Solver.new(Grid.new(8.0,8.0,8.0,0.5),2,Options { ghost_surface:true,advection:.Midpoint })
+    for _ in 0..2u64 { s.add(0.25,4.0,3.5,1.0,2.0,3.0) }
+    let q = TransportStudy.new(s,1.0)
+    let c = [1.0f32,2.0,4.0,0.5,1.0,-0.5,-2.0,3.0,-1.0]
+    for i in 0..2u64 {
+        s.particles.x[i] += 0.125
+        s.particles.y[i] -= 0.25
+        s.particles.z[i] += 0.0625
+    }
+    s.particles.vx[1] = 0.0
+    for i in 0..9u64 { q.gradients[i] = c[i] }
+    transport_velocity(mut s.particles,mut q,0.5)
+    let p = s.particles.at(0)
+    assert p.vx == 0.75 && p.vy == 1.5625 && p.vz == 0.875
+    assert q.skipped == 1 && s.particles.vy[1] == 2.0
+    assert q.change == norm2(0.75,1.5625,0.875)-14.0
+}

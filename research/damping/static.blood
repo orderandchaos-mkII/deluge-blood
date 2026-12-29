@@ -1,0 +1,36 @@
+// Separate driver for the static experiment. The output comes from
+// pressure assembly on the seeded, undisturbed positions.
+namespace waves
+
+priv fn static_test(width: u64,n: u64,d: u64,paired: bool) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let h = L/n.to_f32()
+    let period = 2.0*std.f64.PI/frequency(9.81,0.0).to_f64()
+    let level = h*d.to_f32()
+    let size = width*n*d*8
+    for name in ["apic","filtered"] {
+        let settings = channel_method(name,0)?
+        for sample in 0..128u64 {
+            let seed = 125000003+104729*sample
+            let opt = channel_options(9.81,0.0,seed,name != "apic",settings)
+            let g = deluge.Grid.new(width.to_f32()*h,L,L,h)
+            let s = deluge.Solver.new(g,size,opt)
+            s.seed { _,_,z => if z < level { .Some([0.0,0.0,0.0]) } else { .None } }
+            assert s.particles.len() == size && s.speed() == 0.0
+            if paired { s.pair_horizontal_offsets() }
+            let dt = channel_step(s,period,settings.intervals)
+            s.step(dt)
+            let data = s.static_depths(d)
+            let suffix = if paired { "\t${size/2}" } else { "" }
+            std.sys.Stdio.write_out("$width\t$n\t$d\t$name\t$seed\t$data$suffix\n")?
+        }
+    }
+}
+
+pub fn static_probe(paired: bool) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let label = if paired { "\thorizontal_pairs" } else { "" }
+    std.sys.Stdio.write_out("width\tlength\tdepth\tmethod\tseed\tcolumns\tresolved\tclipped\tlocal_bias\tnew_bias\tlocal_ms\tdeposit_ms\tretained_ms\tcross\tnew_ms\tmax_residual$label\n")?
+    for d in [8u64,16,24] { static_test(4,32,d,paired)? }
+    static_test(6,48,24,paired)?
+    static_test(16,16,8,paired)?
+    static_test(32,32,16,paired)?
+}

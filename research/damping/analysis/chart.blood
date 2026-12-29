@@ -1,0 +1,176 @@
+// The plot uses only the compact tables, so it can be regenerated without
+// the multi-hour simulation run. Lines guide the eye between tested cases.
+namespace damping
+
+priv const INK: str = "#192f3b"
+priv const GRAY: str = "#49616a"
+priv const TEAL: str = "#006970"
+priv const RED: str = "#b3482a"
+priv const PURPLE: str = "#66478b"
+
+priv fn sv(x: f64) -> str { fixed(x,2) }
+priv fn label(x: f64,y: f64,size: u64,colour: str,weight: u64,anchor: str,text: str) -> str {
+    "<text x='${sv(x)}' y='${sv(y)}' font-size='$size' font-weight='$weight' fill='$colour' text-anchor='$anchor'>$text</text>\n"
+}
+
+priv fn dot(x: f64,y: f64,col: str,square: bool) -> str {
+    let pos = "translate(${sv(x)} ${sv(y)})"
+    let shape = if square { "<rect x='-5.7' y='-5.7' width='11.4' height='11.4' rx='0.9'/>" } else { "<circle r='6.4'/>" }
+    "<g transform='$pos' fill='$col' stroke='#fff' stroke-width='1.5'>$shape</g>"
+}
+
+priv fn legend(x: f64,y: f64,col: str,square: bool,desc: str) -> str {
+    let dash = if square { "stroke-dasharray='8 5'" } else { "" }
+    let line = "<path d='M${sv(x-18.0)} ${sv(y)} h36' fill='none' stroke-width='3' stroke='$col' $dash/>"
+    "$line${dot(x,y,col,square)}${label(x+27.0,y+6.0,18,INK,580,"start",desc)}"
+}
+
+@derive(Copy)
+priv struct Scale {
+    left: f64
+    right: f64
+    top: f64
+    bottom: f64
+    low: f64
+    high: f64
+}
+
+priv fn ycoord(r: Scale,v: f64) -> f64 {
+    assert r.low <= v && v <= r.high
+    r.bottom-(v-r.low)*(r.bottom-r.top)/(r.high-r.low)
+}
+
+priv fn guides(r: Scale) -> str {
+    let out = ""
+    let tick = r.low
+    while tick <= r.high {
+        let y = ycoord(r,tick)
+        let colour = if tick == 0.0 { "#7a8d94" } else { "#d8e1df" }
+        out.push("<path d='M${sv(r.left)} ${sv(y)} H${sv(r.right)}' stroke='$colour' stroke-width='1.4'/>")
+        out.push(label(r.left-13.0,y+5.5,17,GRAY,460,"end",fixed(tick,0)))
+        tick += 5.0
+    }
+    out
+}
+
+priv fn xpos(r: Scale,x: f64,scan: bool) -> f64 {
+    let fraction = if scan { (x-40.0)/40.0 } else { (x-1.0)/39.0 }
+    r.left+14.0+fraction*(r.right-r.left-28.0)
+}
+
+priv fn series(data: [End],r: Scale,scan: bool,second: bool,col: str) -> str {
+    let sizes = [40u64,48,50,52,60,72,80]
+    let periods = [1u64,10,20,30,40]
+    let count = if scan { 7u64 } else { 5u64 }
+    let path = ""
+    let points = ""
+    let labels = ""
+    let delta = if !scan { 0.0f64 } else if second { 5.0f64 } else { -5.0f64 }
+    for i in 0..count {
+        let cells = if scan { sizes[i] } else if second { 72u64 } else { 48u64 }
+        let n = if !scan { 0u64 } else if second { 48u64 } else { 32u64 }
+        let key = if scan { "h40" } else { "h${periods[i]}" }
+        let q = sample(data,Select { n,cells },key)
+        let pos = if scan { sizes[i] } else { periods[i] }
+        let x = xpos(r,pos.to_f64(),scan)
+        if !second {
+            let caption = if scan { fixed(pos.to_f64()/100.0,2) } else { "$pos" }
+            labels.push(label(x,r.bottom+25.0,17,GRAY,480,"middle",caption))
+        }
+        if q.n == 0 { continue }
+        let y = ycoord(r,q.mid)
+        let a = sv(x+delta)
+        let b = sv(y)
+        if path == "" { path.push("M$a $b") } else { path.push(" L$a $b") }
+        let lo = sv(ycoord(r,q.lo))
+        let hi = sv(ycoord(r,q.hi))
+        let tooltip = if scan { "${fixed(pos.to_f64()/100.0,2)} cells at $n-cell resolution" } else { "Period $pos, ${fixed(cells.to_f64()/100.0,2)} cells" }
+        points.push("<g><title>$tooltip, median ${sv(q.mid)} points, range ${sv(q.lo)} to ${sv(q.hi)}</title>")
+        if scan {
+            points.push("<path d='M$a $lo V$hi m-3.7 0 h7.4 M$a $lo m-3.7 0 h7.4' stroke='$col' stroke-width='1.8' fill='none'/>")
+        }
+        points.push(dot(x+delta,y,col,second))
+        points.push("</g>")
+    }
+    let dash = if second { "stroke-dasharray='8 5'" } else { "" }
+    "$labels<path d='$path' stroke='$col' stroke-width='3.4' stroke-linejoin='round' $dash fill='none'/>$points\n"
+}
+
+priv fn partition(data: [End],q: Select) -> str {
+    let out = ""
+    let origin = 1015.0f64
+    let names = ["mode","direct","history"]
+    let labels = ["Observed","One step, summed","History"]
+    let values = [0.0f64;3]
+    let width = 0.35f64
+    for j in 0..3u64 {
+        values[j] = sample(data,q,names[j]).mid
+        width = std.num.max(width,absolute(values[j]))
+    }
+    let grid = sv(origin)
+    for j in 0..3u64 {
+        let y = 636.0+62.0*j.to_f64()
+        let v = values[j]
+        let length = 166.0*absolute(v)/width
+        let x = if v >= 0.0 { origin } else { origin-length }
+        let col = if j == 0 { INK } else if j == 1 { TEAL } else { RED }
+        out.push(label(640.0,y+6.0,18,INK,520,"start",labels[j]))
+        out.push("<rect x='${sv(x)}' y='${sv(y-10.0)}' width='${sv(length)}' height='20' rx='2' fill='$col'/>")
+        out.push(label(1158.0,y+7.0,20,col,650,"end",fixed(v,3)))
+    }
+    out.push("<path d='M$grid 602 V792' stroke='#7a8d94' stroke-width='1.6'/>")
+    out.push(label(origin,591.0,16,GRAY,500,"middle","0"))
+    out
+}
+
+priv fn chart(data: [End]) -> str {
+    let q = Select { cells:48 }
+    let small = sample(data,q,"h40")
+    let large = sample(data,Select { cells:72 },"h40")
+    let out = "<svg width='1200' height='900' viewBox='0 0 1200 900' xmlns='http://www.w3.org/2000/svg' role='img' aria-labelledby='title desc'>\n"
+    out.push("<title id='title'>The effect of changing the marker position correction</title>")
+    out.push("<desc id='desc'>At 40 periods the median current minus prior amplitude is ${sv(small.mid)} percentage points for a prescribed displacement of 0.48 cells and ${sv(large.mid)} points for 0.72 cells. The lower panels show the trajectory of the gap and the immediate versus cumulative changes in the squared mode.</desc>\n")
+    out.push("<rect width='1200' height='900' fill='#fbfcfa' rx='10'/><g font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>\n")
+    out.push(label(40.0,51.0,32,INK,700,"start","How the position rule changes wave amplitude"))
+    out.push(label(40.0,84.0,19,GRAY,480,"start","First harmonic, current minus prior. The change is measured in percentage points of the initial target."))
+    out.push("<path d='M40 110 H1160 M40 475 H1160 M605 501 V821 M40 842 H1160' stroke='#c6d5d5' stroke-width='1.6'/>")
+    out.push(label(40.0,148.0,23,INK,680,"start","After 40 periods"))
+    out.push(label(257.0,148.0,17,GRAY,470,"start","Median and full range across six pairs per grid"))
+    out.push(legend(884.0,142.0,TEAL,false,"32 cells"))
+    out.push(legend(1044.0,142.0,RED,true,"48 cells"))
+    let low = -20.0f64
+    let high = 0.0f64
+    for a in data {
+        if !(a.group is .Scan) || !(a.path is .Previous) || !(a.arm is .Base) { continue }
+        let j = partner(data,a,.Current,.Base,a.cells)
+        for i in 0..5u64 {
+            let v = data[j].curve[i]-a.curve[i]
+            assert std.f64.is_finite(v) && absolute(v) < 200.0
+            if i == 4 || a.cells == 48 || a.cells == 72 {
+                while v < low { low -= 5.0 }
+                while v > high { high += 5.0 }
+            }
+        }
+    }
+    let r = Scale { left:99.0,right:1143.0,top:188.0,bottom:388.0,low,high }
+    out.push(guides(r))
+    out.push(series(data,r,true,false,TEAL))
+    out.push(series(data,r,true,true,RED))
+    out.push(label(621.0,449.0,18,GRAY,560,"middle","Prescribed displacement A/h  ·  grid cells"))
+    let t = Scale { left:83.0,right:553.0,top:610.0,bottom:766.0,low,high }
+    out.push(label(40.0,520.0,23,INK,680,"start","How the gap develops"))
+    out.push(label(40.0,550.0,17,GRAY,480,"start","Median amplitude change across 12 pairs per height"))
+    out.push(legend(103.0,581.0,INK,false,"0.48 cells"))
+    out.push(legend(291.0,581.0,PURPLE,true,"0.72 cells"))
+    out.push(guides(t))
+    out.push(series(data,t,false,false,INK))
+    out.push(series(data,t,false,true,PURPLE))
+    out.push(label(318.0,822.0,18,GRAY,560,"middle","Linear periods"))
+    out.push(label(640.0,520.0,23,INK,680,"start","What accumulates at 0.48 cells?"))
+    out.push(label(640.0,550.0,17,GRAY,480,"start","Median change in J = H² + V² after 40 periods"))
+    out.push(partition(data,q))
+    out.push(label(640.0,819.0,16,GRAY,460,"start","The parts add within each pair, before taking medians."))
+    out.push(label(40.0,877.0,17,GRAY,490,"start","Standing gravity waves   /   3 jitter seeds   /   APIC and fully filtered FLIP   /   192 intervals per period"))
+    out.push("</g></svg>\n")
+    out
+}

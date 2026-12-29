@@ -1,0 +1,228 @@
+// Experimental free-surface height correction. Horizontal graph over
+// a flat tank floor only, equal volumes, no internal obstacles.
+namespace deluge
+
+priv struct ColumnStudy {
+    depth: Vec<f64> = []
+    deposited: Vec<f64> = []
+    r: Vec<f64> = []
+    scratch: Vec<f64> = []
+    columns: u64 = 0
+    resolved: u64 = 0
+    clipped: u64 = 0
+    maximum: f64 = 0.0
+    drift: f64 = 0.0
+}
+
+priv fn init_columns(mut q: ColumnStudy,count: u64) {
+    if q.depth.len() != count {
+        q.depth = Vec.filled<f64>(count,0.0)
+        q.deposited = Vec.filled<f64>(count,0.0)
+        q.r = Vec.filled<f64>(count,0.0)
+        q.scratch = Vec.filled<f64>(count,0.0)
+    } else {
+        std.slice.fill(mut q.depth,0.0)
+        std.slice.fill(mut q.deposited,0.0)
+    }
+}
+
+@inline
+priv fn quadratic_hats(t: f64) -> [f64;3] {
+    let l = 0.5*(1.0-t)*(1.0-t)
+    let r = 0.5*t*t
+    [l,1.0-l-r,r]
+}
+
+@inline
+priv fn horizontal_support(position: f64,n: u64) -> ([u64;3],[f64;3]) {
+    let high = (n-2).to_f64()
+    assert position >= 2.0-1.0e-5 && position <= high+1.0e-5
+    let x = std.num.max(2.0,std.num.min(high-1.0e-10,position))
+    let i = x.to_u64()
+    let index = [std.num.max(i-1,2u64),i,std.num.min(i+1,n-3)]
+    (index,quadratic_hats(x-i.to_f64()))
+}
+
+// Deposit into a 2D height field, in cell units. The indices of the
+// two exterior samples are reflected onto the nearest interior centre.
+priv fn deposit_depth(mut b: [f64],p: Particle.SoA,g: Grid) {
+    let inv = 1.0/g.h.to_f64()
+    let half = 0.5*g.nx.to_f64()
+    let v = p.view_of()
+    for k in 0..p.len() {
+        let (x,wx) = horizontal_support(v.x[k].to_f64()*inv+half,g.nx)
+        let (y,wy) = horizontal_support(v.y[k].to_f64()*inv+2.0,g.ny)
+        for j in 0..3u64 {
+            let volume = 0.125*wy[j]
+            let row = g.nx*y[j]
+            for i in 0..3u64 { b[row+x[i]] += volume*wx[i] }
+        }
+    }
+}
+
+@inline
+priv fn smoothed(b: [f64],g: Grid,i: u64,x: u64,y: u64) -> f64 {
+    let west = if x == 2 { i } else { i-1 }
+    let east = if x == g.nx-3 { i } else { i+1 }
+    let south = if y == 2 { i } else { i-g.nx }
+    let north = if y == g.ny-3 { i } else { i+g.nx }
+    0.5*b[i]+0.125*(b[west]+b[east]+b[south]+b[north])
+}
+
+priv fn smooth_column_plane(b: [f64],mut out: [f64],g: Grid) {
+    for y in 2..g.ny-2 {
+        for x in 2..g.nx-2 {
+            let i = g.nx*y+x
+            out[i] = smoothed(b,g,i,x,y)
+        }
+    }
+}
+
+// Apply S^16 to the difference, retaining the short waves of the
+// usual height reconstruction. The extra 1 corrects the B2 moment.
+priv fn low_modes(mut q: ColumnStudy,g: Grid,affine: bool) {
+    let c = 7.0f64/24.0+(if affine { 0.0f64 } else { 33.0f64/112.0 })
+    let factor = 1.0+8.0*c
+    let b = q.deposited.view_of()
+    for y in 2..g.ny-2 {
+        for x in 2..g.nx-2 {
+            let i = g.nx*y+x
+            q.r[i] = b[i]+factor*(b[i]-smoothed(b,g,i,x,y))-q.depth[i]
+        }
+    }
+    for _ in 0..8u64 {
+        smooth_column_plane(q.r,mut q.scratch,g)
+        smooth_column_plane(q.scratch,mut q.r,g)
+    }
+}
+
+// Read the upper face of every column, including local fallbacks.
+// Deferred vertical faces have unit coefficient until filter_heights
+// has completed. Overwrite that placeholder with the filtered height.
+priv fn collect_depth(mut q: ColumnStudy,rows: [SurfaceRow],columns: [HeightColumn],solid: [u8],wet: [u8],g: Grid) {
+    let seen = 0u64
+    for row in rows {
+        let i = row.cell.to_u64()
+        assert solid[i-g.slab] != 0 || wet[i-g.slab] != 0
+        if solid[i+g.slab] != 0 || wet[i+g.slab] != 0 { continue }
+        assert q.depth[i%g.slab] == 0.0 && row.w[2] > 0.0
+        q.depth[i%g.slab] = (i/g.slab).to_f64()-1.5+1.0/row.w[2].to_f64()
+        seen += 1
+    }
+    assert seen == (g.nx-4)*(g.ny-4)
+    q.columns += seen
+    for col in columns {
+        if col.step != g.slab { continue }
+        let i = col.cell.to_u64()
+        assert col.normal == 2 && rows[col.row.to_u64()].w[2] == 1.0
+        q.depth[i%g.slab] = (i/g.slab).to_f64()-1.5+col.height.to_f64()
+    }
+}
+
+priv fn shift_columns(mut q: ColumnStudy,mut columns: [HeightColumn],g: Grid) {
+    let total = 0.0f64
+    let count = 0u64
+    for col in columns {
+        if col.step != g.slab { continue }
+        total += q.r[col.cell.to_u64()%g.slab]
+        count += 1
+    }
+    assert count > 0
+    q.resolved += count
+    let mean = total/count.to_f64()
+    let delta = 0.0f64
+    for col in mut columns {
+        if col.step != g.slab { continue }
+        let value = col.height.to_f64()+(q.r[col.cell.to_u64()%g.slab]-mean)
+        if value < 0.001 || value > 1.0 { q.clipped += 1 }
+        let result = cap(value.to_f32(),0.001,1.0)
+        let dx = result.to_f64()-col.height.to_f64()
+        q.maximum = std.num.max(q.maximum,std.f64.abs(dx))
+        delta += dx
+        col.height = result
+    }
+    q.drift = std.num.max(q.drift,std.f64.abs(delta)/((g.nx-4)*(g.ny-4)).to_f64())
+}
+
+priv fn correct_columns(mut surf: SurfacePressure,solid: [u8],wet: [u8],g: Grid,affine: bool,particles: Particle.SoA) {
+    init_columns(mut surf.study,g.slab)
+    collect_depth(mut surf.study,surf.rows,surf.heights.columns,solid,wet,g)
+    deposit_depth(mut surf.study.deposited,particles,g)
+    let volume = 0.0f64
+    for w in surf.study.deposited { volume += w }
+    assert std.f64.abs(volume-0.125*particles.len().to_f64()) < 1.0e-7
+    low_modes(mut surf.study,g,affine)
+    shift_columns(mut surf.study,mut surf.heights.columns,g)
+}
+
+pub fn Solver.depth_tail(s: Solver) -> str {
+    let q = s.surface_pressure.study
+    assert q.columns == (s.grid.nx-4)*(s.grid.ny-4)*s.tick
+    assert std.f64.is_finite(q.maximum) && std.f64.is_finite(q.drift)
+    ",${q.columns},${q.resolved},${q.clipped},${q.maximum},${q.drift}"
+}
+
+test "column experiment recovers zeroth first and second quadratic moments" {
+    for j in 0..=64u64 {
+        let t = j.to_f64()/64.0
+        let a = quadratic_hats(t)
+        let mass = 0.0f64
+        let moment = 0.0f64
+        let variance = 0.0f64
+        for i in 0..3u64 {
+            let d = i.to_f64()-0.5-t
+            mass += a[i]
+            moment += a[i]*d
+            variance += a[i]*d*d
+        }
+        assert mass == 1.0 && moment == 0.0 && variance == 0.25
+    }
+    let (low,_) = horizontal_support(2.0,12)
+    let (high,_) = horizontal_support(10.0,12)
+    assert low[0] == 2 && low[1] == 2 && high[1] == 9 && high[2] == 9
+}
+
+test "column experiment preserves a flat regular surface through reflecting walls" {
+    let s = Solver.new(Grid.new(4.0,8.0,8.0,1.0),1024,Options {})
+    s.seed { _,_,z => if z < 4.0 { .Some([0.0,0.0,0.0]) } else { .None } }
+    assert s.particles.len() == 1024
+    let g = s.grid
+    let q = ColumnStudy {}
+    init_columns(mut q,g.slab)
+    deposit_depth(mut q.deposited,s.particles,g)
+    for y in 2..g.ny-2 {
+        for x in 2..g.nx-2 {
+            let i = x+y*g.nx
+            assert q.deposited[i] == 4.0
+            q.depth[i] = 4.0
+        }
+    }
+    low_modes(mut q,g,false)
+    for v in q.r { assert v == 0.0 }
+}
+
+test "column experiment matches the rectangular eigenvalue in both directions" {
+    let g = Grid.new(8.0,16.0,16.0,1.0)
+    let q = ColumnStudy {}
+    init_columns(mut q,g.slab)
+    let k = std.f64.PI/8.0
+    for y in 2..g.ny-2 {
+        for x in 2..g.nx-2 {
+            let i = x+y*g.nx
+            q.depth[i] = 8.0
+            q.deposited[i] = 8.0+std.f64.cos(k*(x.to_f64()-1.5))*std.f64.cos(k*(y.to_f64()-1.5))
+        }
+    }
+    let lambda = 0.5*(1.0-std.f64.cos(k))
+    for affine in [true,false] {
+        low_modes(mut q,g,affine)
+        let c = if affine { 7.0f64/24.0 } else { 7.0f64/24.0+33.0/112.0 }
+        let gain = std.f64.pow(1.0-lambda,16.0)*(1.0+(1.0+8.0*c)*lambda)
+        for y in 2..g.ny-2 {
+            for x in 2..g.nx-2 {
+                let i = x+y*g.nx
+                assert std.f64.abs(q.r[i]-gain*(q.deposited[i]-8.0)) < 1.0e-12
+            }
+        }
+    }
+}

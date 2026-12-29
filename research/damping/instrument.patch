@@ -1,0 +1,59 @@
+--- a/demos/waves/main.blood
++++ b/demos/waves/main.blood
+@@ -143,7 +143,9 @@
+     let signal = WaveSignal {}
+     let drift = TransferWindow {}
++    let probe = deluge.Study.new(s,settings.rule,L,amplitude,omega*a,intervals)
+     while s.time < period*duration && r.crossings < 3 {
+         let dt = channel_step(s,period,intervals)
+-        s.step(dt)
++        assert dt == (period/intervals.to_f64()).to_f32()
++        deluge.observe_step(mut s,mut probe,dt)
+         assert s.particles.len() == n0 && s.tick < 100000
+         let value = (harmonic(s)-start)/amplitude.to_f64()
+@@ -170,5 +172,5 @@
+                     let amount = if jitter { 0.72f32 } else { 0.0f32 }
+                     let tail = if settings.study {
+-                        ",${settings.fraction},${settings.filter},${drift.rms},${drift.min_height},${drift.max_height},$harmonic_amplitude,$lead"
++                        ",${settings.fraction},${settings.filter},${drift.rms},${drift.min_height},${drift.max_height},$harmonic_amplitude,$lead${probe.tail()}"
+                     } else { "" }
+                     std.sys.Stdio.write_out("$transfer,$amount,$seed,$width,$intervals,$n,$mode,$amplitude,${window.number},${s.tick},${window.trough},${window.crest},${window.peak},${local.most},${local.depth},${energy.transverse},${energy.low},${energy.high}$tail\n")?
+@@ -233,4 +235,5 @@
+ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
+     let args = std.os.args()
++    if args.len() != 9 || args[0] != "transfer" { fail std.Malformed { at:0 } }
+     if !args.is_empty() && args[0] == "reference" { reference_run(args)?; return }
+     if !args.is_empty() && args[0] == "modes" { modes_run(args)?; return }
+--- a/demos/waves/sustained.blood
++++ b/demos/waves/sustained.blood
+@@ -15,4 +15,5 @@
+     study: bool = false
+     check: bool = false
++    rule: deluge.Correction = .Current
+ }
+
+--- a/demos/waves/transfer.blood
++++ b/demos/waves/transfer.blood
+@@ -3,5 +3,5 @@
+ namespace waves
+
+-priv const TRANSFER_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles\n"
++priv const TRANSFER_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles,rule,H,V,K,affine,total,scatter,forces,project,gather,move_affine,move_height,shift_motion,shift_height,direct_height,closure,mode_change,incoming,pressure,outgoing,move,shift,direct,mode_closure,changed_velocity,columns,ever_off,off,turnover,holes,affected,bulk_rms,interior,skipped,centre,linear,spline\n"
+
+ @derive(Copy)
+@@ -46,5 +46,7 @@
+     let intervals = if args.len() > 6 { std.num.parse_u64(args[6])? } else { 192u64 }
+     let amplitude = if args.len() > 7 { std.num.parse_f32(args[7])? } else { 0.02f32 }
+-    let mode = if args.len() > 8 { args[8] } else { "gravity" }
++    let rule: deluge.Correction = match args[8] { "current" => .Current, "prior" => .Prior,
++        "zero" => .Zero, _ => { fail std.Malformed { at:8 } } }
++    let mode = "gravity"
+     if n < 16 || n > 64 || n%16 != 0 { fail std.Malformed { at:1 } }
+     if periods == 0 || periods > 100 { fail std.Malformed { at:2 } }
+@@ -59,5 +61,5 @@
+         if seed == 0 { Layout.Standard } else { Layout.Jitter }
+     } else if seed == 0 { Layout.Flip } else { Layout.FlipJitter }
+-    let settings = WaveSettings { seed,width:n/8,intervals,fraction,filter,study:true }
++    let settings = WaveSettings { seed,width:n/8,intervals,fraction,filter,study:true,rule }
+     std.sys.Stdio.write_out(TRANSFER_HEADER)?
+     standing(n,kind,amplitude,.Sustained { count:periods,layout,settings })?

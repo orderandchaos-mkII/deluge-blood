@@ -1,0 +1,371 @@
+// The unit of analysis is a matched case. Sorting is deliberately local
+// so an even median uses the two central paired differences.
+namespace damping
+
+@derive(Copy)
+priv struct Stats {
+    n: u64 = 0
+    lower: u64 = 0
+    higher: u64 = 0
+    lo: f64 = 0.0
+    mid: f64 = 0.0
+    hi: f64 = 0.0
+}
+
+priv fn describe(mut data: [f64]) -> Stats {
+    let n = data.len()
+    assert n > 0
+    let lower = 0u64
+    let higher = 0u64
+    for i in 0..n {
+        let v = data[i]
+        assert std.f64.is_finite(v)
+        if v < 0.0 { lower += 1 }
+        if v > 0.0 { higher += 1 }
+        let j = i
+        while j > 0 && data[j-1] > v {
+            data[j] = data[j-1]
+            j -= 1
+        }
+        data[j] = v
+    }
+    Stats { n,lower,higher,lo:data[0],mid:0.5*(data[n/2]+data[(n-1)/2]),hi:data[n-1] }
+}
+
+priv fn arm_name(x: Arm) -> str {
+    match x { .Base => "base", .Transport => "transport", .Trace => "trace", .Unit => "unit", .Nominal => "nominal", .Column => "column", .Stock => "stock", .Seeded => "seeded" }
+}
+
+priv fn group_name(g: Group) -> str {
+    match g { .Scan => "scan", .Replay => "replay", .Lattice => "lattice", .Steps => "steps", .Height => "height", .Reserved => "reserved" }
+}
+
+priv fn path_name(p: Path) -> str {
+    match p { .Previous => "prior", .Current => "current", .Zero => "zero" }
+}
+
+priv fn partner(data: [End],a: End,path: Path,arm: Arm,cells: u64) -> u64 {
+    let at = data.len()
+    for i in 0..data.len() {
+        let b = data[i]
+        if a.n == b.n && a.flip == b.flip && a.seed == b.seed && b.cells == cells && a.steps == b.steps &&
+           group_name(a.group) == group_name(b.group) && path_name(b.path) == path_name(path) && arm_name(b.arm) == arm_name(arm) {
+            assert at == data.len()
+            at = i
+        }
+    }
+    assert at < data.len()
+    at
+}
+
+@derive(Copy)
+priv struct Select {
+    group: Group = .Scan
+    cells: u64
+    steps: u64 = 192
+    n: u64 = 0
+    method: u64 = 0
+    before: Arm = .Base
+    after: Arm = .Base
+    start: Path = .Previous
+    end: Path = .Current
+    original: bool = false
+}
+
+priv fn accepts(a: End,q: Select) -> bool {
+    group_name(a.group) == group_name(q.group) && a.steps == q.steps && a.cells == q.cells &&
+    (q.n == 0 || q.n == a.n) && (q.method == 0 || (q.method == 2) == a.flip) &&
+    path_name(a.path) == path_name(q.start) && arm_name(a.arm) == arm_name(q.before) &&
+    (!q.original || (a.seed != 223607 && a.seed != 244949))
+}
+
+priv fn metric(p: End,c: End,name: str) -> f64 {
+    let difference = c.mode-p.mode
+    let direct = 0.5*(p.direct+c.direct)
+    match name {
+        "h1" => c.curve[0]-p.curve[0],
+        "h10" => c.curve[1]-p.curve[1],
+        "h20" => c.curve[2]-p.curve[2],
+        "h30" => c.curve[3]-p.curve[3],
+        "h40" => c.curve[4]-p.curve[4],
+        "half_range" => c.amplitude-p.amplitude,
+        "abs_gap" => absolute(c.curve[4]-p.curve[4]),
+        "prior_h" => p.curve[4],
+        "current_h" => c.curve[4],
+        "error_h" => c.error_h-p.error_h,
+        "error_a" => c.error_a-p.error_a,
+        "error_p" => c.error_p-p.error_p,
+        "phase" => c.phase-p.phase,
+        "peak" => c.peak-p.peak,
+        "fast" => c.fast-p.fast,
+        "level" => c.level-p.level,
+        "off_start" => p.off,
+        "off_end" => c.off,
+        "turnover" => c.turnover-p.turnover,
+        "bulk" => c.bulk-p.bulk,
+        "mode" => difference,
+        "stagger" => c.stagger-p.stagger,
+        "harmonic_square" => (c.curve[4]*c.curve[4]-p.curve[4]*p.curve[4])/10000.0,
+        "direct_start" => p.direct,
+        "direct_end" => c.direct,
+        "direct" => direct,
+        "history" => difference-direct,
+        "history_margin" => absolute(difference-direct)-absolute(direct),
+        "transfer" => c.transfer-p.transfer,
+        "projection" => c.pressure-p.pressure,
+        "travel" => c.move_j-p.move_j,
+        "shift" => c.shift-p.shift,
+        "energy" => c.energy-p.energy,
+        "kinetic" => c.kinetic-p.kinetic,
+        "potential" => c.potential-p.potential,
+        "scatter" => c.scatter-p.scatter,
+        "grid" => c.grid-p.grid,
+        "gather" => c.gather-p.gather,
+        "move_k" => c.move_k-p.move_k,
+        "move_g" => c.move_g-p.move_g,
+        "shift_k" => c.shift_k-p.shift_k,
+        "shift_g" => c.shift_g-p.shift_g,
+        "centre_end" => c.centre,
+        "linear_end" => c.linear,
+        "spline_end" => c.spline,
+        "ratio_end" => c.linear/c.spline,
+        "unit_work" => c.unit_work-p.unit_work,
+        "nominal_work" => c.nominal_work-p.nominal_work,
+        "work_miss" => absolute(difference-(c.nominal_work-p.nominal_work)),
+        _ => { assert false; 0.0 }
+    }
+}
+
+// Each scan curve is followed within grid, transfer and seed. The
+// adjacent maximum refers to the raw drop across the specified interval.
+priv fn across(data: [End],a: End,name: str) -> f64 {
+    let c = partner(data,a,.Current,.Base,48)
+    let d48 = metric(a,data[c],"h40")
+    let p72 = partner(data,a,.Previous,.Base,72)
+    let c72 = partner(data,a,.Current,.Base,72)
+    let d72 = metric(data[p72],data[c72],"h40")
+    if name == "gap48_minus_gap72" { return d48-d72 }
+    if name == "abs48_minus_abs72" { return absolute(d48)-absolute(d72) }
+    let best = -1.0e30f64
+    let last = 0.0f64
+    let index = 0u64
+    let slope = -1.0e30f64
+    let steepest = 0u64
+    let previous = 0u64
+    for cells in [40u64,48,50,52,60,72,80] {
+        let p = partner(data,a,.Previous,.Base,cells)
+        let b = partner(data,a,.Current,.Base,cells)
+        let here = metric(data[p],data[b],"abs_gap")
+        if cells != 40 && last-here > best { best = last-here; index = cells }
+        if previous != 0 {
+            let rate = (last-here)/(cells-previous).to_f64()
+            if rate > slope { slope = rate; steepest = cells }
+        }
+        previous = cells
+        last = here
+    }
+    if name == "steepest_ends_at" { return steepest.to_f64()/100.0 }
+    if name == "largest_drop" { return best }
+    assert name == "drop_ends_at"
+    index.to_f64()/100.0
+}
+
+priv fn sample(data: [End],q: Select,name: str) -> Stats {
+    let x = Vec.new<f64>()
+    for a in data {
+        if !accepts(a,q) { continue }
+        let i = partner(data,a,q.end,q.after,q.cells)
+        if name == "gap48_minus_gap72" || name == "abs48_minus_abs72" || name == "largest_drop" || name == "drop_ends_at" || name == "steepest_ends_at" {
+            x.push(across(data,a,name))
+        } else if name == "gap_change" {
+            assert q.start is .Previous && q.end is .Current
+            let std_arm = if a.group is .Height { Arm.Trace } else { Arm.Base }
+            let p = partner(data,a,.Previous,std_arm,q.cells)
+            let c = partner(data,a,.Current,std_arm,q.cells)
+            x.push(metric(a,data[i],"abs_gap")-metric(data[p],data[c],"abs_gap"))
+        } else { x.push(metric(a,data[i],name)) }
+    }
+    if x.is_empty() { Stats {} } else { describe(mut x) }
+}
+
+priv fn summarize(data: [End],mut out: str,q: Select,names: [str]) {
+    let method = if q.method == 0 { "both" } else if q.method == 1 { "apic" } else { "filtered" }
+    let panel = if q.original { "original" } else { group_name(q.group) }
+    let size = fixed(q.cells.to_f64()/100.0,2)
+    let grid = if q.n == 0 { "all" } else { "${q.n}" }
+    let from = "${arm_name(q.before)}-${path_name(q.start)}"
+    let to = "${arm_name(q.after)}-${path_name(q.end)}"
+    for name in names {
+        let w = sample(data,q,name)
+        if w.n == 0 { return }
+        out.push("$panel\t$grid\t$method\t${q.steps}\t$size\t$from\t$to\t$name\t${w.n}\t${w.lo}\t${w.mid}\t${w.hi}\t${w.lower}\t${w.n-w.lower-w.higher}\t${w.higher}\n")
+    }
+}
+
+priv fn validation(data: [End],mut out: str,q: Select) {
+    let standard = ["h40","half_range","error_h","error_a","error_p","peak"]
+    summarize(data,mut out,q,standard)
+    for m in [1u64,2] {
+        let a = q
+        a.method = m
+        summarize(data,mut out,a,["h40","error_h","error_a","error_p","peak"])
+    }
+}
+
+priv fn summary(data: [End]) -> str {
+    let out = "panel\tcells\tmethod\tintervals\tA_over_h\tfrom\tto\tmetric\tn\tmin\tmedian\tmax\tnegative\tzero\tpositive\n"
+    let time = ["h1","h10","h20","h30","h40"]
+    let status = ["error_h","error_a","error_p","peak","mode","direct","history","history_margin"]
+    for y in [40u64,48,50,52,60,72,80] {
+        let q = Select { cells:y }
+        summarize(data,mut out,q,time)
+        summarize(data,mut out,q,status)
+        summarize(data,mut out,q,["prior_h","current_h","off_start","off_end","turnover","bulk","abs_gap"])
+        for n in [32u64,48] {
+            summarize(data,mut out,Select { n,cells:y },["h40","error_h","error_a","error_p","peak","off_start","off_end"])
+        }
+        if y == 48 || y == 72 {
+            summarize(data,mut out,q,["half_range","phase","fast","level","stagger","harmonic_square","direct_start","direct_end","transfer",
+                "projection","travel","shift","energy","kinetic","potential","scatter","grid","gather",
+                "move_k","move_g","shift_k","shift_g","centre_end","linear_end","spline_end","ratio_end"])
+            for m in [1u64,2] {
+                summarize(data,mut out,Select { cells:y,method:m },["h40","mode","direct","projection","transfer","error_p"])
+            }
+            for steps in [96u64,384] {
+                let v = Select { group:.Steps,n:32,cells:y,steps }
+                summarize(data,mut out,v,["h40","error_h","error_a","error_p","peak","mode","stagger","direct","history"])
+            }
+            let lattice = Select { group:.Lattice,cells:y }
+            summarize(data,mut out,lattice,["h40","error_h","error_a","error_p","peak","mode","direct","history"])
+            for group in [Group.Lattice,Group.Scan] {
+                summarize(data,mut out,Select { group,cells:y,start:.Zero },["h40","error_h","error_p","peak","bulk","off_start"])
+                summarize(data,mut out,Select { group,cells:y,start:.Zero,end:.Previous },["h40","error_h","error_p","peak","bulk"])
+                if data.len() == FULL_COUNT {
+                    validation(data,mut out,Select { group,n:32,cells:y,start:.Current,after:.Seeded })
+                }
+                let adjusted = Select { group,cells:y,before:.Transport,after:.Transport }
+                validation(data,mut out,adjusted)
+                summarize(data,mut out,adjusted,["abs_gap","gap_change"])
+                for path in [Path.Current,Path.Previous] {
+                    validation(data,mut out,Select { group,cells:y,start:path,end:path,after:.Transport })
+                }
+            }
+            for group in [Group.Reserved,Group.Height,Group.Lattice] {
+                let policy = if group is .Reserved { Arm.Stock } else if group is .Height { Arm.Trace } else { Arm.Base }
+                validation(data,mut out,Select { group,cells:y,start:.Current,before:policy,after:.Column })
+                if !(group is .Reserved) {
+                    validation(data,mut out,Select { group,cells:y,start:.Previous,end:.Previous,before:policy,after:.Column })
+                    summarize(data,mut out,Select { group,cells:y,before:.Column,after:.Column },["h40","abs_gap","gap_change","error_h","error_a","error_p","peak"])
+                }
+            }
+            let trace = Select { group:.Height,cells:y,before:.Trace,after:.Trace }
+            summarize(data,mut out,trace,["h40","abs_gap","mode","unit_work","nominal_work","work_miss","error_h","error_p","peak"])
+            for arm in [Arm.Unit,Arm.Nominal] {
+                summarize(data,mut out,Select { group:.Height,cells:y,before:arm,after:arm },["h40","abs_gap","gap_change","mode","error_h","error_p","peak"])
+                for path in [Path.Previous,Path.Current] {
+                    validation(data,mut out,Select { group:.Height,cells:y,start:path,end:path,before:.Trace,after:arm })
+                }
+            }
+        }
+    }
+    for y in [48u64,80] {
+        summarize(data,mut out,Select { group:.Replay,n:32,cells:y,original:true },time)
+    }
+    if data.len() == FULL_COUNT {
+        summarize(data,mut out,Select { cells:48 },["gap48_minus_gap72","abs48_minus_abs72","largest_drop","drop_ends_at","steepest_ends_at"])
+    }
+    out
+}
+
+
+// Check the complete design before generating a figure. Every non-base
+// observation needs its matching baseline. The zero arm is a subset.
+priv const FULL_COUNT: u64 = 584
+
+priv fn validate_design(data: [End]) {
+    assert data.len() == FULL_COUNT
+    let pairs = [0u64;5]
+    let zero = 0u64
+    let transport = 0u64
+    let height = 0u64
+    let columns = 0u64
+    let stock = 0u64
+    let seeded = 0u64
+    for a in data {
+        let i = partner(data,a,a.path,a.arm,a.cells)
+        assert i < data.len()
+        if a.arm is .Column || a.arm is .Stock {
+            assert (a.cells == 48 || a.cells == 72) && a.steps == 192
+            if a.group is .Reserved {
+                assert a.path is .Current && (a.seed == 86028121 || a.seed == 104395301)
+                assert partner(data,a,.Current,.Stock,a.cells) != partner(data,a,.Current,.Column,a.cells)
+            } else {
+                assert (a.group is .Height || a.group is .Lattice) && a.arm is .Column && !(a.path is .Zero)
+                let base = if a.group is .Height { Arm.Trace } else { Arm.Base }
+                assert partner(data,a,a.path,base,a.cells) < data.len()
+            }
+            if a.arm is .Stock { stock += 1 } else { columns += 1 }
+            continue
+        }
+        assert !(a.group is .Reserved)
+        let original = if a.group is .Height { Arm.Trace } else { Arm.Base }
+        let p = partner(data,a,.Previous,original,a.cells)
+        let c = partner(data,a,.Current,original,a.cells)
+        assert p != c
+        if a.group is .Height {
+            assert a.arm is .Trace || a.arm is .Unit || a.arm is .Nominal
+            assert a.seed == 49979687 || a.seed == 67867967
+            assert !(a.path is .Zero) && (a.cells == 48 || a.cells == 72)
+            height += 1
+        } else if a.arm is .Seeded {
+            assert a.path is .Current && a.n == 32 && (a.group is .Scan || a.group is .Lattice)
+            assert a.steps == 192 && (a.cells == 48 || a.cells == 72)
+            if a.seed == 0 {
+                let control = data[c]
+                for k in 0..5u64 { assert a.curve[k] == control.curve[k] }
+                assert a.amplitude == control.amplitude && a.phase == control.phase
+                assert a.peak == control.peak && a.fast == control.fast && a.level == control.level
+            }
+            seeded += 1
+        } else if a.arm is .Transport {
+            assert !(a.path is .Zero) && (a.group is .Scan || a.group is .Lattice)
+            assert a.cells == 48 || a.cells == 72
+            transport += 1
+        } else if a.path is .Zero {
+            assert a.arm is .Base && ((a.seed == 1299709 && a.group is .Scan) || (a.seed == 0 && a.group is .Lattice))
+            assert (a.cells == 48 || a.cells == 72) && a.steps == 192
+            zero += 1
+        } else { assert a.arm is .Base }
+        if i != p { continue }
+        let g = match a.group { .Replay => 0u64, .Scan => 1u64, .Steps => 2u64, .Lattice => 3u64, .Height => 4u64, .Reserved => 5u64 }
+        assert g < pairs.len()
+        pairs[g] += 1
+        if a.group is .Replay {
+            if a.seed == 223607 || a.seed == 244949 { assert a.cells == 48 || a.cells == 72 }
+            else {
+                assert a.seed == 57721 || a.seed == 141421 || a.seed == 161803 || a.seed == 173205 ||
+                       a.seed == 271828 || a.seed == 314159
+                assert a.n == 32 && (a.cells == 48 || a.cells == 80)
+            }
+        }
+        if a.group is .Steps { assert a.n == 32 && (a.steps == 96 || a.steps == 384) }
+        else { assert a.steps == 192 }
+        if a.group is .Steps || a.group is .Scan {
+            assert a.seed == 1299709 || a.seed == 15485863 || a.seed == 32452843
+        }
+        if a.group is .Scan { assert a.cells == 40 || a.cells == 48 || a.cells == 50 || a.cells == 52 ||
+                                      a.cells == 60 || a.cells == 72 || a.cells == 80 }
+        if a.group is .Steps || a.group is .Lattice { assert a.cells == 48 || a.cells == 72 }
+        if a.group is .Lattice { assert a.seed == 0 }
+    }
+    assert pairs[0] == 40 && pairs[1] == 84 && pairs[2] == 24 && pairs[3] == 8 && pairs[4] == 16
+    assert stock == 16 && columns == 64 && seeded == 16
+    assert zero == 16 && transport == 64 && height == 96
+}
+
+test "damping tables keep signs and average the two middle observations" {
+    let x = [8.0f64,-3.0,0.0,7.0,-1.0,-0.25]
+    let r = describe(mut x)
+    assert r.n == 6 && r.lower == 3 && r.higher == 2 && r.mid == -0.125 && r.lo == -3.0 && r.hi == 8.0
+    assert describe(mut x[..5]).mid == -0.25
+}

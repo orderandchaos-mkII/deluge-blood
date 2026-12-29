@@ -1,0 +1,96 @@
+namespace deluge
+
+test "damping diagnostic separates off-centre and discrete divergence on every axis" {
+    let g = Grid.new(6.0,8.0,10.0,1.0)
+    let v = Vec.filled<f32>(g.size*3,0.0)
+    for a in 0..3u64 {
+        let b = (a+1)%3
+        for i in 0..g.size {
+            let x = [(i%g.nx).to_f32(),(i%g.slab/g.nx).to_f32(),(i/g.slab).to_f32()]
+            // Component a = x^2, component b = -2xy on their own face grids.
+            v[i*3+a] = x[a]*x[a]
+            v[i*3+b] = -2.0*(x[a]+0.5)*x[b]
+            v[i*3+(a+2)%3] = 0.0
+        }
+        let d = Interior {}
+        inspect_cell(v,g,5+6*g.nx+8*g.slab,mut d)
+        assert d.centre == 0.0 && d.spline == 0.0 && d.linear == 2.0 && d.count == 1
+    }
+    for i in 0..g.size {
+        v[3*i] = 0.0
+        v[3*i+1] = 0.0
+        v[3*i+2] = (i/g.slab).to_f32()
+    }
+    let q = Interior {}
+    inspect_cell(v,g,5+6*g.nx+8*g.slab,mut q)
+    assert q.centre == 1.0 && q.spline == 8.0 && q.linear == 8.0
+}
+
+test "damping diagnostic accounts for all nine affine terms with the actual face weights" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,1,Options { transfer:.Apic })
+    s.add(0.03125,0.3984375,0.609375,0.375,-0.25,0.125)
+    for w in [0.125f32,0.25,-0.5,0.75,-0.25,0.125,-0.875,0.625,-0.375] {
+        s.gradients.push(w)
+    }
+    deposit_weighted(mut s)
+    let var = affine_variance(s.particles,s.gradients,g)
+    let expected = 0.375f64*0.375+0.25*0.25+0.125*0.125+var
+    assert var > 0.0 && std.f64.abs(expected-grid_square(s,true)) < 1.0e-12
+    for i in 0..s.mass.len() {
+        if s.mass[i] != 0.0 { s.velocity[i] /= s.mass[i] }
+    }
+    assert std.f64.abs(expected-grid_square(s,false)) < 1.0e-12
+}
+
+priv fn diagnostic_tank(flip: bool) -> Solver {
+    let g = Grid.new(0.25,1.0,1.0,0.0625)
+    let cfg = Options { transfer:.Apic,ghost_surface:true,advection:.Midpoint,preconditioner:.Multigrid,
+                        seeding:.Stratified { seed:93871,jitter:0.72 } }
+    if flip {
+        cfg.transfer = .Flip { fraction:1.0 }
+        cfg.flip_filter = 1.0
+    }
+    let s = Solver.new(g,4096,cfg)
+    s.seed { _,y,z =>
+        if z < 0.5 { .Some([0.0,-0.05*std.f32.sin(std.f32.PI*y),0.0]) } else { .None }
+    }
+    s
+}
+
+test "damping diagnostic follows the unchanged serial solver with three independent gathers" {
+    for use_fit in [false,true] {
+        let truth = diagnostic_tank(use_fit)
+        let s = diagnostic_tank(use_fit)
+        let q = Study.new(s,.Current,1.0,0.01,0.05,192)
+        for _ in 0..48u64 {
+            truth.step(0.005)
+            observe_step(mut s,mut q,0.005)
+            assert s.time == truth.time && s.tick == truth.tick && s.wet == truth.wet
+            assert s.pressure == truth.pressure && s.velocity == truth.velocity && s.gradients == truth.gradients
+            let x = truth.particles.view_of()
+            let y = s.particles.view_of()
+            assert x.x == y.x && x.y == y.y && x.z == y.z
+            assert x.vx == y.vx && x.vy == y.vy && x.vz == y.vz
+        }
+        assert q.budget.closure < 1.0e-9 && q.budget.mode_closure < 1.0e-11
+        assert q.shape.columns == 48*16*4 && q.interior.count > 0
+    }
+}
+
+test "damping diagnostic exact first-step contrasts use the same input" {
+    let s = diagnostic_tank(false)
+    let t = diagnostic_tank(false)
+    let u = diagnostic_tank(false)
+    let a = Study.new(s,.Current,1.0,0.01,0.05,192)
+    let b = Study.new(t,.Prior,1.0,0.01,0.05,192)
+    let c = Study.new(u,.Zero,1.0,0.01,0.05,192)
+    observe_step(mut s,mut a,0.005)
+    observe_step(mut t,mut b,0.005)
+    observe_step(mut u,mut c,0.005)
+    assert a.budget.direct != 0.0 && a.budget.direct == b.budget.direct && a.budget.direct == c.budget.direct
+    assert std.f64.abs(a.budget.direct-(a.budget.mode_change-b.budget.mode_change)) < 1.0e-12
+    assert std.f64.abs(a.budget.shift-(a.budget.mode_change-c.budget.mode_change)) < 1.0e-12
+    assert c.budget.shift == 0.0 && c.budget.shift_motion == 0.0 && c.budget.shift_height == 0.0
+    assert s.pressure == t.pressure && t.pressure == u.pressure
+}

@@ -1,0 +1,16 @@
+reserved 32 86028121 apic 192 0.015 0
+reserved 32 86028121 apic 192 0.0225 0
+reserved 32 86028121 filtered 192 0.015 0
+reserved 32 86028121 filtered 192 0.0225 0
+reserved 32 104395301 apic 192 0.015 0
+reserved 32 104395301 apic 192 0.0225 0
+reserved 32 104395301 filtered 192 0.015 0
+reserved 32 104395301 filtered 192 0.0225 0
+reserved 48 86028121 apic 192 0.01 0
+reserved 48 86028121 apic 192 0.015 0
+reserved 48 86028121 filtered 192 0.01 0
+reserved 48 86028121 filtered 192 0.015 0
+reserved 48 104395301 apic 192 0.01 0
+reserved 48 104395301 apic 192 0.015 0
+reserved 48 104395301 filtered 192 0.01 0
+reserved 48 104395301 filtered 192 0.015 0

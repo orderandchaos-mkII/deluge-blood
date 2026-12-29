@@ -1,0 +1,340 @@
+// Read the pinned wave driver output. Check every window before retaining
+// a trajectory's endpoint and the extrema over its complete history.
+namespace damping
+
+priv const WAVE: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles"
+priv const LEDGER: str = "rule,H,V,K,affine,total,scatter,forces,project,gather,move_affine,move_height,shift_motion,shift_height,direct_height,closure,mode_change,incoming,pressure,outgoing,move,shift,direct,mode_closure,changed_velocity,columns,ever_off,off,turnover,holes,affected,bulk_rms,interior,skipped,centre,linear,spline"
+priv const CARRY: str = "added_K,peak_increment,skipped"
+priv const HEIGHT: str = "target,gain,mode_change,unit_work,nominal_work,columns,resolved,clipped,peak_cut,rms_residual,max_residual"
+priv const REFERENCE: str = "nodes,intervals,A_over_L,period,trough,crest,harmonic_amplitude,phase_cycles,mean_level,energy_ratio"
+priv const COLUMN: str = "columns,resolved,clipped,peak_cut,mean_drift"
+priv const KEY: str = "panel\tcells\tseed\tmethod\tintervals\tA_over_L\tA_over_h\trule\tvariant"
+priv const HISTORY: str = "steps\th1\th10\th20\th30\th40\thalf_range\tphase\tpeak\tfast\ttransverse_rms\theight_drift"
+priv const REFOUT: str = "A_over_L\tnodes\tintervals\th40\thalf_range\tphase\tmax_level\tmax_energy_drift"
+
+priv fn number(s: str) -> f64 fails { std.Malformed } {
+    let x = std.num.parse_f64(s)?
+    assert std.f64.is_finite(x)
+    x
+}
+
+priv fn integer(s: str) -> u64 fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64(s)?
+}
+
+priv fn absolute(x: f64) -> f64 { std.f64.abs(x) }
+priv fn fixed(x: f64,digits: u64) -> str { std.text.fmt_f64_fixed(x,digits) }
+
+priv fn join_fields(fields: [str]) -> str {
+    assert fields.len() > 0
+    let text = "${fields[0]}"
+    for i in 1..fields.len() { text.push("\t${fields[i]}") }
+    text
+}
+
+priv fn write_table(out: str,file: str,s: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(s)
+    std.sys.Fs.write_atomic("$out/$file",bytes)?
+}
+
+priv struct Job {
+    group: str
+    n: u64
+    seed: u64
+    method: str
+    steps: u64
+    ratio: str
+    cells: u64
+    zero: bool
+}
+
+priv fn parse_job(line: str) -> Job fails { std.Malformed, std.Overflow } {
+    let a = std.text.split(line," ")
+    assert a.len() == 7
+    let n = integer(a[1])?
+    let seed = integer(a[2])?
+    let steps = integer(a[4])?
+    let ratio = number(a[5])?
+    let value = n.to_f64()*ratio*100.0
+    let cells = (value+0.5).to_u64()
+    assert absolute(value-cells.to_f64()) < 1.0e-8
+    assert n == 32 || n == 48
+    assert a[3] == "apic" || a[3] == "filtered"
+    assert a[6] == "1" || a[6] == "0"
+    assert steps == 192 || (a[0] == "steps" && (steps == 96 || steps == 384))
+    assert (seed == 0) == (a[0] == "lattice")
+    Job { group:a[0].clone(),n,seed,method:a[3].clone(),steps,ratio:a[5].clone(),cells,zero:a[6] == "1" }
+}
+
+priv fn filename(q: Job) -> str {
+    "w-${q.n}-40-${q.seed}-${q.method}-${q.steps}-${q.ratio}-gravity.csv"
+}
+
+priv fn prefix(q: Job,rule: str,variant: str) -> str {
+    let size = fixed(q.cells.to_f64()/100.0,2)
+    "${q.group}\t${q.n}\t${q.seed}\t${q.method}\t${q.steps}\t${q.ratio}\t$size\t$rule\t$variant"
+}
+
+// A phase turn can only be inferred from successive well-resolved
+// windows. Retain the exact wrapped values in the raw inputs.
+priv fn unwrap(last: f64,next: f64) -> f64 {
+    let diff = next-last
+    if diff < -0.5 { 1.0 } else if diff > 0.5 { -1.0 } else { 0.0 }
+}
+
+priv fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let rows = Vec.new<str>()
+    for line in std.text.lines(std.sys.Fs.read_text(path)?) {
+        if line != "" { rows.push(line.clone()) }
+    }
+    assert rows.len() == 41
+    rows
+}
+
+priv fn compare(rows: [str],path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let reference = read_lines(path)?
+    for i in 0..rows.len() {
+        let a = std.text.split(rows[i],",")
+        let b = std.text.split(reference[i],",")
+        assert a.len() >= 25 && b.len() >= 25
+        for j in 0..25u64 { assert a[j] == b[j] }
+    }
+}
+
+priv fn extra(variant: str) -> str {
+    if variant == "column" || variant == "stock" { return COLUMN }
+    if variant == "base" { LEDGER } else if variant == "transport" { CARRY } else { HEIGHT }
+}
+
+// The CSV histories and compact TSVs share the same diagnostic fields.
+// Look them up by name so moving a column cannot change a budget.
+priv fn field(header: [str],v: [str],name: str) -> f64 fails { std.Malformed } {
+    for i in 0..header.len() { if header[i] == name { return number(v[i])? } }
+    fail std.Malformed { at:0 }
+}
+
+priv fn count_field(header: [str],v: [str],name: str) -> u64 fails { std.Malformed, std.Overflow } {
+    for i in 0..header.len() { if header[i] == name { return integer(v[i])? } }
+    fail std.Malformed { at:0 }
+}
+
+priv fn validate_tail(h: [str],c: [str],q: Job,rule: str,variant: str,steps: u64) fails { std.Malformed, std.Overflow } {
+    if variant == "transport" {
+        assert field(h,c,"peak_increment")? >= 0.0
+        let _ = count_field(h,c,"skipped")?
+        return
+    }
+    let columns = steps*q.n*q.n/8
+    assert count_field(h,c,"columns")? == columns
+    if variant != "base" {
+        let cuts = count_field(h,c,"resolved")?
+        let clips = count_field(h,c,"clipped")?
+        assert clips <= cuts && cuts <= columns
+        let peak = field(h,c,"peak_cut")?
+        assert peak >= 0.0
+        if variant == "column" { assert field(h,c,"mean_drift")? >= 0.0 }
+        else {
+            let rms = field(h,c,"rms_residual")?
+            assert rms >= 0.0 && rms <= field(h,c,"max_residual")?+1.0e-12
+            if variant == "trace" { assert peak == 0.0 && clips == 0 }
+        }
+        return
+    }
+    assert count_field(h,c,"ever_off")? <= q.n*q.n/8
+    assert count_field(h,c,"off")? <= columns && count_field(h,c,"turnover")? <= columns
+    let samples = (steps/(q.steps/8))*(q.n/8-2)*(q.n-2)*(q.n/2-3)
+    assert count_field(h,c,"interior")?+count_field(h,c,"skipped")? == samples
+    for name in ["K","affine","bulk_rms","centre","linear","spline"] { assert field(h,c,name)? >= 0.0 }
+    for name in ["holes","affected","changed_velocity"] { let _ = count_field(h,c,name)? }
+    if rule == "zero" {
+        for name in ["shift","shift_motion","shift_height"] { assert field(h,c,name)? == 0.0 }
+    }
+    if q.method == "filtered" { assert field(h,c,"affine")? == 0.0 }
+
+    // The residuals are maxima over all step prefixes up to this row.
+    let e = field(h,c,"closure")?
+    let j = field(h,c,"mode_closure")?
+    assert e >= 0.0 && e < 1.0e-8 && j >= 0.0 && j < 1.0e-9
+    let energy = 0.0f64
+    for name in ["scatter","forces","project","gather","move_affine","move_height","shift_motion","shift_height"] {
+        energy += field(h,c,name)?
+    }
+    let proxy = 0.0f64
+    for name in ["incoming","pressure","outgoing","move","shift"] { proxy += field(h,c,name)? }
+    let total = field(h,c,"total")?
+    assert absolute(energy-total) <= e+1.0e-12
+    assert absolute(proxy-field(h,c,"mode_change")?) <= j+1.0e-13
+    let endpoint = field(h,c,"K")?+field(h,c,"affine")?-1.0+field(h,c,"move_height")?+field(h,c,"shift_height")?
+    assert absolute(endpoint-total) < 1.0e-8
+}
+
+priv fn suffix(c: [str],variant: str) -> str {
+    if variant == "stock" { return "NA\tNA\tNA\tNA\tNA" }
+    if variant == "transport" || variant == "column" { join_fields(c) } else { join_fields(c[1..]) }
+}
+
+priv fn table_header(variant: str) -> str {
+    if variant == "seeded" { return "$KEY\t$HISTORY" }
+    let h = suffix(std.text.split(extra(variant),","),variant)
+    "$KEY\t$HISTORY\t$h"
+}
+
+priv fn trajectory(root: str,q: Job,rule: str,variant: str,archive: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let file = filename(q)
+    let dir = if variant == "base" { rule } else if variant == "stock" { "original" } else { "$variant-$rule" }
+    let rows = read_lines("$root/data/$dir/$file")?
+    if variant == "stock" || variant == "seeded" { assert rows[0] == WAVE }
+    else { assert rows[0] == "$WAVE,${extra(variant)}" }
+    if (variant == "base" || variant == "trace") && rule == "current" { compare(rows,"$root/data/original/$file")? }
+    if variant == "seeded" && q.seed == 0 { compare(rows,"$root/data/original/$file")? }
+    if variant == "trace" && rule == "prior" { compare(rows,"$root/data/plain-prior/$file")? }
+    if q.group == "replay" && archive != "" {
+        let group = if rule == "prior" { "pressure" } else { "updated" }
+        compare(rows,"$archive/bench/motion/$group/$file")?
+    }
+    let header = std.text.split(rows[0],",")
+    let jitter = if q.seed == 0 { "0.0" } else { "0.72" }
+    let transfer = if q.method == "apic" { "APIC" } else { "FLIP" }
+    let fraction = if q.method == "apic" { "0.0" } else { "1.0" }
+    let amp = number(q.ratio)?
+    let phase = 0.0f64
+    let turns = 0.0f64
+    let peak = 0.0f64
+    let fast = 0u64
+    let drift = 0.0f64
+    let rms = 0.0f64
+    let history = ""
+    let initial = 0.0f64
+    for i in 1..=40u64 {
+        let c = std.text.split(rows[i],",")
+        assert c.len() == header.len() && c[0] == transfer && c[1] == jitter && integer(c[2])? == q.seed
+        assert integer(c[3])? == q.n/8 && integer(c[4])? == q.steps && integer(c[5])? == q.n
+        assert c[6] == "gravity" && absolute(number(c[7])?-amp) < 2.0e-9 && integer(c[8])? == i
+        let steps = integer(c[9])?
+        assert steps == i*q.steps || steps == i*q.steps+1
+        for j in 10..25u64 { let _ = number(c[j])? }
+        assert c[18] == fraction && c[19] == fraction
+        assert number(c[10])? < number(c[11])? && number(c[16])? <= number(c[17])?
+        assert number(c[20])? <= number(c[15])?+1.0e-6 && number(c[15])? <= number(c[12])?+1.0e-6
+        assert number(c[21])? <= number(c[22])?
+        if variant != "stock" && variant != "seeded" {
+            let tagged = variant != "transport" && variant != "column"
+            if tagged { assert c[25] == (if variant == "base" { rule } else { variant }) }
+            let first = if tagged { 26u64 } else { 25u64 }
+            for k in first..c.len() { let _ = number(c[k])? }
+            validate_tail(header,c,q,rule,variant,steps)?
+        }
+        if variant == "base" {
+            let h = field(header,c,"H")?
+            let v = field(header,c,"V")?
+            let j0 = h*h+v*v-field(header,c,"mode_change")?
+            if i == 1 { initial = j0 }
+            assert absolute(j0-initial) < 1.0e-12
+        }
+        let p = number(c[24])?
+        assert absolute(p) <= 0.5 && number(c[23])? > 0.0
+        if i > 1 { turns += unwrap(phase,p) }
+        phase = p
+        peak = std.num.max(peak,number(c[12])?)
+        fast = std.num.max(fast,integer(c[13])?)
+        rms = std.num.max(rms,number(c[20])?)
+        drift = std.num.max(drift,std.num.max(absolute(number(c[21])?),absolute(number(c[22])?)))
+        if i == 1 || i%10 == 0 { history.push("\t${100.0*number(c[23])?}") }
+        if i == 40 {
+            let range = 50.0*(number(c[11])?-number(c[10])?)
+            let tail = if variant == "seeded" { "" } else { "\t${suffix(c[25..],variant)}" }
+            return "${prefix(q,rule,variant)}\t$steps$history\t$range\t${phase+turns}\t$peak\t$fast\t$rms\t$drift$tail\n"
+        }
+    }
+    fail std.Malformed { at:0 }
+}
+
+priv fn reference(root: str,ratio: str,kind: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let nodes = if kind == "base" || kind == "time" { 24u64 } else { 32u64 }
+    let steps = if kind == "base" || kind == "space" { 768u64 } else { 1536u64 }
+    let data = read_lines("$root/data/$kind/$ratio.csv")?
+    assert data[0] == REFERENCE
+    let level = 0.0f64
+    let energy = 0.0f64
+    let row = ""
+    for i in 1..=40u64 {
+        let c = std.text.split(data[i],",")
+        assert c.len() == 10 && integer(c[0])? == nodes && integer(c[1])? == steps && integer(c[3])? == i
+        assert number(c[2])? == number(ratio)? && number(c[6])? > 0.0 && absolute(number(c[7])?) < 0.5
+        assert number(c[4])? < number(c[5])?
+        level = std.num.max(level,absolute(number(c[8])?))
+        energy = std.num.max(energy,absolute(number(c[9])?-1.0))
+        if i == 40 {
+            let range = 50.0*(number(c[5])?-number(c[4])?)
+            row = "$ratio\t$nodes\t$steps\t${100.0*number(c[6])?}\t$range\t${c[7]}\t$level\t$energy\n"
+        }
+    }
+    row
+}
+
+priv fn reduce(root: str,out: str,archive: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let observed = "${table_header("base")}\n"
+    let transport = "${table_header("transport")}\n"
+    let surface = "${table_header("trace")}\n"
+    let column = "${table_header("column")}\n"
+    let seeds = "${table_header("seeded")}\n"
+    let refs = "$REFOUT\n"
+    let known = Vec.new<str>()
+    let files = Vec.new<str>()
+    let cases = std.text.lines(std.sys.Fs.read_text("$root/cases.txt")?)
+    let count = 0u64
+    for line in cases { if line != "" { count += 1 } }
+    assert count == 188 || count == 1
+    for line in cases {
+        if line == "" { continue }
+        let q = parse_job(line)?
+        let file = filename(q)
+        for other in files { assert file != other }
+        files.push(move file)
+        let fresh = true
+        for r in known { if q.ratio == r { fresh = false } }
+        if fresh {
+            for kind in ["base","space","time","fine"] { refs.push(reference(root,q.ratio,kind)?) }
+            known.push(q.ratio.clone())
+        }
+        if q.group == "reserved" {
+            column.push(trajectory(root,q,"current","stock",archive)?)
+            column.push(trajectory(root,q,"current","column",archive)?)
+            continue
+        }
+        let small = q.cells == 48 || q.cells == 72
+        for rule in ["prior","current"] {
+            if q.group == "height" || q.group == "lattice" { column.push(trajectory(root,q,rule,"column",archive)?) }
+            if q.group == "height" {
+                for kind in ["trace","unit","nominal"] { surface.push(trajectory(root,q,rule,kind,archive)?) }
+            } else {
+                observed.push(trajectory(root,q,rule,"base",archive)?)
+                if small && (q.group == "scan" || q.group == "lattice") {
+                    transport.push(trajectory(root,q,rule,"transport",archive)?)
+                    if count == 188 && rule == "current" && q.n == 32 {
+                        seeds.push(trajectory(root,q,rule,"seeded",archive)?)
+                    }
+                }
+            }
+        }
+        if q.zero { observed.push(trajectory(root,q,"zero","base",archive)?) }
+    }
+    assert files.len() == count
+    if count == 188 {
+        short_controls(root,out,archive)?
+        write_table(out,"static.tsv",std.sys.Fs.read_text("$root/data/static.tsv")?)?
+        write_table(out,"paired.tsv",std.sys.Fs.read_text("$root/data/paired.tsv")?)?
+    }
+    write_table(out,"observations.tsv",observed)?
+    write_table(out,"transport.tsv",transport)?
+    write_table(out,"surface.tsv",surface)?
+    write_table(out,"column.tsv",column)?
+    write_table(out,"seeding.tsv",seeds)?
+    write_table(out,"reference.tsv",refs)?
+}
+
+test "damping tables unwrap either phase crossing and preserve paired order" {
+    assert unwrap(0.49,-0.48) == 1.0 && unwrap(-0.46,0.45) == -1.0 && unwrap(-0.01,0.02) == 0.0
+    assert join_fields(["first","second","third"]) == "first\tsecond\tthird"
+}

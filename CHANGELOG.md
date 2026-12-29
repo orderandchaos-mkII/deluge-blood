@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.2 (2026-12-29)
+
+This patch publishes the [standing-wave study](docs/DAMPING.md) and checks its results during release verification. The study measures v1.2.1. The solver, renderer, defaults, file formats and host ABI are unchanged.
+
+- Test how marker placement affects the surface used for pressure. Pairing initial offsets reduced peak speed in all 16 jittered still-water cases. None of the 12 moving waves improved in both amplitude and phase. The experimental methods remain outside the libraries.
+- Include the [sources and equations](research/damping/METHODS.md), Blood analysis, case lists and tables. Download the [illustrated report](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/Deluge-Standing-Waves.pdf) and [reproduction archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/Deluge-v1.2.1-Standing-Waves.zip) for the raw histories.
+- Create output directories from the actual job list, copy the worker before launching a run and reject incomplete case lists. Rebuild five summary tables and two plots from the saved observations.
+
 ## v1.2.1 (2026-12-29)
 
 This patch improves the timing of standing gravity waves and reduces peak speeds in the still-water tests. Public Blood entry points, option defaults, checkpoint and frame formats and the host ABI are unchanged. Rebuild simulation caches when changing versions within a shot.

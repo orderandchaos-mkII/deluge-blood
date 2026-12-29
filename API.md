@@ -1,6 +1,6 @@
 # Deluge and Optics 1.2 API
 
-`deluge.VERSION` and `optics.VERSION` are both `"1.2.1"`. The two libraries depend only on the Blood standard library at runtime. The [examples](README.md#use-the-solver-independently) cover a complete application. The [transfer study](docs/TRANSFER.md), [stability study](docs/STABILITY.md), [free-surface study](docs/FREE_SURFACE.md) and [1.1.0 audit](docs/AUDIT.md) cover numerical assumptions and measured limits.
+`deluge.VERSION` and `optics.VERSION` are both `"1.2.2"`. The two libraries depend only on the Blood standard library at runtime. The [examples](README.md#use-the-solver-independently) cover a complete application. The [transfer study](docs/TRANSFER.md), [stability study](docs/STABILITY.md), [free-surface study](docs/FREE_SURFACE.md) and [1.1.0 audit](docs/AUDIT.md) cover numerical assumptions and measured limits.
 
 ## Compatibility
 
@@ -21,8 +21,8 @@ Recreate the same grid, options, static geometry, boundaries and external body s
 Install from the tagged Git repository with Blood 0.0.22. `optics` depends on `deluge`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.1 --name=deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.1 --name=optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.2 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.2 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -38,7 +38,7 @@ Package {
             name: "deluge"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.2.1"
+                tag: "v1.2.2"
                 path: "fluid"
             }
             caps: [.Scheduler]
@@ -47,7 +47,7 @@ Package {
             name: "optics"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.2.1"
+                tag: "v1.2.2"
                 path: "render"
             }
             caps: [.Scheduler]
@@ -160,7 +160,7 @@ Create one `history = optics.SvgfHistory.new()` per camera. The call `history.re
 
 [`deluge.cabi`](extras/cabi/) implements the fixed 1.x host ABI in Blood. `deluge_abi_version()` returns `0x0100_0000`. The generated header preserves `SimConfigC`, `BoxC`, `RenderConfigC`, `LiquidC` and six exports. State is passed as checkpoint bytes owned by the caller. On `deluge_checkpoint_step` success the return value is the marker count and `out_ckp_len[0]` is the checkpoint byte count. On `-6` that slot reports the required **number of markers**, so allocate three floats per marker. On `-4` it reports the required **checkpoint bytes**. Retry with the original checkpoint. Each of those failures leaves both output buffers intact.
 
-The release includes the [generated host header](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/deluge.h) and a [WebAssembly module](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/deluge.wasm) for runtimes with SIMD128. The module needs no imports. A WebAssembly host should allocate in linear memory and refresh typed array views after any call that can grow it. See the [executable host example](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.2.1/.github/workflows/ci.yml) for buffer lengths, checkpoint retry and rendering.
+The release includes the [generated host header](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/deluge.h) and a [WebAssembly module](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/deluge.wasm) for runtimes with SIMD128. The module needs no imports. A WebAssembly host should allocate in linear memory and refresh typed array views after any call that can grow it. See the [executable host example](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.2.2/.github/workflows/ci.yml) for buffer lengths, checkpoint retry and rendering.
 
 [`deluge.gpu`](extras/gpu/) provides shared buffer layouts, Metal and WGSL preview kernels, active-block classification and a fixed-point WGSL transfer example. [The demo](demos/README.md#interactive-webgpu-preview) captures a field in Blood and renders it in a browser. The full solver and reference renderer run on the CPU.
 

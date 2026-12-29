@@ -1,0 +1,291 @@
+// Additional tests of the column experiment. Keep the original driver
+// measurements and added depth diagnostics, with one row per paired case.
+namespace damping
+
+priv const TANK: str = "transfer,cells,depth_quarters,seed,mx,my,markers,steps,period_seconds,crossings,period_ratio,harmonic_amplitude,phase_cycles,max_speed_ratio"
+priv const REST: str = "transfer,cells,seed,markers,steps,head_rms_cells,head_max_cells,first_speed,peak_speed,peak_step,peak_sideways,peak_rms,mean_rms,last_rms"
+
+priv fn control_header(square: bool) -> str {
+    let fields = std.text.split(if square { TANK } else { REST },",")
+    let first = if square { 7u64 } else { 4u64 }
+    let header = join_fields(fields[..first])
+    for policy in ["base","new"] {
+        for j in first..fields.len() { header.push("\t$policy-${fields[j]}") }
+    }
+    for name in std.text.split(COLUMN,",") { header.push("\t$name") }
+    header
+}
+
+priv fn control_rows(root: str,n: u64,seed: u64,method: str,depth: u64,archive: str,paired: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let square = depth != 0
+    let group = if square { "modes" } else if paired { "paired" } else { "balance" }
+    let name = "$n-$seed-$method-$depth.csv"
+    let a = std.sys.Fs.read_text("$root/data/$group-original/$name")?
+    let b = std.sys.Fs.read_text("$root/data/$group-column/$name")?
+    if square && archive != "" {
+        assert a == std.sys.Fs.read_text("$archive/updated/mode-$n-$depth-$seed-$method.csv")?
+    }
+    let lines = std.text.lines(a)
+    let other = std.text.lines(b)
+    let count = if square { 4u64 } else { 1u64 }
+    let header = if square { TANK } else { REST }
+    assert lines[0] == header && other[0] == "$header,$COLUMN"
+    let out = ""
+    let total = 0u64
+    for i in 1..lines.len() {
+        if lines[i] == "" { continue }
+        total += 1
+        let r = std.text.split(lines[i],",")
+        let t = std.text.split(other[i],",")
+        assert r.len() == 14 && t.len() == 19 && i <= count && r[0] == method && integer(r[1])? == n
+        let shared = if square { 7u64 } else { 4u64 }
+        for j in 0..shared { assert r[j] == t[j] }
+        for j in 1..14u64 { let _ = number(r[j])? }
+        for j in 1..19u64 { let _ = number(t[j])? }
+        let steps = integer(t[shared])?
+        assert steps > 0 && integer(t[14])? == steps*n*(if square { n } else { n/8 })
+        assert integer(t[16])? <= integer(t[15])? && integer(t[15])? <= integer(t[14])?
+        if square {
+            assert integer(r[2])? == depth && integer(r[3])? == seed && integer(r[6])? == n*n*n*2*depth
+            assert integer(r[4])? == [0u64,1,2,1][i-1] && integer(r[5])? == [1u64,1,1,2][i-1]
+            assert r[8] == t[8] && integer(r[9])? <= 3 && integer(t[9])? <= 3
+        } else {
+            assert integer(r[2])? == seed && integer(r[3])? == n*n*n/2
+        }
+        out.push("${join_fields(r)}\t${join_fields(t[shared..])}\n")
+    }
+    assert total == count && lines.len() == other.len()
+    out
+}
+
+priv fn short_controls(root: str,out: str,archive: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let rest = "${control_header(false)}\n"
+    let pairs = "${control_header(false)}\n"
+    let tank = "${control_header(true)}\n"
+    for method in ["apic","filtered"] {
+        for n in [32u64,48] {
+            for seed in [0u64,49979687,67867967,86028121,104395301] {
+                rest.push(control_rows(root,n,seed,method,0,archive,false)?)
+                pairs.push(control_rows(root,n,seed,method,0,archive,true)?)
+            }
+        }
+        for n in [16u64,32] {
+            for depth in 1..=3u64 {
+                for seed in [0u64,6791] {
+                    tank.push(control_rows(root,n,seed,method,depth,archive,false)?)
+                }
+            }
+        }
+    }
+    write_table(out,"balance.tsv",rest)?
+    write_table(out,"square.tsv",tank)?
+    write_table(out,"paired-balance.tsv",pairs)?
+}
+
+priv fn control_dimension(c: [str],square: bool,index: u64) -> str {
+    if index == 0 { return "all" }
+    if index == 1 { return "grid-${c[1]}" }
+    if index == 2 { return c[0].clone() }
+    if index == 3 { return if c[if square { 3u64 } else { 2u64 }] == "0" { "regular" } else { "jitter" } }
+    if index == 4 { return "depth-${c[2]}" }
+    "mode-${c[4]}-${c[5]}"
+}
+
+priv fn validate_short_case(c: [str],h: [str],square: bool,j: u64) fails { std.Malformed,std.Overflow } {
+    let split = if square { 48u64 } else { 10u64 }
+    assert c[0] == (if j < split { "apic" } else { "filtered" })
+    for i in 1..c.len() { let _ = number(c[i])? }
+    let n = integer(c[1])?
+    if square {
+        assert n == [16u64,32][(j%48)/24]
+        let depth = ((j%24)/8)+1
+        assert integer(c[2])? == depth && integer(c[3])? == [0u64,6791][(j%8)/4]
+        assert integer(c[4])? == [0u64,1,2,1][j%4] && integer(c[5])? == [1u64,1,1,2][j%4]
+        assert integer(c[6])? == n*n*n*2*depth
+        assert field(h,c,"base-period_seconds")? == field(h,c,"new-period_seconds")?
+        for tag in ["base","new"] {
+            let crossings = field(h,c,"$tag-crossings")?
+            assert crossings >= 0.0 && crossings <= 3.0
+            assert (crossings == 3.0) == (field(h,c,"$tag-period_ratio")? > 0.0)
+            assert field(h,c,"$tag-harmonic_amplitude")? > 0.0 && field(h,c,"$tag-max_speed_ratio")? > 0.0
+        }
+    } else {
+        assert n == [32u64,48][(j%10)/5]
+        assert integer(c[2])? == [0u64,49979687,67867967,86028121,104395301][j%5]
+        assert integer(c[3])? == n*n*n/2
+        for tag in ["base","new"] {
+            assert field(h,c,"$tag-peak_step")? <= field(h,c,"$tag-steps")?
+            assert field(h,c,"$tag-peak_speed")? >= field(h,c,"$tag-first_speed")?
+            assert field(h,c,"$tag-peak_rms")? >= field(h,c,"$tag-last_rms")?
+        }
+    }
+    let width = if square { n } else { n/8 }
+    assert field(h,c,"columns")? == field(h,c,"new-steps")?*(n*width).to_f64()
+    assert field(h,c,"clipped")? <= field(h,c,"resolved")? && field(h,c,"resolved")? <= field(h,c,"columns")?
+}
+
+// A continuous lossless sine with the same initial velocity and the
+// measured period. Project it only over the second linear period.
+priv fn cardinal(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    std.f64.sin(x)/x
+}
+
+priv fn timing(r: f64) -> f64 {
+    assert r > 0.0
+    let a = std.f64.PI*(1.0/r-1.0)
+    let u = cardinal(a)
+    let v = cardinal(a+2.0*std.f64.PI)
+    let x = r*std.f64.cos(3.0*a)*(u-v)
+    let y = r*std.f64.sin(3.0*a)*(u+v)
+    100.0*std.f64.sqrt(x*x+y*y)
+}
+
+test "lossless timing control agrees with integration at both signs of period error" {
+    assert absolute(timing(1.0)-100.0) < 1.0e-12
+    for r in [0.94f64,1.06] {
+        let x = 0.0f64
+        let y = 0.0f64
+        let n = 4096u64
+        for k in 0..=n {
+            let t = 2.0*std.f64.PI*(1.0+k.to_f64()/n.to_f64())
+            let w = if k == 0 || k == n { 1.0f64 } else if k%2 == 1 { 4.0f64 } else { 2.0f64 }
+            let a = w*r*std.f64.sin(t/r)
+            x += a*std.f64.sin(t)
+            y += a*std.f64.cos(t)
+        }
+        let value = 200.0*std.f64.sqrt(x*x+y*y)/(3.0*n.to_f64())
+        assert absolute(timing(r)-value) < 1.0e-9
+    }
+}
+
+priv fn control_summary(root: str,square: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let table = if square { "square" } else { "balance" }
+    let text = std.sys.Fs.read_text("$root/$table.tsv")?
+    let rows = std.text.lines(text)
+    assert rows[0] == control_header(square)
+    let header = std.text.split(rows[0],"\t")
+    let out = ""
+    let groups = Vec.new<str>()
+    let count = 0u64
+    let dimensions = if square { 6u64 } else { 4u64 }
+    for i in 1..rows.len() {
+        if rows[i] == "" { continue }
+        let c = std.text.split(rows[i],"\t")
+        assert c.len() == header.len()
+        validate_short_case(c,header,square,count)?
+        count += 1
+        for j in 0..dimensions {
+            let label = control_dimension(c,square,j)
+            let known = false
+            for s in groups { if label == s { known = true } }
+            if !known { groups.push(move label) }
+        }
+    }
+    assert count == (if square { 96u64 } else { 20u64 })
+    let metrics = std.text.split(if square {
+        "period_ratio,harmonic_amplitude,phase_cycles,max_speed_ratio,harmonic_points,timing_points,residual_points,abs_miss"
+    } else { "peak_speed,peak_rms,mean_rms,last_rms,head_rms_cells,first_speed" },",")
+    for group in groups {
+        for name in metrics {
+            let left = Vec.new<f64>()
+            let right = Vec.new<f64>()
+            let changes = Vec.new<f64>()
+            let missing = 0u64
+            let timing_case = name == "timing_points" || name == "residual_points" || name == "abs_miss"
+            for i in 1..rows.len() {
+                if rows[i] == "" { continue }
+                let c = std.text.split(rows[i],"\t")
+                let include = false
+                for j in 0..dimensions { if group == control_dimension(c,square,j) { include = true } }
+                if !include { continue }
+                if (name == "period_ratio" || timing_case) && (field(header,c,"base-crossings")? != 3.0 || field(header,c,"new-crossings")? != 3.0) {
+                    missing += 1
+                    continue
+                }
+                let column = if timing_case || name == "harmonic_points" { "harmonic_amplitude" } else { name }
+                let a = field(header,c,"base-$column")?
+                let b = field(header,c,"new-$column")?
+                if timing_case || name == "harmonic_points" { a *= 100.0; b *= 100.0 }
+                if timing_case {
+                    let first = timing(field(header,c,"base-period_ratio")?)
+                    let last = timing(field(header,c,"new-period_ratio")?)
+                    if name == "timing_points" { a = first; b = last }
+                    else { a -= first; b -= last }
+                }
+                if name == "period_ratio" || name == "harmonic_amplitude" {
+                    a = 100.0*absolute(a-1.0)
+                    b = 100.0*absolute(b-1.0)
+                }
+                if name == "phase_cycles" { a = absolute(a); b = absolute(b) }
+                changes.push(if name == "abs_miss" { absolute(b-a) } else { b-a })
+                left.push(a)
+                right.push(b)
+            }
+            if changes.is_empty() {
+                out.push("$table\t$group\t$name\t0\t$missing\tNA\tNA\tNA\tNA\tNA\t0\t0\t0\n")
+            } else {
+                let w = describe(mut changes)
+                let a = describe(mut left)
+                let b = describe(mut right)
+                let ends = if name == "abs_miss" { "NA\tNA" } else { "${a.mid}\t${b.mid}" }
+                out.push("$table\t$group\t$name\t${w.n}\t$missing\t$ends\t${w.lo}\t${w.mid}\t${w.hi}\t${w.lower}\t${w.n-w.lower-w.higher}\t${w.higher}\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn controls(root: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let s = "panel\tgroup\tmetric\tn\tmissing\tbase_median\tnew_median\tmin\tmedian\tmax\tnegative\tzero\tpositive\n"
+    s.push(control_summary(root,false)?)
+    s.push(control_summary(root,true)?)
+    write_table(root,"controls.tsv",s)?
+    layout_comparisons(root)?
+}
+
+// Compare equal seeds while changing only the initial horizontal pairing,
+// then compare pressure rules on those same paired layouts. The regular
+// cases must be identical to their original trajectories, so report only
+// the 16 nontrivial comparisons in each group.
+priv fn layout_comparisons(root: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let a = std.text.lines(std.sys.Fs.read_text("$root/balance.tsv")?)
+    let b = std.text.lines(std.sys.Fs.read_text("$root/paired-balance.tsv")?)
+    assert a[0] == b[0] && a[0] == control_header(false) && a.len() == b.len()
+    let header = std.text.split(a[0],"\t")
+    let out = "from\tto\tmetric\tn\tfrom_median\tto_median\tmin\tmedian\tmax\tnegative\tzero\tpositive\n"
+    for i in 1..=20u64 {
+        let original = std.text.split(a[i],"\t")
+        let paired = std.text.split(b[i],"\t")
+        assert original.len() == header.len() && paired.len() == header.len()
+        for k in 0..4u64 { assert original[k] == paired[k] }
+        validate_short_case(paired,header,false,i-1)?
+        if paired[2] == "0" { assert a[i] == b[i] }
+    }
+    let labels = ["original-local","original-column","paired-local","paired-column"]
+    for j in 0..3u64 {
+        let l = [0u64,1,2][j]
+        let r = [2u64,3,3][j]
+        for name in ["head_rms_cells","first_speed","peak_speed","peak_rms","mean_rms","last_rms"] {
+            let left = Vec.new<f64>()
+            let right = Vec.new<f64>()
+            let changes = Vec.new<f64>()
+            for i in 1..=20u64 {
+                let original = std.text.split(a[i],"\t")
+                let paired = std.text.split(b[i],"\t")
+                if paired[2] == "0" { continue }
+                let values = [field(header,original,"base-$name")?,field(header,original,"new-$name")?,
+                              field(header,paired,"base-$name")?,field(header,paired,"new-$name")?]
+                left.push(values[l])
+                right.push(values[r])
+                changes.push(values[r]-values[l])
+            }
+            let prev = describe(mut left)
+            let next = describe(mut right)
+            let v = describe(mut changes)
+            assert v.n == 16
+            out.push("${labels[l]}\t${labels[r]}\t$name\t${v.n}\t${prev.mid}\t${next.mid}\t${v.lo}\t${v.mid}\t${v.hi}\t${v.lower}\t${v.n-v.lower-v.higher}\t${v.higher}\n")
+        }
+    }
+    write_table(root,"layout.tsv",out)?
+}

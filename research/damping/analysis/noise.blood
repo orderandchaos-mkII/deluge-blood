@@ -1,0 +1,224 @@
+// Initial height noise under independent or paired jitter. See NOISE.md and PAIRS.md.
+// This calculation uses no observations to set the predicted scale.
+namespace damping
+
+priv const STATIC_FIELDS: str = "width\tlength\tdepth\tmethod\tseed\tcolumns\tresolved\tclipped\tlocal_bias\tnew_bias\tlocal_ms\tdeposit_ms\tretained_ms\tcross\tnew_ms\tmax_residual"
+
+@derive(Copy)
+priv struct AxisNoise {
+    cosine: f64
+    mean2: f64
+    variance: f64
+    even: f64
+}
+
+priv fn axis_noise(mode: u64,n: u64,a: f64) -> AxisNoise {
+    let q = mode.to_f64()*std.f64.PI/n.to_f64()
+    let x = std.f64.cos(q)
+    let sin2 = std.f64.sin(q)*std.f64.sin(q)
+    let u = a*a/3.0
+    let z = 1.0-(1.0-x)*(5.0/16.0+u)
+    let v = a*a/12.0+4.0*a*a*a*a/45.0
+    AxisNoise { cosine:x,mean2:z*z+sin2/16.0,variance:(1.0-x)*(1.0-x)*v+sin2*u,
+                even:4.0*a*a*a*a*(1.0-x)*(1.0-x)/45.0 }
+}
+
+// Variance relative to the common depth and particle-count factor.
+// There are four pair means per cell or eight independent contributions.
+priv fn modal_variance(p: AxisNoise,q: AxisNoise,paired: bool) -> f64 {
+    if paired {
+        let odd = (p.variance-p.even)*(q.variance-q.even)
+        2.0*(p.even*q.mean2+p.mean2*q.even+p.even*q.even+odd)
+    } else {
+        p.variance*q.mean2+p.mean2*q.variance+p.variance*q.variance
+    }
+}
+
+priv fn predicted(w: u64,n: u64,d: u64,filtered: bool,a: f64,paired: bool) -> f64 {
+    let c = 7.0f64/24.0+(if filtered { 33.0f64/112.0 } else { 0.0f64 })
+    let variance = 0.0f64
+    for x in 0..w {
+        let p = axis_noise(x,w,a)
+        for y in 0..n {
+            let q = axis_noise(y,n,a)
+            let s = 0.5+0.25*(p.cosine+q.cosine)
+            let f = s
+            for _ in 0..4u64 { f *= f }
+            f *= 1.0+(1.0+8.0*c)*(1.0-s)
+            variance += f*f*modal_variance(p,q,paired)
+        }
+    }
+    std.f64.sqrt(variance*d.to_f64()/(8*w*n).to_f64())
+}
+
+priv fn static_summary(root: str,rows: [str],base_rows: [str],paired: bool) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let extra = if paired { "\thorizontal_pairs" } else { "" }
+    assert rows[0] == "$STATIC_FIELDS$extra" && rows.len() == base_rows.len()
+    let out = "width\tlength\tdepth\tmethod\tlayouts\tcolumns\tresolved\tclipped\tprediction\tdeposit_rms\tdeviation_percent\tlocal_rms\tretained_rms\tcovariance\tnew_rms\tincreases\tmax_residual\tms_residual"
+    if paired { out.push("\tdeposit_lower\tlocal_lower\tnew_lower") }
+    out.push("\n")
+    let i = 1u64
+    for k in 0..6u64 {
+        let w = [4u64,4,4,6,16,32][k]
+        let n = [32u64,32,32,48,16,32][k]
+        let d = [8u64,16,24,24,8,16][k]
+        for name in ["apic","filtered"] {
+            let forecast = predicted(w,n,d,name == "filtered",0.49*0.72/2.0,paired)
+            let sums = [0.0f64;5]
+            let count = 0u64
+            let peak = 0.0f64
+            let clips = 0u64
+            let lower = [0u64;3]
+            for j in 0..128u64 {
+                let t = std.text.split(rows[i],"\t")
+                if paired {
+                    assert t.len() == 17 && integer(t[16])? == w*n*d*4
+                    let orig = std.text.split(base_rows[i],"\t")
+                    for k0 in 0..5u64 { assert t[k0] == orig[k0] }
+                    for k0 in 0..3u64 {
+                        let idx = [11u64,10,14][k0]
+                        if number(t[idx])? < number(orig[idx])? { lower[k0] += 1 }
+                    }
+                } else { assert t.len() == 16 }
+                assert t[3] == name && integer(t[4])? == 125000003+104729*j
+                assert integer(t[0])? == w && integer(t[1])? == n && integer(t[2])? == d
+                assert integer(t[5])? == w*n && integer(t[6])? == w*n && integer(t[7])? <= w*n
+                clips += integer(t[7])?
+                let _ = number(t[8])?
+                let _ = number(t[9])?
+                for idx in 0..5u64 {
+                    let v = number(t[10+idx])?
+                    if idx != 3 { assert v >= 0.0 }
+                    sums[idx] += v
+                }
+                if number(t[14])? > number(t[10])? { count += 1 }
+                peak = std.num.max(peak,number(t[15])?)
+                i += 1
+            }
+            let base = std.f64.sqrt(sums[0]/128.0)
+            let b = std.f64.sqrt(sums[1]/128.0)
+            let remain = std.f64.sqrt(sums[2]/128.0)
+            let cov = sums[3]/128.0
+            let err = std.f64.sqrt(sums[4]/128.0)
+            let gap = absolute(sums[4]-sums[1]-sums[2]-2.0*sums[3])/128.0
+            if clips == 0 { assert peak < 1.0e-7 && gap < 1.0e-8 }
+            let cells = 128*w*n
+            out.push("$w\t$n\t$d\t$name\t128\t$cells\t$cells\t$clips\t$forecast\t$b\t${100.0*(b/forecast-1.0)}\t$base\t$remain\t$cov\t$err\t$count\t$peak\t$gap")
+            if paired { out.push("\t${lower[0]}\t${lower[1]}\t${lower[2]}") }
+            out.push("\n")
+        }
+    }
+    for j in i..rows.len() { assert rows[j] == "" }
+    write_table(root,if paired { "paired-noise.tsv" } else { "noise.tsv" },out)?
+}
+
+priv fn initial_noise(root: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let a = std.text.lines(std.sys.Fs.read_text("$root/static.tsv")?)
+    let b = std.text.lines(std.sys.Fs.read_text("$root/paired.tsv")?)
+    static_summary(root,a,a,false)?
+    static_summary(root,b,a,true)?
+}
+
+test "initial pressure noise vanishes for a lattice and adds in variance by layer" {
+    assert predicted(4,32,16,false,0.0,false) == 0.0
+    let thin = predicted(4,32,8,false,0.1764,false)
+    let thick = predicted(4,32,24,false,0.1764,false)
+    assert thin > 0.0 && absolute(thick*thick/(thin*thin)-3.0) < 1.0e-12
+    assert axis_noise(0,32,0.1764).variance == 0.0
+}
+
+// Three Gauss nodes integrate a squared quadratic kernel exactly.
+// Apply the three stencil weights directly, with a duplicated end point.
+priv fn quadrature_value(mode: u64,n: u64,sub: u64,node: u64,a: f64) -> f64 {
+    let i = sub/2
+    let l = if i == 0 { i } else { i-1 }
+    let r = if i+1 == n { i } else { i+1 }
+    let k = mode.to_f64()*std.f64.PI/n.to_f64()
+    let t = [0.25f64,0.75][sub%2]+(node.to_f64()-1.0)*a*std.f64.sqrt(0.6)
+    let left = 0.5*(1.0-t)*(1.0-t)
+    let right = 0.5*t*t
+    let z = left*std.f64.cos(k*(l.to_f64()+0.5))+(1.0-left-right)*std.f64.cos(k*(i.to_f64()+0.5))+
+            right*std.f64.cos(k*(r.to_f64()+0.5))
+    if mode == 0 { z } else { std.f64.sqrt(2.0)*z }
+}
+
+priv fn quad_weight(node: u64) -> f64 { [5.0f64,8.0,5.0][node]/18.0 }
+
+priv fn integrate_mode(mode: u64,n: u64,a: f64) -> AxisNoise {
+    let m = 0.0f64
+    let v = 0.0f64
+    let even = 0.0f64
+    for i in 0..2*n {
+        let first = 0.0f64
+        let second = 0.0f64
+        let values = [0.0f64;3]
+        for j in 0..3u64 {
+            let value = quadrature_value(mode,n,i,j,a)
+            values[j] = value
+            first += quad_weight(j)*value
+            second += quad_weight(j)*value*value
+        }
+        m += first*first
+        v += second-first*first
+        for j in 0..3u64 {
+            let e = 0.5*(values[j]+values[2-j])-first
+            even += quad_weight(j)*e*e
+        }
+    }
+    let k = mode.to_f64()*std.f64.PI/n.to_f64()
+    AxisNoise { cosine:std.f64.cos(k),mean2:m/(2*n).to_f64(),variance:v/(2*n).to_f64(),even:even/(2*n).to_f64() }
+}
+
+test "initial pressure noise second moments match separate integration for every mode" {
+    for n in [4u64,6,16,32,48] {
+        for mode in 0..n {
+            let exact = axis_noise(mode,n,0.1764)
+            let quadrature = integrate_mode(mode,n,0.1764)
+            assert absolute(exact.mean2-quadrature.mean2) < 1.0e-13
+            assert absolute(exact.variance-quadrature.variance) < 1.0e-13
+            assert absolute(exact.even-quadrature.even) < 1.0e-13
+            assert exact.even >= 0.0 && exact.even <= exact.variance
+        }
+    }
+}
+
+test "opposite horizontal offsets match direct product quadrature and reduce each nonconstant mode" {
+    // Reflect both axes together. Reflecting each independently would
+    // remove the odd-odd term and correspond to a different placement.
+    let w = 4u64
+    let n = 5u64
+    for a in [0.0f64,0.1764,0.25] {
+        for x in 0..w {
+            for y in 0..n {
+                let p = axis_noise(x,w,a)
+                let q = axis_noise(y,n,a)
+                let single = modal_variance(p,q,false)
+                let pair = modal_variance(p,q,true)
+                let d = p.variance-2.0*p.even
+                let e = q.variance-2.0*q.even
+                assert absolute(single-pair-(d*(q.mean2-e)+p.mean2*e)) < 1.0e-14
+                if a == 0.0 || (x == 0 && y == 0) { assert pair == 0.0 && single == 0.0 }
+                else { assert pair >= 0.0 && pair < single }
+                let sum = 0.0f64
+                for i in 0..2*w {
+                    for j in 0..2*n {
+                        let mean = 0.0f64
+                        let ms = 0.0f64
+                        for u in 0..3u64 {
+                            for v in 0..3u64 {
+                                let f = quadrature_value(x,w,i,u,a)*quadrature_value(y,n,j,v,a)
+                                let g = quadrature_value(x,w,i,2-u,a)*quadrature_value(y,n,j,2-v,a)
+                                let z = (f+g)*0.5
+                                let weight = quad_weight(u)*quad_weight(v)
+                                mean += weight*z
+                                ms += weight*z*z
+                            }
+                        }
+                        sum += ms-mean*mean
+                    }
+                }
+                assert absolute(2.0*sum/(4*w*n).to_f64()-pair) < 1.0e-13
+            }
+        }
+    }
+}

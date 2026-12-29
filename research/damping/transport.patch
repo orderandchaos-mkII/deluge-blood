@@ -1,0 +1,35 @@
+--- a/demos/waves/main.blood
++++ b/demos/waves/main.blood
+@@ -143,7 +143,9 @@
+     let signal = WaveSignal {}
+     let drift = TransferWindow {}
++    let probe = deluge.TransportStudy.new(s,omega*a)
+     while s.time < period*duration && r.crossings < 3 {
+         let dt = channel_step(s,period,intervals)
+-        s.step(dt)
++        assert dt == (period/intervals.to_f64()).to_f32()
++        deluge.transport_step(mut s,mut probe,dt)
+         assert s.particles.len() == n0 && s.tick < 100000
+         let value = (harmonic(s)-start)/amplitude.to_f64()
+@@ -170,5 +172,5 @@
+                     let amount = if jitter { 0.72f32 } else { 0.0f32 }
+                     let tail = if settings.study {
+-                        ",${settings.fraction},${settings.filter},${drift.rms},${drift.min_height},${drift.max_height},$harmonic_amplitude,$lead"
++                        ",${settings.fraction},${settings.filter},${drift.rms},${drift.min_height},${drift.max_height},$harmonic_amplitude,$lead${probe.tail()}"
+                     } else { "" }
+                     std.sys.Stdio.write_out("$transfer,$amount,$seed,$width,$intervals,$n,$mode,$amplitude,${window.number},${s.tick},${window.trough},${window.crest},${window.peak},${local.most},${local.depth},${energy.transverse},${energy.low},${energy.high}$tail\n")?
+@@ -233,4 +235,5 @@
+ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
+     let args = std.os.args()
++    if args.len() != 9 || args[0] != "transfer" || args[8] != "gravity" { fail std.Malformed { at:0 } }
+     if !args.is_empty() && args[0] == "reference" { reference_run(args)?; return }
+     if !args.is_empty() && args[0] == "modes" { modes_run(args)?; return }
+--- a/demos/waves/transfer.blood
++++ b/demos/waves/transfer.blood
+@@ -3,5 +3,5 @@
+ namespace waves
+
+-priv const TRANSFER_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles\n"
++priv const TRANSFER_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles,added_K,peak_increment,skipped\n"
+
+ @derive(Copy)

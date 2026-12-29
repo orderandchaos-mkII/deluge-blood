@@ -1,0 +1,28 @@
+// Evaluate the actual wave initial condition on the paired layout.
+// Changing x and y alone would incorrectly advect the initial velocity.
+namespace deluge
+
+pub fn Solver.seed_paired_wave(mut s: Solver,sample: (f32,f32,f32) -> Option<[f32;3]>) {
+    s.seed { x,y,z => sample(x,y,z) }
+    s.pair_horizontal_offsets()
+    for i in 0..s.particles.len() {
+        let v = sample(s.particles.x[i],s.particles.y[i],s.particles.z[i])
+        assert v is .Some(_)
+        if v is .Some(q) {
+            if i%8 < 4 {
+                assert q[0] == s.particles.vx[i] && q[1] == s.particles.vy[i] && q[2] == s.particles.vz[i]
+            }
+            s.particles.vx[i] = q[0]
+            s.particles.vy[i] = q[1]
+            s.particles.vz[i] = q[2]
+        }
+    }
+}
+
+test "paired wave markers sample all velocity components at the new positions" {
+    let g = Grid.new(0.5,1.0,1.0,0.125)
+    let s = Solver.new(g,1024,Options { seeding:.Stratified { seed:17011,jitter:0.72 } })
+    s.seed_paired_wave { x,y,z => if z < 0.5 { .Some([x,y,z]) } else { .None } }
+    let p = s.particles.view_of()
+    assert p.x.len() == 1024 && p.x == p.vx && p.y == p.vy && p.z == p.vz
+}

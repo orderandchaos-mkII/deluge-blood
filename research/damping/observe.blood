@@ -1,0 +1,325 @@
+// Copied into a temporary v1.2.1 solver. The regular entry points stay intact.
+// Equal-mass, single-phase, inviscid, closed gravity channel only.
+namespace deluge
+
+@derive(Copy)
+priv struct Moments {
+    h: f64 = 0.0
+    v: f64 = 0.0
+    speed2: f64 = 0.0
+    height: f64 = 0.0
+    affine: f64 = 0.0
+}
+
+priv fn squared(x: f64) -> f64 { x*x }
+priv fn mode_norm(x: Moments) -> f64 { x.h*x.h+x.v*x.v }
+
+@inline
+priv fn hat_variance(x: f32) -> f64 {
+    let d = (x-x.to_u64().to_f32()).to_f64()
+    d*(1.0-d)
+}
+
+// Sum the within-stencil affine variance for each face lattice. The
+// components of c are velocity increments per cell, already scaled by h.
+priv fn affine_variance(p: Particle.SoA,c: [f32],g: Grid) -> f64 {
+    if c.is_empty() { return 0.0 }
+    assert c.len() == 9*p.len()
+    let v = p.view_of()
+    let inv = 1.0/g.h
+    let half = 0.5*g.nx.to_f32()
+    let total = 0.0f64
+    for i in 0..p.len() {
+        let x = v.x[i]*inv+half
+        let y = v.y[i]*inv+2.0
+        let z = v.z[i]*inv+2.0
+        let r = 9*i
+        total += hat_variance(x)*squared(c[r].to_f64())+
+                 hat_variance(y)*squared(c[r+4].to_f64())+
+                 hat_variance(z)*squared(c[r+8].to_f64())+
+                 hat_variance(x-0.5)*(squared(c[r+3].to_f64())+squared(c[r+6].to_f64()))+
+                 hat_variance(y-0.5)*(squared(c[r+1].to_f64())+squared(c[r+7].to_f64()))+
+                 hat_variance(z-0.5)*(squared(c[r+2].to_f64())+squared(c[r+5].to_f64()))
+    }
+    total
+}
+
+@derive(Copy)
+priv struct Units {
+    k: f64
+    height_scale: f64
+    speed_scale: f64
+    bias: f64 = 0.0
+}
+
+priv fn moments(p: Particle.SoA,c: [f32],g: Grid,u: Units) -> Moments {
+    let v = p.view_of()
+    let out = Moments { affine:affine_variance(p,c,g) }
+    for i in 0..p.len() {
+        let vy = v.vy[i].to_f64()
+        let phase = u.k*v.y[i].to_f64()
+        out.h += std.f64.cos(phase)
+        out.v += std.f64.sin(phase)*vy
+        out.speed2 += squared(v.vx[i].to_f64())+vy*vy+squared(v.vz[i].to_f64())
+        out.height += v.z[i].to_f64()
+    }
+    out.h = out.h*u.height_scale-u.bias
+    out.v *= u.speed_scale
+    out
+}
+
+// Grid momentum before the face normalization pass, velocity afterwards.
+// Use the same face weights throughout. The grid and particle norms differ.
+priv fn grid_square(s: Solver,momentum: bool) -> f64 {
+    let total = 0.0f64
+    for i in 0..s.mass.len() {
+        let w = s.mass[i]
+        if w > 0.0 {
+            let x = s.velocity[i].to_f64()
+            total += if momentum { (x*x)/w.to_f64() } else { w.to_f64()*(x*x) }
+        }
+    }
+    total
+}
+
+priv fn grid_moment(s: Solver,velocity: [f32],u: Units) -> f64 {
+    let p = s.particles.view_of()
+    let g = s.grid
+    let inv = 1.0/g.h
+    let total = 0.0f64
+    for i in 0..p.y.len() {
+        let x = p.x[i]*inv+0.5*g.nx.to_f32()
+        let y = p.y[i]*inv+2.0
+        let z = p.z[i]*inv+2.0
+        let vy = sample_field(velocity,1,3*g.nx,3*g.slab,x-0.5,y,z-0.5)
+        total += std.f64.sin(u.k*p.y[i].to_f64())*vy.to_f64()
+    }
+    total*u.speed_scale
+}
+
+priv struct Geometry {
+    raw: Vec<u8>
+    top: Vec<u64>
+    seen: Vec<u8>
+    visited: u64 = 0
+    off: u64 = 0
+    changed: u64 = 0
+    columns: u64 = 0
+    missing: u64 = 0
+    affected: u64 = 0
+    bulk: u64 = 0
+    error2: f64 = 0.0
+}
+
+// Locate the top of the actual pressure domain, including promoted and
+// removed cells. Recover the prior defect from the preclassification mask.
+priv fn inspect_columns(s: Solver,mut sample: Geometry,mut other: [f32]) {
+    let g = s.grid
+    let rest = g.nz/2-1
+    let c = s.surface_pressure.color.view_of()
+    let total = 0u64
+    for y in 2..g.ny-2 {
+        for x in 2..g.nx-2 {
+            let col = x+y*g.nx
+            let top = 1u64
+            for k in 2..g.nz-2 {
+                let i = col+k*g.slab
+                other[i] = 0.0
+                if k+2 <= rest {
+                    sample.bulk += 1
+                    sample.error2 += squared(c[i].to_f64()-1.0)
+                }
+                if s.occupied[i] == 0 { continue }
+                top = k
+                if sample.raw[i] == 0 { other[i] = c[i]-1.0 }
+                else {
+                    other[i] = prior_defect(c,s.solid,sample.raw,g,i)
+                    if other[i] != volume_defect(c,s.solid,sample.raw,g,i) {
+                        sample.affected += 1
+                    }
+                }
+            }
+            total += top-1
+            sample.columns += 1
+            if top != rest {
+                sample.off += 1
+                if sample.seen[col] == 0 { sample.visited += 1; sample.seen[col] = 1 }
+            }
+            if s.tick > 1 && top != sample.top[col] { sample.changed += 1 }
+            sample.top[col] = top
+        }
+    }
+    assert total >= s.wet
+    sample.missing += total-s.wet
+}
+
+priv struct Budget {
+    scatter: f64 = 0.0
+    forces: f64 = 0.0
+    project: f64 = 0.0
+    gather: f64 = 0.0
+    move_affine: f64 = 0.0
+    move_height: f64 = 0.0
+    shift_motion: f64 = 0.0
+    shift_height: f64 = 0.0
+    direct_height: f64 = 0.0
+    change: f64 = 0.0
+    closure: f64 = 0.0
+    incoming: f64 = 0.0
+    pressure: f64 = 0.0
+    outgoing: f64 = 0.0
+    travel: f64 = 0.0
+    shift: f64 = 0.0
+    direct: f64 = 0.0
+    mode_change: f64 = 0.0
+    mode_closure: f64 = 0.0
+    contact: u64 = 0
+}
+
+@derive(Copy)
+pub enum Correction { Prior, Current, Zero }
+
+pub struct Study {
+    priv rule: Correction
+    priv u: Units
+    priv initial: Moments
+    priv last: Moments
+    priv shape: Geometry
+    priv interior: Interior = Interior {}
+    priv budget: Budget = Budget {}
+    priv sample_every: u64
+    priv no_shift: Particle.SoA
+    priv alternate: Particle.SoA
+    priv zero_field: Vec<f32>
+    priv prior_field: Vec<f32>
+    priv extended: Vec<f32>
+    priv deposited: f64 = 0.0
+    priv before: f64 = 0.0
+    priv before_v: f64 = 0.0
+}
+
+pub fn Study.new(s: Solver,rule: Correction,length: f32,amplitude: f32,unit: f32,intervals: u64) -> Study {
+    assert s.tick == 0 && s.config.ghost_surface && s.config.surface_tension == 0.0
+    assert s.config.viscosity == 0.0 && !s.config.adaptive_apic && s.config.advection is .Midpoint
+    assert s.phases.is_empty() && s.particle_weights.is_empty() && s.outflows.is_empty()
+    assert intervals >= 8 && intervals%8 == 0
+    let g = s.grid
+    let n = s.particles.len().to_f64()
+    let u = Units { k:std.f64.PI/length.to_f64(),height_scale:1.0/(n*amplitude.to_f64()),
+                    speed_scale:-std.f64.PI/(n*unit.to_f64()) }
+    let initial = moments(s.particles,s.gradients,g,u)
+    assert initial.speed2 > 0.0
+    u.bias = initial.h
+    initial.h = 0.0
+    let shape = Geometry { raw:Vec.filled<u8>(g.size,0),top:Vec.filled<u64>(g.slab,0),seen:Vec.filled<u8>(g.slab,0) }
+    Study { rule,u,initial,last:initial,shape,extended:Vec.filled<f32>(s.velocity.len(),0.0),sample_every:intervals/8,
+            no_shift:s.particles.clone_all(),alternate:s.particles.clone_all(),
+            zero_field:Vec.filled<f32>(g.size,0.0),prior_field:Vec.filled<f32>(g.size,0.0) }
+}
+
+// Apply the same tangential extension to both grid samples for V.
+// Otherwise boundary extrapolation gets counted as pressure. The grid
+// kinetic budget remains at the actual unextended pre-solve stage.
+priv fn before_projection(s: Solver,mut q: Study) {
+    let dummy: Vec<f32> = []
+    std.slice.copy_from(mut q.extended,s.velocity)
+    free_slip(mut q.extended,mut dummy,s.mass,s.solid,s.grid.nx,s.grid.slab)
+    q.before = grid_square(s,false)
+    q.before_v = grid_moment(s,q.extended,q.u)
+}
+
+// Evaluate the actual gather three times on the same post-fit velocities.
+// Keep both branches disposable until the assigned rule is selected.
+pub fn observe_step(mut s: Solver,mut q: Study,dt: f32) {
+    measured_grid(mut s,dt,mut q)
+    let g = s.grid
+    let projected = grid_square(s,false)
+    let projected_v = grid_moment(s,s.velocity,q.u)
+    inspect_columns(s,mut q.shape,mut q.prior_field)
+    if s.tick%q.sample_every == 0 { inspect_interior(s,mut q.interior) }
+    std.mem.swap(mut q.prior_field,mut s.surface_pressure.defect)
+    scale_defects(mut s,dt)
+    std.mem.swap(mut q.prior_field,mut s.surface_pressure.defect)
+
+    if s.config.flip_filter > 0.0 && s.config.transfer.blend() > 0.0 { filter_flip(mut s) }
+    if s.config.transfer.is_affine() { affine_gradients(s.particles,s.velocity,s.air_faces,mut s.gradients,g) }
+    q.no_shift.copy_all_from(s.particles)
+    q.alternate.copy_all_from(s.particles)
+    soa_gather(mut q.no_shift,s.velocity,s.original,s.solid,q.zero_field,s.air_faces,g,s.config,dt)
+    soa_gather(mut q.alternate,s.velocity,s.original,s.solid,q.prior_field,s.air_faces,g,s.config,dt)
+
+    // Sample gathered velocities before moving their support points.
+    let fixed = 0.0f64
+    let previous_y = s.particles.y.view_of()
+    for i in 0..previous_y.len() {
+        fixed += std.f64.sin(q.u.k*previous_y[i].to_f64())*q.no_shift.vy[i].to_f64()
+    }
+    fixed *= q.u.speed_scale
+    let affine = affine_variance(s.particles,s.gradients,g)
+    soa_gather(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.air_faces,g,s.config,dt)
+    let zero = moments(q.no_shift,s.gradients,g,q.u)
+    let prior = moments(q.alternate,s.gradients,g,q.u)
+    let current = moments(s.particles,s.gradients,g,q.u)
+    let end = if q.rule is .Prior { prior } else if q.rule is .Zero { zero } else { current }
+    for i in 0..s.particles.len() {
+        if s.particles.vx[i] != q.no_shift.vx[i] || s.particles.vy[i] != q.no_shift.vy[i] ||
+           s.particles.vz[i] != q.no_shift.vz[i] || q.alternate.vx[i] != q.no_shift.vx[i] ||
+           q.alternate.vy[i] != q.no_shift.vy[i] || q.alternate.vz[i] != q.no_shift.vz[i] {
+            q.budget.contact += 1
+        }
+    }
+
+    // Include the change in APIC variance as the trilinear bases move,
+    // even if marker velocities are unchanged.
+    let start = q.last
+    let g2 = 2.0*s.config.gravity.to_f64()
+    let k0 = q.initial.speed2
+    q.budget.scatter += (q.deposited-start.speed2-start.affine)/k0
+    q.budget.forces += (q.before-q.deposited)/k0
+    q.budget.project += (projected-q.before)/k0
+    q.budget.gather += (zero.speed2+affine-projected)/k0
+    q.budget.move_affine += (zero.affine-affine)/k0
+    q.budget.move_height += g2*(zero.height-start.height)/k0
+    q.budget.shift_motion += ((end.speed2-zero.speed2)+(end.affine-zero.affine))/k0
+    q.budget.shift_height += g2*(end.height-zero.height)/k0
+    q.budget.direct_height += g2*(current.height-prior.height)/k0
+    q.budget.change = (end.speed2+end.affine-k0+g2*(end.height-q.initial.height))/k0
+    let sum = q.budget.scatter+q.budget.forces+q.budget.project+q.budget.gather+
+              q.budget.move_affine+q.budget.move_height+q.budget.shift_motion+q.budget.shift_height
+    q.budget.closure = std.num.max(q.budget.closure,std.f64.abs(sum-q.budget.change))
+
+    // Symmetric discrete product rule for H^2+V^2 up to the unshifted
+    // endpoint. The shift and the same-input contrast use exact differences.
+    let factor = zero.v+start.v
+    q.budget.incoming += (q.before_v-start.v)*factor
+    q.budget.pressure += (projected_v-q.before_v)*factor
+    q.budget.outgoing += (fixed-projected_v)*factor
+    q.budget.travel += (zero.v-fixed)*factor+(zero.h-start.h)*(zero.h+start.h)
+    q.budget.shift += mode_norm(end)-mode_norm(zero)
+    q.budget.direct += mode_norm(current)-mode_norm(prior)
+    q.budget.mode_change = mode_norm(end)-mode_norm(q.initial)
+    let check = q.budget.incoming+q.budget.pressure+q.budget.outgoing+q.budget.travel+q.budget.shift
+    q.budget.mode_closure = std.num.max(q.budget.mode_closure,std.f64.abs(check-q.budget.mode_change))
+    assert q.budget.closure < 1.0e-8 && q.budget.mode_closure < 1.0e-9
+    assert std.f64.is_finite(q.budget.change) && std.f64.is_finite(q.budget.mode_change)
+    if q.rule is .Prior { std.mem.swap(mut s.particles,mut q.alternate) }
+    if q.rule is .Zero { std.mem.swap(mut s.particles,mut q.no_shift) }
+    q.last = end
+}
+
+pub fn Study.tail(q: Study) -> str {
+    let m = q.last
+    let c = q.shape
+    let d = q.interior
+    let n = q.initial.speed2
+    let core = std.f64.sqrt(c.error2/c.bulk.to_f64())
+    let count = d.count.to_f64()
+    assert count > 0.0
+    let centre = std.f64.sqrt(d.centre/count)
+    let linear = std.f64.sqrt(d.linear/(8.0*count))
+    let spline = std.f64.sqrt(d.spline/(8.0*count))
+    let rule = match q.rule { .Prior => "prior", .Current => "current", .Zero => "zero" }
+    let energy = ",$rule,${m.h},${m.v},${m.speed2/n},${m.affine/n},${q.budget.change},${q.budget.scatter},${q.budget.forces},${q.budget.project},${q.budget.gather},${q.budget.move_affine},${q.budget.move_height},${q.budget.shift_motion},${q.budget.shift_height},${q.budget.direct_height},${q.budget.closure}"
+    let mode = ",${q.budget.mode_change},${q.budget.incoming},${q.budget.pressure},${q.budget.outgoing},${q.budget.travel},${q.budget.shift},${q.budget.direct},${q.budget.mode_closure},${q.budget.contact}"
+    "$energy$mode,${c.columns},${c.visited},${c.off},${c.changed},${c.missing},${c.affected},$core,${d.count},${d.skipped},$centre,$linear,$spline"
+}

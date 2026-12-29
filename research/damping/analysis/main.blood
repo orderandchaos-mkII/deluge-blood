@@ -1,0 +1,18 @@
+namespace damping
+
+pub fn main() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    assert args.len() == 2 || args.len() == 3
+    let archive = if args.len() == 3 { args[2] } else { "" }
+    if args[0] != "tables" { reduce(args[0],args[1],archive)? }
+    let all = load_results(args[1])?
+    // The compact sample keeps prior, current, zero and two transport trajectories.
+    if args[0] == "tables" || all.len() != 5 { validate_design(all) }
+    write_table(args[1],"summary.tsv",summary(all))?
+    if all.len() == FULL_COUNT {
+        controls(args[1])?
+        initial_noise(args[1])?
+        write_table(args[1],"damping.svg",chart(all))?
+        write_table(args[1],"depth-noise.svg",depth_chart(args[1])?)?
+    }
+}

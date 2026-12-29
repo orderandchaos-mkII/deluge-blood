@@ -156,6 +156,8 @@ At fixed resolution the drop was larger at 0.48 cells in all eight matched compa
 
 The `bench/motion` directory includes the plan, instrument and 80 histories. Where ordinary histories were already available, all 25 original fields matched in all 52 files.
 
+The [follow-up study](DAMPING.md) replays these cases, samples the pressure domain at each step and separates the immediate effect of a marker shift from its effect on later steps. It also tests two ways of estimating pressure depth.
+
 ### Offsets in a larger tank
 
 The earlier [pool tests](../demos/waves/pool.blood) provide two development controls. In a metre cube with the surface at a half-cell cut, regular APIC markers and no tension, the hydrostatic results were byte-identical between versions. At 8, 16 and 32 cells the centre, edge and corner head ratios were within $3.1\times10^{-6}$ of one with the subcell surface and of two without it at steps 1 and 32. Plain projection places zero pressure at the air centre. A small velocity alone can miss that factor of two.

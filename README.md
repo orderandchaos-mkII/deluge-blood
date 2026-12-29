@@ -14,7 +14,7 @@ Deluge simulates 3D liquids in [Blood](https://blood-lang.org/). [Optics](render
 
 The elevator film opens on a brass dial and follows the wave all the way to the lens. The separate [technical reel](demos/README.md#showreel) shows surface tension, buoyancy, viscosity, two liquids, whitewater, caustics, tone mapping and denoising. Both films were rendered with v1.1.0 and run at 1080p and 24 fps with chapter marks and optional English visual descriptions.
 
-[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Wave accuracy](docs/ACCURACY.md) · [Filtered FLIP](docs/TRANSFER.md) · [Wave stability](docs/STABILITY.md) · [Free surfaces](docs/FREE_SURFACE.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
+[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Wave accuracy](docs/ACCURACY.md) · [Wave damping](docs/DAMPING.md) · [Filtered FLIP](docs/TRANSFER.md) · [Wave stability](docs/STABILITY.md) · [Free surfaces](docs/FREE_SURFACE.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
 
 | Clear water | Amber liquid | Thick black oil |
 | :---: | :---: | :---: |
@@ -28,8 +28,8 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later. Inside an existing Blood package, add `deluge` first. Add `optics` if you need the renderer. Give your package the `.Scheduler` capability if it has an explicit capability list. Rendering to a file also needs `.Fs`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.1 --name=deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.1 --name=optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.2 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.2 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -37,12 +37,12 @@ You can also add these dependencies to `package.blood` and run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.1", path: "fluid" }, caps: [.Scheduler] }
-    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.1", path: "render" }, caps: [.Scheduler] }
+    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.2", path: "fluid" }, caps: [.Scheduler] }
+    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.2", path: "render" }, caps: [.Scheduler] }
 ]
 ```
 
-The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/deluge-blood-1.2.1.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
+The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/deluge-blood-1.2.2.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
 
 ```sh
 tools/blood pkg fetch
@@ -52,7 +52,7 @@ tools/blood test --engine native
 
 All source files in [fluid](fluid/) and [render](render/) are Blood. [GitHub Linguist](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) currently omits `.blood` from its language statistics. The full repository also includes [demos](demos/README.md), shell scripts, a [Python binding](extras/cabi/deluge.py) and an [Objective-C test host](extras/gpu/metal_host.m) for [Metal shaders](extras/gpu/).
 
-Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test the workspace, numerical checks, standalone archive, README examples and bindings. It also uses `zip`, `unzip` and Python 3 for packaging and the optional SDK check. The [Blood model checks](docs/TRANSFER.md#model-checking) cover filter workspaces, [boundary updates and marker metadata](docs/STABILITY.md#model-checking). The [transfer study](docs/TRANSFER.md) and [audit](docs/AUDIT.md) give numerical results and limits.
+Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test the workspace, numerical benchmarks, [standing-wave analysis](research/damping/README.md), standalone archive, README examples and bindings. It also uses `zip`, `unzip` and Python 3 for packaging and the optional SDK check. The [Blood model checks](docs/TRANSFER.md#model-checking) cover filter workspaces, [boundary updates and marker metadata](docs/STABILITY.md#model-checking). The [transfer study](docs/TRANSFER.md) and [audit](docs/AUDIT.md) give numerical results and limits.
 
 ## 1. Library packages
 
@@ -60,7 +60,7 @@ Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test t
 | --- | --- |
 | [`deluge`](fluid/) | PIC, FLIP and APIC transfers on a 3D staggered grid, pressure projection, viscosity and surface tension. Includes moving bodies, multiphase flow, secondary particles, mesh extraction and restart files. |
 | [`optics`](render/) | Particle surfaces, dielectric ray tracing, HDR environments, floor lighting, caustics, foam, camera guides, denoising and PNG or PFM output. Depends on `deluge` for geometry and math. |
-| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-WebGPU.html). |
+| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/Deluge-WebGPU.html). |
 | [`deluge.cabi`](extras/cabi/) | Optional Blood entry points for native and Wasm hosts. Blood emits the C11 header. A Python `ctypes` wrapper is included. |
 
 ### Use the solver independently
@@ -246,6 +246,8 @@ With `ghost_surface` enabled, Deluge [reconstructs the liquid level](docs/ACCURA
 [![Measured amplitude and phase over 100 periods with regular APIC markers at 32 cells](docs/accuracy.svg)](docs/ACCURACY.md#gravity-waves)
 
 In [28 held-out gravity waves](docs/ACCURACY.md#held-out-channel-tests), the median absolute phase error after 40 periods fell from **0.1332 to 0.0220 cycles** against an independent nonlinear reference. The median amplitude error rose from **5.59 to 7.96 percentage points**. In 16 paired still-water runs, the median peak marker speed fell from 2.22 to 1.59 mm/s. The final RMS speed rose in ten.
+
+The [standing-wave study](docs/DAMPING.md) tests how marker placement affects the pressure calculation for small gravity waves. Pairing initial marker offsets lowered peak speed in all 16 still-water tests with jitter. None of the 12 moving waves improved in both amplitude and phase. [Read the illustrated PDF](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/Deluge-Standing-Waves.pdf) or [download the raw data and Blood programs](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/Deluge-v1.2.1-Standing-Waves.zip).
 
 * **Start with APIC** for the water preset. Across [18 longer runs](docs/ACCURACY.md#gravity-waves) all three transfers improved in phase. Final amplitude error fell in five of six APIC cases, two of six fully filtered FLIP cases and three of six 98% FLIP cases.
 * **Check peak speeds** with [FLIP and subcell pressure](docs/ACCURACY.md#fast-particles-with-flip). At 32 cells, unfiltered 100% FLIP reached 7.09 times the reference surface speed in a gravity wave. A 98% blend reached 1.30 in the same window. The full velocity fit can overshoot the target amplitude. [Capillary waves](docs/ACCURACY.md#waves-with-surface-tension) have different tradeoffs.

@@ -26,11 +26,13 @@ cp fluid/*.blood "$root/fluid/"
 cp render/*.blood "$root/render/"
 cp tools/blood tools/clang-darwin "$root/tools/"
 cp LICENSE "$root/"
-cp docs/column.svg docs/gravity.svg docs/stability.svg docs/transfer.svg docs/accuracy.svg docs/elevator.jpg docs/elevator-mobile.jpg docs/elevator-lighting.jpg docs/water.png docs/amber.png docs/oil.png "$root/docs/"
-# Source-only links in the standalone copy should still open the right demos.
+cp docs/column.svg docs/gravity.svg docs/stability.svg docs/transfer.svg docs/accuracy.svg \
+    docs/damping.svg docs/depth-noise.svg docs/elevator.jpg docs/elevator-mobile.jpg docs/elevator-lighting.jpg \
+    docs/water.png docs/amber.png docs/oil.png "$root/docs/"
+# Source-only links in the standalone copy should still open the demos and experiments.
 url="https://github.com/orderandchaos-mkII/deluge-blood/tree/v$version"
-for doc in README.md API.md ROADMAP.md CHANGELOG.md docs/AUDIT.md docs/FREE_SURFACE.md docs/STABILITY.md docs/TRANSFER.md docs/ACCURACY.md; do
-    sed -E "s%\\]\\((\\.\\./)?(demos/|extras/|tools/(verify-release|measure|package)\\.sh)%]($url/\\2%g" "$doc" > "$root/$doc"
+for doc in README.md API.md ROADMAP.md CHANGELOG.md docs/AUDIT.md docs/FREE_SURFACE.md docs/STABILITY.md docs/TRANSFER.md docs/ACCURACY.md docs/DAMPING.md; do
+    sed -E "s%\\]\\((\\.\\./)?(demos/|research/|extras/|tools/(verify-release|measure|package)\\.sh)%]($url/\\2%g" "$doc" > "$root/$doc"
 done
 printf 'Workspace {\n    members: ["fluid", "render"]\n}\n' > "$root/workspace.blood"
 (

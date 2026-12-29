@@ -1,0 +1,112 @@
+// Two independent checks of the whole-column pressure estimate.
+namespace damping
+
+priv fn noise_x(d: f64) -> f64 { 106.0+(d-8.0)*25.5 }
+
+priv fn noise_panel(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let r = Scale { left:87.0,right:539.0,top:240.0,bottom:516.0,low:0.0,high:20.0 }
+    let out = label(40.0,146.0,23,INK,680,"start","Before the first move")
+    out.push(label(40.0,176.0,17,GRAY,460,"start","RMS noise in the depth from deposited volumes"))
+    out.push(label(40.0,201.0,17,GRAY,460,"start","Thousandths of one cell  ·  4 × 32 channel"))
+    out.push(guides(r))
+    for d in [8u64,16,24] { out.push(label(noise_x(d.to_f64()),543.0,17,GRAY,460,"middle","$d")) }
+    out.push(label(310.0,578.0,18,INK,570,"middle","Water depth in cells"))
+    let table = std.text.lines(std.sys.Fs.read_text("$root/noise.tsv")?)
+    let h = std.text.split(table[0],"\t")
+    for filtered in [false,true] {
+        let color = if filtered { RED } else { TEAL }
+        let extra = if filtered { "stroke-dasharray='8 5'" } else { "" }
+        let path = ""
+        let coef = 1000.0*predicted(4,32,1,filtered,0.1764,false)
+        for i in 0..=64u64 {
+            let d = 8.0+0.25*i.to_f64()
+            let y = ycoord(r,coef*std.f64.sqrt(d))
+            let mark = if i == 0 { "M" } else { "L" }
+            path.push("$mark${sv(noise_x(d))} ${sv(y)} ")
+        }
+        out.push("<path d='$path' fill='none' stroke='$color' $extra stroke-width='2.8'/>")
+        for i in 1..table.len() {
+            if table[i] == "" { continue }
+            let v = std.text.split(table[i],"\t")
+            if integer(v[0])? != 4 || filtered != (v[3] == "filtered") { continue }
+            let x = noise_x(number(v[2])?)
+            let observed = 1000.0*field(h,v,"deposit_rms")?
+            let y = ycoord(r,observed)
+            out.push(dot(x,y,color,filtered))
+            let offset = if filtered { -14.0f64 } else { 26.0f64 }
+            out.push(label(x,y+offset,16,color,600,"middle",fixed(observed,2)))
+        }
+    }
+    out.push(label(40.0,626.0,17,GRAY,470,"start","Lines show the prediction for independent jitter."))
+    out.push(label(40.0,651.0,17,GRAY,470,"start","Each marker summarizes 128 initial layouts."))
+    out
+}
+
+priv fn mode_x(v: f64) -> f64 {
+    assert v >= -4.1 && v <= 0.61
+    675.0+(v+4.0)*104.0
+}
+
+priv fn mode_panel(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let r = Scale { left:665.0,right:1156.0,top:240.0,bottom:529.8,low:-0.4,high:8.0 }
+    let out = label(620.0,146.0,23,INK,680,"start","After two periods")
+    out.push(label(620.0,176.0,17,GRAY,460,"start","Change in absolute harmonic amplitude error"))
+    out.push(label(620.0,201.0,17,GRAY,460,"start","Percentage points  ·  96 square-tank pairs"))
+    out.push("<path d='M1091 240 h65 V516 h-65 Z' fill='#faeee9'/>")
+    for k in [0u64,2,4,6,8] {
+        let y = ycoord(r,k.to_f64())
+        let color = if k == 0 { "#7a8d94" } else { "#d8e1df" }
+        out.push("<path d='M665 ${sv(y)} H1156' stroke='$color' stroke-width='1.4'/>")
+        out.push(label(649.0,y+5.0,17,GRAY,460,"end","$k"))
+    }
+    for j in 0..5u64 {
+        let v = j.to_f64()-4.0
+        let x = mode_x(v)
+        let color = if j == 4 { "#7a8d94" } else { "#e6ebea" }
+        out.push("<path d='M${sv(x)} 240 V516' stroke='$color' stroke-width='1.4'/>")
+        out.push(label(x,543.0,17,GRAY,460,"middle",fixed(v,0)))
+    }
+    out.push(label(mode_x(0.5),543.0,17,GRAY,460,"middle","+0.5"))
+    out.push(label(910.0,578.0,18,INK,570,"middle","Change in absolute period error (points)"))
+    let table = std.text.lines(std.sys.Fs.read_text("$root/square.tsv")?)
+    let h = std.text.split(table[0],"\t")
+    let better = 0u64
+    let worse = 0u64
+    let count = 0u64
+    for i in 1..table.len() {
+        if table[i] == "" { continue }
+        let v = std.text.split(table[i],"\t")
+        if field(h,v,"new-crossings")? != 3.0 || field(h,v,"base-crossings")? != 3.0 { continue }
+        let a = field(h,v,"base-harmonic_amplitude")?
+        let b = field(h,v,"new-harmonic_amplitude")?
+        let ca = field(h,v,"base-period_ratio")?
+        let cb = field(h,v,"new-period_ratio")?
+        let x = (absolute(cb-1.0)-absolute(ca-1.0))*100.0
+        let y = (absolute(b-1.0)-absolute(a-1.0))*100.0
+        if x < 0.0 { better += 1 }
+        if y > 0.0 { worse += 1 }
+        count += 1
+        let filtered = v[0] == "filtered"
+        let color = if filtered { RED } else { TEAL }
+        out.push("<g opacity='0.72'>${dot(mode_x(x),ycoord(r,y),color,filtered)}</g>")
+    }
+    out.push(label(620.0,626.0,17,GRAY,470,"start","Left of zero, the period improved ($better of $count pairs)."))
+    out.push(label(620.0,651.0,17,GRAY,470,"start","Above zero, the amplitude error grew ($worse of $count)."))
+    out
+}
+
+priv fn depth_chart(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let out = "<svg width='1200' height='690' viewBox='0 0 1200 690' xmlns='http://www.w3.org/2000/svg' role='img' aria-labelledby='title desc'>\n"
+    out.push("<title id='title'>Whole-column depth in two tests</title>")
+    out.push("<desc id='desc'>The first panel shows the predicted and measured sampling noise from integrated marker volumes. The second compares both absolute errors for each square tank with the original solver.</desc>")
+    out.push("<rect width='1200' height='690' fill='#fbfcfa' rx='10'/><g font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>")
+    out.push(label(40.0,53.0,32,INK,700,"start","Testing a whole-column depth estimate"))
+    out.push(label(40.0,86.0,18,GRAY,480,"start","The static and moving tests use separate layouts. Both start with a level surface."))
+    out.push(legend(856.0,51.0,TEAL,false,"APIC"))
+    out.push(legend(988.0,51.0,RED,true,"Filtered FLIP"))
+    out.push("<path d='M40 110 H1160 M584 132 V657' stroke='#c6d5d5' stroke-width='1.6'/>")
+    out.push(noise_panel(root)?)
+    out.push(mode_panel(root)?)
+    out.push("</g></svg>\n")
+    out
+}

@@ -166,16 +166,39 @@ done
 tools/blood --frozen build viewer.main --opt 3 -o "$stage/viewer"
 "$stage/viewer" </dev/null >/dev/null
 
-echo "=== 3. Unpacked Blood libraries and README examples ==="
+echo "=== 3. Standing-wave analysis from the saved observations ==="
+# These checks also work in a shallow checkout without the historical solver tags.
+study=research/damping
+sh "$study/report.sh" tables "$stage/report"
+for table in summary controls noise paired-noise layout; do
+    cmp "$study/results/$table.tsv" "$stage/report/$table.tsv"
+done
+for plot in damping depth-noise; do
+    cmp "docs/$plot.svg" "$stage/report/$plot.svg"
+done
+
+# A partial job list must fail before the reader touches any trajectory.
+mkdir -p "$stage/incomplete/data"
+cat "$study/cases.txt" "$study/height.txt" "$study/reserved.txt" |
+    sed '$d' > "$stage/incomplete/cases.txt"
+if sh "$study/report.sh" "$stage/incomplete" "$stage/partial" 2> "$stage/rejection"; then
+    echo 'Accepted a truncated standing-wave study' >&2
+    exit 1
+fi
+grep -Fxq 'Expected the full study or the sample manifest' "$stage/rejection"
+test ! -e "$stage/partial"
+
+echo "=== 4. Unpacked Blood libraries and README examples ==="
 tools/package.sh "$stage"
 unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
 (
     cd "$stage"/unpacked/deluge-blood-*
-    test ! -d .blood && test ! -d extras && test ! -d demos || exit 1
+    test ! -d .blood && test ! -d extras && test ! -d demos && test ! -d research || exit 1
     test -s docs/FREE_SURFACE.md && test -s docs/gravity.svg || exit 1
     test -s docs/STABILITY.md && test -s docs/stability.svg || exit 1
     test -s docs/TRANSFER.md && test -s docs/transfer.svg || exit 1
     test -s docs/ACCURACY.md && test -s docs/accuracy.svg || exit 1
+    test -s docs/DAMPING.md && test -s docs/damping.svg && test -s docs/depth-noise.svg || exit 1
     cp package.lock ../pinned
     tools/blood pkg fetch
     tools/blood check
@@ -207,7 +230,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
     test -s tank.png
 )
 
-echo "=== 4. Optional Blood exports and Python SDK ==="
+echo "=== 5. Optional Blood exports and Python SDK ==="
 case "$(uname -s)" in
     Darwin) lib_ext=dylib ;;
     *) lib_ext=so ;;

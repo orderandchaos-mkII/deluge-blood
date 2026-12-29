@@ -1,0 +1,209 @@
+// A controlled intervention for the channel. Never enabled in the library.
+namespace deluge
+
+@derive(Copy)
+pub enum Target { Off, Trace, Unit, Nominal }
+
+priv struct CutStudy {
+    kind: Target = .Off
+    basis: [f64;64] = [0.0;64]
+    gain: f64 = 1.0
+    k: f64 = 0.0
+    omega: f64 = 0.0
+    a: f64 = 0.0
+    scale_h: f64 = 0.0
+    scale_v: f64 = 0.0
+    bias: f64 = 0.0
+    h: f64 = 0.0
+    v: f64 = 0.0
+    before: f64 = 0.0
+    columns: u64 = 0
+    resolved: u64 = 0
+    clipped: u64 = 0
+    peak: f64 = 0.0
+    residual: f64 = 0.0
+    error2: f64 = 0.0
+    unit_work: f64 = 0.0
+    nominal_work: f64 = 0.0
+    initial: f64 = 0.0
+}
+
+priv fn update_mode(mut q: CutStudy,p: Particle.SoA) {
+    let h = 0.0f64
+    let v = 0.0f64
+    let a = p.view_of()
+    for i in 0..p.len() {
+        let (si,co) = std.f64.sin_cos(q.k*a.y[i].to_f64())
+        h += co
+        v += si*a.vy[i].to_f64()
+    }
+    q.h = q.scale_h*h-q.bias
+    q.v = q.scale_v*v
+}
+
+priv fn first_gain(n: u64,affine: bool) -> f64 {
+    let t = std.f64.sin(std.f64.PI/(2.0*n.to_f64()))
+    let lambda = 0.5*t*t
+    let gamma = 16.0+8.0/3.0+(if affine { 0.0f64 } else { 132.0f64/49.0 })
+    0.125+0.875*std.f64.pow(1.0-lambda,16.0)*(1.0+gamma*lambda)
+}
+
+pub fn Solver.configure_cut(mut s: Solver,kind: Target,length: f32,amplitude: f32,omega: f32) {
+    assert s.config.ghost_surface && s.config.surface_tension == 0.0 && s.tick == 0
+    assert s.phases.is_empty() && s.particle_weights.is_empty() && !(kind is .Off)
+    let n = s.grid.ny-4
+    let count = s.particles.len().to_f64()
+    let unit = omega*(length*amplitude)
+    assert n <= 64 && n >= 16 && s.grid.nz == s.grid.ny && unit > 0.0
+    let q = CutStudy { kind,gain:first_gain(n,s.config.transfer.is_affine()),a:amplitude.to_f64()*n.to_f64(),
+                       omega:omega.to_f64(),k:std.f64.PI/length.to_f64(),scale_h:1.0/(count*amplitude.to_f64()),
+                       scale_v:-std.f64.PI/(count*unit.to_f64()) }
+    for j in 0..n { q.basis[j] = std.f64.cos(std.f64.PI*(j.to_f64()+0.5)/n.to_f64()) }
+    update_mode(mut q,s.particles)
+    q.bias = q.h
+    q.h = 0.0
+    q.initial = q.v*q.v
+    s.surface_pressure.study = q
+}
+
+priv fn vertical_basis(q: CutStudy,g: Grid,i: u64) -> f64 {
+    q.basis[i%g.slab/g.nx-2]
+}
+
+// Before the conductance update a deferred vertical weight equals one.
+// Add the difference between the filtered height and this placeholder.
+// All upward faces, including local fallbacks, enter the measurement.
+priv fn cut_coefficient(surf: SurfacePressure,solid: [u8],wet: [u8],g: Grid,pending: bool) -> f64 {
+    let total = 0.0f64
+    let seen = 0u64
+    for row in surf.rows {
+        let i = row.cell.to_u64()
+        assert solid[i-g.slab] != 0 || wet[i-g.slab] != 0
+        if solid[i+g.slab] != 0 || wet[i+g.slab] != 0 { continue }
+        let z = (i/g.slab).to_f64()-(g.nz/2-1).to_f64()+1.0/row.w[2].to_f64()-0.5
+        total += z*vertical_basis(surf.study,g,i)
+        seen += 1
+    }
+    assert seen == (g.nx-4)*(g.ny-4)
+    if pending {
+        for col in surf.heights.columns {
+            if col.step == g.slab {
+                assert col.normal == 2 && surf.rows[col.row.to_u64()].w[2] == 1.0
+                total += (col.height.to_f64()-1.0)*vertical_basis(surf.study,g,col.cell.to_u64())
+            }
+        }
+    }
+    2.0*total/seen.to_f64()
+}
+
+priv fn cut_target(q: CutStudy) -> f64 {
+    if q.kind is .Trace { q.before } else if q.kind is .Unit { q.a*q.h } else { q.gain*q.a*q.h }
+}
+
+// Minimum squared displacement subject to zero mean and one cosine
+// constraint. Clipping can prevent the constraint from being met.
+priv fn match_coefficient(mut surf: SurfacePressure,solid: [u8],wet: [u8],g: Grid) {
+    let count = (g.nx-4)*(g.ny-4)
+    let before = cut_coefficient(surf,solid,wet,g,true)
+    surf.study.before = before
+    surf.study.columns += count
+    let sum = 0.0f64
+    let squares = 0.0f64
+    let resolved = 0u64
+    for col in surf.heights.columns {
+        if col.step != g.slab { continue }
+        let b = vertical_basis(surf.study,g,col.cell.to_u64())
+        sum += b
+        squares += b*b
+        resolved += 1
+    }
+    assert resolved > 1
+    surf.study.resolved += resolved
+    if surf.study.kind is .Trace { return }
+    let mean = sum/resolved.to_f64()
+    let variance = squares-sum*mean
+    assert variance > 0.0
+    let scale = (cut_target(surf.study)-before)*0.5*count.to_f64()/variance
+    for r in 0..surf.heights.columns.len() {
+        let col = surf.heights.columns[r]
+        if col.step != g.slab { continue }
+        let b = vertical_basis(surf.study,g,col.cell.to_u64())
+        let value = col.height.to_f64()+scale*(b-mean)
+        let clipped = cap(value.to_f32(),0.001,1.0)
+        if value < 0.001 || value > 1.0 { surf.study.clipped += 1 }
+        surf.study.peak = std.num.max(surf.study.peak,std.f64.abs(clipped.to_f64()-col.height.to_f64()))
+        surf.heights.columns[r].height = clipped
+    }
+}
+
+priv fn record_cut(mut q: CutStudy,p: Particle.SoA,dt: f32,actual: f64) {
+    let h = q.h
+    let v = q.v
+    let diff = actual-cut_target(q)
+    q.error2 += diff*diff
+    q.residual = std.num.max(q.residual,std.f64.abs(diff))
+    update_mode(mut q,p)
+    let factor = -dt.to_f64()*q.omega*(v+q.v)
+    q.unit_work += factor*(actual/q.a-h)
+    q.nominal_work += factor*(actual/(q.a*q.gain)-h)
+    assert std.f64.is_finite(q.unit_work) && std.f64.is_finite(q.nominal_work)
+}
+
+pub fn Solver.cut_step(mut s: Solver,dt: f32) {
+    s.step(dt)
+    assert s.surface_pressure.study.columns == s.tick*(s.grid.nx-4)*(s.grid.ny-4)
+    let c = cut_coefficient(s.surface_pressure,s.solid,s.occupied,s.grid,false)
+    record_cut(mut s.surface_pressure.study,s.particles,dt,c)
+}
+
+pub fn Solver.cut_tail(s: Solver) -> str {
+    let q = s.surface_pressure.study
+    let kind = match q.kind { .Trace => "trace", .Unit => "unit", .Nominal => "nominal", .Off => "off" }
+    let error = std.f64.sqrt(q.error2/s.tick.to_f64())
+    let change = q.h*q.h+q.v*q.v-q.initial
+    ",$kind,${q.gain},$change,${q.unit_work},${q.nominal_work},${q.columns},${q.resolved},${q.clipped},${q.peak},$error,${q.residual}"
+}
+
+test "surface coefficient intervention handles a missing column and preserves the mean" {
+    let g = Grid.new(2.0,16.0,16.0,1.0)
+    let surf = SurfacePressure {}
+    let wet = Vec.filled<u8>(g.size,0)
+    let solid = Vec.filled<u8>(g.size,0)
+    surf.study.kind = .Unit
+    surf.study.a = 0.5
+    surf.study.h = 0.25
+    for y in 2..18u64 {
+        surf.study.basis[y-2] = std.f64.cos(std.f64.PI*(y.to_f64()-1.5)/16.0)
+        for x in 2..4u64 {
+            let i = x+y*g.nx+(g.nz/2-1)*g.slab
+            wet[i] = 1
+            wet[i-g.slab] = 1
+            let row = surf.rows.len().to_u32()
+            let supported = y != 2 || x != 2
+            let upper = if supported { 1.0f32 } else { 2.0f32 }
+            surf.rows.push(SurfaceRow { cell:i.to_u32(),slot:row,w:[0.0,0.0,upper],total:0.0,jump:0.0 })
+            if supported {
+                surf.heights.columns.push(HeightColumn { cell:i.to_u32(),row,normal:2,step:g.slab,height:0.5,taper:1.0,air_diagonal:1.0 })
+            }
+        }
+    }
+    match_coefficient(mut surf,solid,wet,g)
+    assert surf.study.columns == 32 && surf.study.resolved == 31 && surf.study.clipped == 0
+    let total = 0.0f64
+    for col in surf.heights.columns { total += col.height.to_f64()-0.5 }
+    assert std.f64.abs(total) < 1.0e-6
+    assert std.f64.abs(cut_coefficient(surf,solid,wet,g,true)-0.125) < 1.0e-7
+    surf.study.h = 4.0
+    match_coefficient(mut surf,solid,wet,g)
+    assert surf.study.clipped > 0
+    for col in surf.heights.columns { assert col.height >= 0.001 && col.height <= 1.0 }
+}
+
+test "surface coefficient intervention has the fundamental gain of the existing pressure filter" {
+    assert first_gain(32,true) > 1.0 && first_gain(32,false) > first_gain(32,true)
+    assert first_gain(48,false) < first_gain(32,false)
+    let q = CutStudy { kind:.Trace,gain:2.0,a:0.75,v:1.0,omega:4.0,h:0.25,scale_h:0.0,scale_v:0.0,before:0.75 }
+    let s = Solver.new(Grid.new(4.0,8.0,8.0,1.0),1,Options {})
+    record_cut(mut q,s.particles,0.25,0.75)
+    assert q.unit_work == -0.75 && q.nominal_work == -0.25 && q.residual == 0.0
+}

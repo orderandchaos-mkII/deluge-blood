@@ -1,0 +1,59 @@
+// Inspect the depths retained by the first pressure assembly. At rest
+// all upward cuts are in one layer. The solver has already moved the
+// markers, so use the cached pre-movement assembly throughout.
+namespace deluge
+
+pub fn Solver.static_depths(s: Solver,depth: u64) -> str {
+    let q = s.surface_pressure.study
+    let g = s.grid
+    let cells = (g.nx-4)*(g.ny-4)
+    let count = cells.to_f64()
+    assert s.tick == 1 && q.columns == cells && q.resolved == cells
+    let smooth = Vec.filled<f64>(g.slab,0.0)
+    let temp = Vec.filled<f64>(g.slab,0.0)
+    std.slice.copy_from(mut smooth,q.depth)
+    for _ in 0..8u64 {
+        smooth_column_plane(smooth,mut temp,g)
+        smooth_column_plane(temp,mut smooth,g)
+    }
+    let before = 0.0f64
+    let after = 0.0f64
+    let d = depth.to_f64()
+    let top = s.surface_pressure.heights.columns.view_of()
+    assert top.len() == cells
+    for col in top {
+        let k = col.cell.to_u64()
+        assert col.step == g.slab && k/g.slab == depth+1
+        before += q.depth[k%g.slab]-d
+        after += col.height.to_f64()-0.5
+    }
+    before /= count
+    after /= count
+    let local = 0.0f64
+    let deposit = 0.0f64
+    let retained = 0.0f64
+    let cross = 0.0f64
+    let modified = 0.0f64
+    let bias = 0.0f64
+    let peak_error = 0.0f64
+    for col in top {
+        let i = col.cell.to_u64()%g.slab
+        let a = q.depth[i]-d-before
+        // The column correction stores S^16 (B + alpha(I-S)B - z).
+        // Adding S^16 z isolates the contribution of deposited volumes.
+        let b = q.r[i]+smooth[i]-d
+        let z = q.depth[i]-smooth[i]
+        let c = col.height.to_f64()-0.5-after
+        local += a*a
+        deposit += b*b
+        retained += z*z
+        cross += b*z
+        modified += c*c
+        bias += b
+        peak_error = std.num.max(peak_error,std.f64.abs(c-b-z))
+    }
+    assert std.f64.abs(bias/count) < 1.0e-10
+    if q.clipped == 0 { assert peak_error < 1.0e-7 }
+    let terms = "${local/count}\t${deposit/count}\t${retained/count}\t${cross/count}\t${modified/count}"
+    "${q.columns}\t${q.resolved}\t${q.clipped}\t$before\t$after\t$terms\t$peak_error"
+}

@@ -1,0 +1,192 @@
+// Read the compact tables independently of the solver. An observation
+// is a trajectory, and each contrast has one signed value per matched pair.
+namespace damping
+
+@derive(Copy)
+priv struct Reference { ratio: f64, harmonic: f64, amplitude: f64, phase: f64 }
+
+priv fn targets(root: str) -> Vec<Reference> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let all = Vec.new<Reference>()
+    let n = 0u64
+    let expected = 0.0f64
+    for line in std.text.lines(std.sys.Fs.read_text("$root/reference.tsv")?) {
+        if line == "" { continue }
+        if n == 0 { assert line == REFOUT }
+        else {
+            let c = std.text.split(line,"\t")
+            assert c.len() == 8
+            let which = (n-1)%4
+            assert integer(c[1])? == [24u64,32,24,32][which] && integer(c[2])? == [768u64,768,1536,1536][which]
+            if which == 0 { expected = number(c[0])? }
+            assert expected > 0.0 && number(c[0])? == expected
+            for i in 3..8u64 { let _ = number(c[i])? }
+            assert number(c[3])? > 0.0 && number(c[4])? > 0.0
+            assert number(c[6])? >= 0.0 && number(c[7])? >= 0.0
+            if which == 3 {
+                let q = Reference { ratio:number(c[0])?,harmonic:number(c[3])?,amplitude:number(c[4])?,phase:number(c[5])? }
+                for other in all { assert other.ratio != q.ratio }
+                all.push(q)
+            }
+        }
+        n += 1
+    }
+    assert n == 1+all.len()*4 && (all.len() == 12 || all.len() == 1)
+    all
+}
+
+@derive(Copy)
+priv enum Path { Previous, Current, Zero }
+
+@derive(Copy)
+priv enum Arm { Base, Transport, Trace, Unit, Nominal, Column, Stock, Seeded }
+
+@derive(Copy)
+priv enum Group { Scan, Replay, Lattice, Steps, Height, Reserved }
+
+priv struct End {
+    n: u64
+    seed: u64
+    flip: bool
+    cells: u64
+    steps: u64
+    group: Group
+    path: Path
+    arm: Arm
+    curve: [f64;5]
+    amplitude: f64
+    phase: f64
+    peak: f64
+    fast: f64
+    level: f64
+    error_h: f64
+    error_a: f64
+    error_p: f64
+    energy: f64 = 0.0
+    kinetic: f64 = 0.0
+    potential: f64 = 0.0
+    scatter: f64 = 0.0
+    grid: f64 = 0.0
+    gather: f64 = 0.0
+    move_k: f64 = 0.0
+    move_g: f64 = 0.0
+    shift_k: f64 = 0.0
+    shift_g: f64 = 0.0
+    mode: f64 = 0.0
+    stagger: f64 = 0.0
+    transfer: f64 = 0.0
+    pressure: f64 = 0.0
+    move_j: f64 = 0.0
+    shift: f64 = 0.0
+    direct: f64 = 0.0
+    off: f64 = 0.0
+    turnover: f64 = 0.0
+    bulk: f64 = 0.0
+    centre: f64 = 0.0
+    linear: f64 = 0.0
+    spline: f64 = 0.0
+    unit_work: f64 = 0.0
+    nominal_work: f64 = 0.0
+}
+
+priv fn endpoint(c: [str],h: [str],refs: [Reference]) -> End fails { std.Malformed, std.Overflow } {
+    assert c.len() == h.len()
+    let group: Group = match c[0] {
+        "scan" => .Scan, "replay" => .Replay, "lattice" => .Lattice, "steps" => .Steps, "height" => .Height, "reserved" => .Reserved,
+        _ => { fail std.Malformed { at:0 } }
+    }
+    let path: Path = match c[7] {
+        "prior" => .Previous, "current" => .Current, "zero" => .Zero, _ => { fail std.Malformed { at:7 } }
+    }
+    let arm: Arm = match c[8] {
+        "base" => .Base, "transport" => .Transport, "trace" => .Trace,
+        "column" => .Column, "stock" => .Stock, "seeded" => .Seeded, "unit" => .Unit, "nominal" => .Nominal, _ => { fail std.Malformed { at:8 } }
+    }
+    let n = integer(c[1])?
+    assert n == 32 || n == 48
+    let ratio = number(c[5])?
+    let cells = (number(c[6])?*100.0+0.5).to_u64()
+    assert absolute(ratio*n.to_f64()*100.0-cells.to_f64()) < 1.0e-8
+    let m = integer(c[4])?
+    assert m == 192 || (group is .Steps && (m == 96 || m == 384))
+    assert integer(c[9])? == m*40 || integer(c[9])? == m*40+1
+    assert absolute(number(c[6])?-cells.to_f64()/100.0) < 1.0e-10
+    for i in 10..h.len() {
+        if arm is .Stock && i >= 21 { assert c[i] == "NA" }
+        else { let _ = number(c[i])? }
+    }
+    assert c[3] == "apic" || c[3] == "filtered"
+    let key = 0u64
+    while key < refs.len() && refs[key].ratio != ratio { key += 1 }
+    assert key < refs.len()
+    let curve = [number(c[10])?,number(c[11])?,number(c[12])?,number(c[13])?,number(c[14])?]
+    let amplitude = number(c[15])?
+    let phase = number(c[16])?
+    for value in curve { assert value > 0.0 }
+    assert amplitude > 0.0 && number(c[17])? > 0.0
+    assert number(c[19])? >= 0.0 && number(c[20])? >= 0.0
+    let q = End { n,seed:integer(c[2])?,flip:c[3] == "filtered",cells,steps:integer(c[4])?,group,path,arm,
+                  curve,amplitude,phase,peak:number(c[17])?,fast:number(c[18])?,level:number(c[20])?,
+                  error_h:absolute(curve[4]-refs[key].harmonic),error_a:absolute(amplitude-refs[key].amplitude),
+                  error_p:absolute(phase-refs[key].phase) }
+    if arm is .Stock || arm is .Seeded { return q }
+    let job = Job { group:c[0].clone(),n,seed:q.seed,method:c[3].clone(),steps:m,
+                    ratio:c[5].clone(),cells,zero:path is .Zero }
+    validate_tail(h,c,job,c[7],c[8],integer(c[9])?)?
+    if arm is .Column { return q }
+    if !(arm is .Transport) { q.mode = field(h,c,"mode_change")? }
+    if group is .Height {
+        q.unit_work = field(h,c,"unit_work")?
+        q.nominal_work = field(h,c,"nominal_work")?
+    } else if arm is .Base {
+        q.stagger = q.mode-2.0*std.f64.PI/q.steps.to_f64()*field(h,c,"H")?*field(h,c,"V")?
+        q.energy = field(h,c,"total")?
+        q.kinetic = field(h,c,"K")?+field(h,c,"affine")?
+        q.potential = q.energy-(q.kinetic-1.0)
+        q.scatter = field(h,c,"scatter")?
+        q.grid = field(h,c,"forces")?+field(h,c,"project")?
+        q.gather = field(h,c,"gather")?
+        q.move_k = field(h,c,"move_affine")?
+        q.move_g = field(h,c,"move_height")?
+        q.shift_k = field(h,c,"shift_motion")?
+        q.shift_g = field(h,c,"shift_height")?
+        q.transfer = field(h,c,"incoming")?+field(h,c,"outgoing")?
+        q.pressure = field(h,c,"pressure")?
+        q.move_j = field(h,c,"move")?
+        q.shift = field(h,c,"shift")?
+        q.direct = field(h,c,"direct")?
+        q.off = 100.0*field(h,c,"off")?/field(h,c,"columns")?
+        q.turnover = 100.0*field(h,c,"turnover")?/field(h,c,"columns")?
+        q.bulk = field(h,c,"bulk_rms")?
+        q.centre = field(h,c,"centre")?
+        q.linear = field(h,c,"linear")?
+        q.spline = field(h,c,"spline")?
+        assert absolute(q.mode-(q.transfer+q.pressure+q.move_j+q.shift)) < 1.0e-9
+        assert absolute(q.energy-(q.scatter+q.grid+q.gather+q.move_k+q.move_g+q.shift_k+q.shift_g)) < 1.0e-8
+    }
+    q
+}
+
+priv fn load_results(root: str) -> Vec<End> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let refs = targets(root)?
+    let all = Vec.new<End>()
+    for name in ["observations","transport","surface","column","seeding"] {
+        let variant = if name == "seeding" { "seeded" } else if name == "column" { "column" } else if name == "surface" { "trace" } else if name == "observations" { "base" } else { "transport" }
+        let expected = table_header(variant)
+        let header = std.text.split(expected,"\t")
+        let seen = false
+        for line in std.text.lines(std.sys.Fs.read_text("$root/$name.tsv")?) {
+            if line == "" { continue }
+            if !seen { assert line == expected; seen = true; continue }
+            let c = std.text.split(line,"\t")
+            let item = endpoint(c,header,refs)?
+            if name == "seeding" { assert item.arm is .Seeded }
+            if name == "transport" { assert item.arm is .Transport }
+            if name == "column" { assert item.arm is .Stock || item.arm is .Column }
+            if name == "observations" { assert item.arm is .Base }
+            if name == "surface" { assert item.arm is .Trace || item.arm is .Unit || item.arm is .Nominal }
+            all.push(move item)
+        }
+        assert seen
+    }
+    all
+}
