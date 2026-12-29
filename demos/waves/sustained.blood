@@ -10,6 +10,10 @@ priv struct WaveSettings {
     seed: u64 = 93871
     width: u64 = 4
     intervals: u64 = 192
+    fraction: f32 = 0.98
+    filter: f32 = 0.0
+    study: bool = false
+    check: bool = false
 }
 
 // Hold the longitudinal resolution fixed. Vary marker placement, then
@@ -36,6 +40,7 @@ priv fn wave_controls() needs { std.sys.Stdio } fails { std.sys.IoError } {
 priv struct Motion {
     square: f64 = 0.0
     height: f64 = 0.0
+    lateral_square: f64 = 0.0
     transverse: f32 = 0.0
 }
 
@@ -47,6 +52,7 @@ priv fn motion(s: deluge.Solver) -> Motion {
         let y = p.vy[i].to_f64()
         let z = p.vz[i].to_f64()
         result.square += x*x+y*y+z*z
+        result.lateral_square += x*x
         result.height += p.z[i].to_f64()
         result.transverse = std.num.max(result.transverse,std.f32.abs(p.vx[i]))
     }

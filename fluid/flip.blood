@@ -1,0 +1,221 @@
+// Filter the particle velocity carried by FLIP. Around each grid corner,
+// fit all three velocity components to the marker offsets in cell units.
+// The same trilinear weights interpolate the fits back to the markers.
+// The MAC momentum, forces and pressure projection retain their own roles.
+namespace deluge
+
+// Weighted moments for a single corner. Centre the normal equations and
+// solve in f64 so even thin layers can retain tangential velocity gradients.
+// The last three rows double as coefficients after the solve.
+priv struct VelocityFit {
+    mass: f64 = 0.0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    z: f64 = 0.0
+    xx: f64 = 0.0
+    xy: f64 = 0.0
+    xz: f64 = 0.0
+    yy: f64 = 0.0
+    yz: f64 = 0.0
+    zz: f64 = 0.0
+    row: [[f64;4];3] = [[0.0;4];3]
+}
+
+@inline(always)
+priv fn fit_sample(mut f: VelocityFit,m: f64,x: f64,y: f64,z: f64,v: [f64;3]) {
+    let dx = m*x
+    let dy = m*y
+    let dz = m*z
+    f.mass += m
+    f.x += dx
+    f.y += dy
+    f.z += dz
+    f.xx += dx*x
+    f.xy += dx*y
+    f.xz += dx*z
+    f.yy += dy*y
+    f.yz += dy*z
+    f.zz += dz*z
+    for c in 0..3u64 {
+        f.row[c][0] += m*v[c]
+        f.row[c][1] += dx*v[c]
+        f.row[c][2] += dy*v[c]
+        f.row[c][3] += dz*v[c]
+    }
+}
+
+// Ridge regression on the slopes only. The unpenalized intercept keeps
+// the mass-weighted mean. A 0.01-cell scale makes the 3x3 covariance
+// positive definite even with a single marker or a coplanar sheet.
+priv fn fit_solve(mut f: VelocityFit) {
+    if f.mass == 0.0 { return }
+    let inv = 1.0/f.mass
+    let x = f.x*inv
+    let y = f.y*inv
+    let z = f.z*inv
+    let ridge = 0.0001f64
+    let xx = f.xx*inv-x*x+ridge
+    let xy = f.xy*inv-x*y
+    let xz = f.xz*inv-x*z
+    let yy = f.yy*inv-y*y+ridge
+    let yz = f.yz*inv-y*z
+    let zz = f.zz*inv-z*z+ridge
+    let a = yy*zz-yz*yz
+    let b = xz*yz-xy*zz
+    let c = xy*yz-xz*yy
+    let d = xx*zz-xz*xz
+    let e = xy*xz-xx*yz
+    let h = xx*yy-xy*xy
+    let scale = 1.0/(xx*a+xy*b+xz*c)
+    for j in 0..3u64 {
+        let mean = f.row[j][0]*inv
+        let rx = f.row[j][1]*inv-mean*x
+        let ry = f.row[j][2]*inv-mean*y
+        let rz = f.row[j][3]*inv-mean*z
+        let u = (a*rx+b*ry+c*rz)*scale
+        let v = (b*rx+d*ry+e*rz)*scale
+        let w = (c*rx+e*ry+h*rz)*scale
+        f.row[j] = [mean-(u*x+v*y+w*z),u,v,w]
+    }
+}
+
+priv struct FilterBand {
+    plane: Vec<VelocityFit> = []
+    delta: Vec<[f32;3]> = []
+}
+
+priv struct FilterWorkspace {
+    order: Vec<u32> = []
+    starts: Vec<u64> = []
+    bands: Vec<FilterBand> = []
+}
+
+// Stable counting sort by lower z plane. The real marker columns, volume,
+// pigment and phase arrays stay in their original order.
+@overflow(wrap)
+priv fn prepare_filter(mut w: FilterWorkspace,z: [f32],g: Grid,workers: u64) {
+    ensure_u64(mut w.starts,g.nz+1,0)
+    if w.order.len() < z.len() { w.order = Vec.filled<u32>(z.len(),0) }
+    let inv = 1.0/g.h
+    for value in z { w.starts[(value*inv+2.0).to_u64()] += 1 }
+    for k in 1..=g.nz { w.starts[k] += w.starts[k-1] }
+    for r in 0..z.len() {
+        let p = z.len()-1-r
+        let k = (z[p]*inv+2.0).to_u64()
+        w.starts[k] -= 1
+        w.order[w.starts[k]] = p.to_u32()
+    }
+    if w.bands.len() < workers {
+        w.bands.reserve(workers-w.bands.len())
+        while w.bands.len() < workers { w.bands.push(FilterBand {}) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fit_stencil(g: Grid,p: Particle.SoA.View,i: u64,k: u64,inv: f32) -> (u64,f64,f64,f64) {
+    let x = p.x[i]*inv+g.nx.to_f32()*0.5
+    let y = p.y[i]*inv+2.0
+    let z = p.z[i]*inv+2.0
+    let cell = x.to_u64()+g.nx*y.to_u64()
+    (cell,(x-x.to_u64().to_f32()).to_f64(),(y-y.to_u64().to_f32()).to_f64(),z.to_f64()-k.to_f64())
+}
+
+@inline(always)
+priv fn fit_velocity(p: Particle.SoA.View,i: u64) -> [f64;3] {
+    [p.vx[i].to_f64(),p.vy[i].to_f64(),p.vz[i].to_f64()]
+}
+
+// Each band owns a contiguous range of the sorted markers. Read the full
+// support of every corner even at a band boundary. All workers accumulate
+// in the same order and finish before any velocity column is modified.
+@overflow(wrap)
+priv fn fit_band(mut band: FilterBand,g: Grid,p: Particle.SoA.View,order: [u32],starts: [u64],
+                 weights: [f32],phases: [Phase],tags: [u8],lo: u64,hi: u64) {
+    if hi <= lo { return }
+    if band.plane.len() != g.slab { band.plane = Vec.filled<VelocityFit>(g.slab,VelocityFit {}) }
+    if band.delta.len() < hi-lo { band.delta = Vec.filled<[f32;3]>(hi-lo,[0.0;3]) }
+    else { std.slice.fill(mut band.delta[..hi-lo],[0.0;3]) }
+    let inv = 1.0/g.h
+    let first = (p.z[order[lo].to_u64()]*inv+2.0).to_u64()
+    let last = (p.z[order[hi-1].to_u64()]*inv+2.0).to_u64()+1
+    for k in first..=last {
+        let start = starts[k-1]
+        let stop = starts[k+1]
+        if start == stop { continue }
+        std.slice.fill(mut band.plane,VelocityFit {})
+        for index in order[start..stop] {
+            let i = index.to_u64()
+            let (cell,x,y,z) = fit_stencil(g,p,i,k,inv)
+            let u = fit_velocity(p,i)
+            let volume = if weights.is_empty() { 1.0f32 } else { weights[i] }
+            let rho = if phases.len() > 1 { relative_density(phases,tags,i) } else { 1.0f32 }
+            let m = volume.to_f64()*rho.to_f64()*(1.0-std.f64.abs(z))
+            fit_sample(mut band.plane[cell],m*(1.0-y)*(1.0-x),x,y,z,u)
+            fit_sample(mut band.plane[cell+1],m*(1.0-y)*x,x-1.0,y,z,u)
+            fit_sample(mut band.plane[cell+g.nx],m*y*(1.0-x),x,y-1.0,z,u)
+            fit_sample(mut band.plane[cell+g.nx+1],m*y*x,x-1.0,y-1.0,z,u)
+        }
+        for i in 0..g.slab { fit_solve(mut band.plane[i]) }
+        for r in std.num.max(start,lo)..std.num.min(stop,hi) {
+            let i = order[r].to_u64()
+            let (cell,x,y,z) = fit_stencil(g,p,i,k,inv)
+            let v = fit_velocity(p,i)
+            let correction = [0.0f64;3]
+            for b in 0..2u64 {
+                let dy = y-b.to_f64()
+                let w = (1.0-std.f64.abs(z))*(1.0-std.f64.abs(dy))
+                for a in 0..2u64 {
+                    let dx = x-a.to_f64()
+                    let weight = w*(1.0-std.f64.abs(dx))
+                    let q = cell+g.nx*b+a
+                    for c in 0..3u64 {
+                        let row = band.plane[q].row[c]
+                        correction[c] += weight*(row[0]+row[1]*dx+row[2]*dy+row[3]*z-v[c])
+                    }
+                }
+            }
+            for c in 0..3u64 { band.delta[r-lo][c] += correction[c].to_f32() }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn commit_filter(mut p: Particle.SoA,w: FilterWorkspace,count: u64,strength: f32) {
+    let n = p.len()
+    for b in 0..count {
+        let start = b*n/count
+        for j in start..(b+1)*n/count {
+            let i = w.order[j].to_u64()
+            let d = w.bands[b].delta[j-start]
+            p.vx[i] += strength*d[0]
+            p.vy[i] += strength*d[1]
+            p.vz[i] += strength*d[2]
+        }
+    }
+}
+
+priv fn filter_flip(mut s: Solver) {
+    prepare_filter(mut s.filter,s.particles.z,s.grid,1)
+    fit_band(mut s.filter.bands[0],s.grid,s.particles.view_of(),s.filter.order,s.filter.starts,
+             s.particle_weights,s.phases,s.particle_phase,0,s.particles.len())
+    commit_filter(mut s.particles,s.filter,1,s.config.flip_filter)
+}
+
+priv fn filter_flip_parallel(mut s: Solver) needs { std.tasks.Tasks } {
+    let g = s.grid
+    let n = s.particles.len()
+    let count = std.num.min(std.tasks.Tasks.width(),std.num.min(g.nz/4,n/16384))
+    if count < 2 { filter_flip(mut s); return }
+    prepare_filter(mut s.filter,s.particles.z,g,count)
+    let p = s.particles.view_of()
+    let order = s.filter.order.view_of()
+    let starts = s.filter.starts.view_of()
+    let weights = s.particle_weights.view_of()
+    let tags = s.particle_phase.view_of()
+    let phases = s.phases.view_of()
+    std.tasks.par_for_chunks_mut(mut s.filter.bands[..count],1) { b,mut band =>
+        fit_band(mut band[0],g,p,order,starts,weights,phases,tags,b*n/count,(b+1)*n/count)
+    }
+    commit_filter(mut s.particles,s.filter,count,s.config.flip_filter)
+}

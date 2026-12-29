@@ -14,7 +14,7 @@ Deluge simulates 3D liquids in [Blood](https://blood-lang.org/). [Optics](render
 
 The elevator film opens on a brass dial and follows the wave all the way to the lens. The separate [technical reel](demos/README.md#showreel) shows surface tension, buoyancy, viscosity, two liquids, whitewater, caustics, tone mapping and denoising. Both films were rendered with v1.1.0 and run at 1080p and 24 fps with chapter marks and optional English visual descriptions.
 
-[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Wave stability](docs/STABILITY.md) · [Free surfaces](docs/FREE_SURFACE.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
+[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Filtered FLIP](docs/TRANSFER.md) · [Wave stability](docs/STABILITY.md) · [Free surfaces](docs/FREE_SURFACE.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
 
 | Clear water | Amber liquid | Thick black oil |
 | :---: | :---: | :---: |
@@ -28,8 +28,8 @@ Each image shows the same initial drop and pool after **146 ms**. Kinematic visc
 Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and Clang 16 or later. Inside an existing Blood package, add `deluge` first. Add `optics` if you need the renderer. Give your package the `.Scheduler` capability if it has an explicit capability list. Rendering to a file also needs `.Fs`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.2 --name=deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.2 --name=optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.0 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.0 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -37,12 +37,12 @@ You can also add these dependencies to `package.blood` and run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.2", path: "fluid" }, caps: [.Scheduler] }
-    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.1.2", path: "render" }, caps: [.Scheduler] }
+    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.0", path: "fluid" }, caps: [.Scheduler] }
+    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.0", path: "render" }, caps: [.Scheduler] }
 ]
 ```
 
-The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/deluge-blood-1.1.2.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
+The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/deluge-blood-1.2.0.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
 
 ```sh
 tools/blood pkg fetch
@@ -52,7 +52,7 @@ tools/blood test --engine native
 
 All source files in [fluid](fluid/) and [render](render/) are Blood. [GitHub Linguist](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) currently omits `.blood` from its language statistics. The full repository also includes [demos](demos/README.md), shell scripts, a [Python binding](extras/cabi/deluge.py) and an [Objective-C test host](extras/gpu/metal_host.m) for [Metal shaders](extras/gpu/).
 
-Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test the workspace, numerical checks, standalone archive, README examples and bindings. It also uses `zip`, `unzip` and Python 3 for packaging and the optional SDK check. The [Blood model checks](docs/STABILITY.md#model-checking) cover boundary updates and moving obstacles. The [audit](docs/AUDIT.md) and [stability study](docs/STABILITY.md) detail the numerical measurements and their limits.
+Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test the workspace, numerical checks, standalone archive, README examples and bindings. It also uses `zip`, `unzip` and Python 3 for packaging and the optional SDK check. The [Blood model checks](docs/TRANSFER.md#model-checking) cover filter workspaces, [boundary updates and marker metadata](docs/STABILITY.md#model-checking). The [transfer study](docs/TRANSFER.md) and [audit](docs/AUDIT.md) give numerical results and limits.
 
 ## 1. Library packages
 
@@ -60,7 +60,7 @@ Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test t
 | --- | --- |
 | [`deluge`](fluid/) | PIC, FLIP and APIC transfers on a 3D staggered grid, pressure projection, viscosity and surface tension. Includes moving bodies, multiphase flow, secondary particles, mesh extraction and restart files. |
 | [`optics`](render/) | Particle surfaces, dielectric ray tracing, HDR environments, floor lighting, caustics, foam, camera guides, denoising and PNG or PFM output. Depends on `deluge` for geometry and math. |
-| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-WebGPU.html). |
+| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-WebGPU.html). |
 | [`deluge.cabi`](extras/cabi/) | Optional Blood entry points for native and Wasm hosts. Blood emits the C11 header. A Python `ctypes` wrapper is included. |
 
 ### Use the solver independently
@@ -114,6 +114,7 @@ Run `blood pkg lock` and `blood run --release tank.main` in the new workspace. I
 | --- | --- | --- |
 | `seeding` | `.Lattice` | Regular placement or `.Stratified { seed, jitter }` with a repeatable seed and jitter from 0 to 1 |
 | `transfer` | `.Flip { fraction: 0.98 }` | Blend 98% FLIP with 2% PIC. Select `.Pic` or `.Apic` for the other transfer modes. |
+| `flip_filter` | `0.0` | Smooth the FLIP velocity with a [local affine fit](API.md#filtered-flip). Set from 0 (off) to 1 (full fit). |
 | `adaptive_apic` | `false` | Fade the affine contribution in cells with fewer than four markers |
 | `advection` | `.Euler` | First-order particle advection or `.Midpoint` (RK2) |
 | `preconditioner` | `.Mic` | Modified incomplete Cholesky or `.Multigrid` (3D geometric V-cycle) |
@@ -212,7 +213,7 @@ Choose an editable [preset](render/settings.blood). Width and height must be pos
 
 A full cell starts with eight markers of volume $h^3/8$ each. [Reseeding](fluid/reseed.blood) splits or merges these volumes within a phase. The optional narrow-band `trim_interior` deliberately discards volume. Following [Bridson and Müller-Fischer, §6.1](https://www.cs.ubc.ca/~rbridson/fluidsimulation/fluids_notes.pdf#page=61), the optional stratified sampler perturbs one marker per octant before evaluating the seed predicate. At maximum jitter the range spans 98% of the octant width. This breaks up regular rows in thin sheets. A partially filled cell can receive different marker counts for different seeds. Positions and velocities are single precision. The clock and dot-product accumulation use double precision. The [staggered grid](fluid/grid.blood) stores normal velocities on faces, with pressure and occupancy at cell centres. For each component, trilinear weights transfer particle momentum to grid faces. Empty faces next to liquid receive extrapolated values where possible. Solid faces carry prescribed normal speeds and tangential ghost samples impose free slip.
 
-Let $I_p$ interpolate the grid at marker $p$, $u^0$ denote the grid velocity before forcing, and $u^+$ the projected field. With FLIP fraction $b$ the velocity update is
+Let $I_p$ interpolate the grid at marker $p$, $u^0$ denote the grid velocity before forcing, and $u^+$ the projected field. With FLIP fraction $b$ and the filter off, the velocity update is
 
 $$
 v_p^+ = (1-b) I_p u^+ + b \left[v_p^0 + I_p(u^+ - u^0)\right].
@@ -222,15 +223,15 @@ A small PIC component damps particle noise. The `floor_drag` option reduces the 
 
 The [pressure solve](fluid/pressure.blood) uses the scaled unknown $q=\Delta t\,p/(\rho_{ref} h)$. Each liquid row sums the conductances of its open faces on the diagonal. Its off-diagonal entries are the negative conductances to liquid neighbours. In a uniform liquid each interior conductance is one. With [multiple phases](fluid/phase.blood), let $r_i$ be the volume-weighted density relative to phase zero, with density ratios clamped to 0.05–20. The face shared by two liquid cells uses $2/(r_i+r_j)$. All phases share one velocity field.
 
-At air, the base conductance is $1/r_i$. The optional [ghost surface](fluid/capillary.blood) uses deposited marker volume to choose pressure centres and divides the conductance by a directional distance, clamped to 0.001–1 cell. Surface tension adds a [filtered curvature jump](fluid/curvature.blood). The pressure equation and velocity update use the same conductance and jump. A marker can also sample a face between two air cells. Where the marker has deposited mass, the solver extends the pressure change to that face.
+At air, the base conductance is $1/r_i$. The optional [ghost surface](fluid/capillary.blood) uses deposited marker volume to choose pressure centres and divides the conductance by a directional distance, clamped to 0.001–1 cell. With surface tension, the [filtered curvature jump](fluid/curvature.blood) includes a [velocity correction for short ripples](docs/TRANSFER.md#predicting-short-ripples). The pressure equation and velocity update use the same conductance and jump. A marker can also sample a face between two air cells. Where a marker has deposited enough mass to normalize momentum, the solver extends the pressure change to that face.
 
-The [stability study](docs/STABILITY.md) follows a standing wave for 100 periods. With 32 cells along the channel and regular APIC markers, the final amplitude was **82.53%** of the reference in v1.1.2 and **0.11%** in v1.1.1. The fastest marker reached 1.41 times the reference speed, down from 9.93. FLIP lost more amplitude, and some runs still produced local currents.
+With [filtered FLIP](docs/TRANSFER.md), a local velocity fit replaces a fraction of $v_p^0$ in this equation. Deposition and projection use the original velocities. A separate fix keeps sparse droplets moving when the midpoint lies in a patch of empty air. Supported zero speeds still take part in the interpolation.
 
-[![Wave amplitude and peak marker speed over 100 periods for both releases](docs/stability.svg)](docs/STABILITY.md#standing-waves)
+On a 32-cell standing gravity wave, regular markers retained **97.63%** of the reference amplitude after 100 periods with fully filtered FLIP, **31.83%** with 98% FLIP and **77.45%** with APIC. With jittered markers, APIC retained more amplitude than the filter. The filtered regular wave lagged by nearly half a period. Check [phase, transverse motion and CPU cost](docs/TRANSFER.md) before choosing a transfer. For [waves driven by surface tension](docs/TRANSFER.md#waves-with-surface-tension), APIC came closest to the target amplitude at all four resolutions among the three settings tested throughout.
 
-In a [48-cell wave driven by surface tension](docs/STABILITY.md#surface-tension), peak marker speed fell from 41.15 to 1.58 times the reference over 16 periods. Long runs improved at some cost to timing. Across 42 short tests, median absolute period error rose from 0.49% to 0.58%.
+[![Amplitude and transverse speed for three transfers over 100 periods](docs/transfer.svg)](docs/TRANSFER.md)
 
-In a fixed-size cylindrical cavity at 256 cells per radius, the worst pressure error fell from 8.89% to 0.42%. The [comparison charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) cover twelve gravity waves and six runs with surface tension, plus ten cavity resolutions and pairs of cylinders. The Splash tab shows five matched renders from each version. Download the HTML file and open it locally, or [inspect the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip). The [v1.1.1 study](docs/FREE_SURFACE.md) includes the earlier [splash comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Comparison.html).
+Download the [offline comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Comparison.html) to switch between wave runs, compare the water column with the experiment and inspect five matched splash frames per transfer. The [measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Measurements.zip) include the CSVs and Blood code. For earlier pressure and wave results see the [v1.1.2 stability study](docs/STABILITY.md) and [v1.1.1 free-surface study](docs/FREE_SURFACE.md).
 
 The warm-started conjugate-gradient solve uses modified incomplete Cholesky or a geometric multigrid V-cycle for uniform density. The variable-density solve uses diagonal preconditioning. Each [sealed component](fluid/pressure_tests.blood) has one pressure reference. To handle incompatible fluxes, the solver subtracts each component’s mean right-hand side. Check `stats.sealed_regions` and `stats.flux_mismatch` alongside `stats.final_rms`. The mismatch reports the largest absolute mean removed, in m/s. The residual tracks convergence of the corrected system.
 
@@ -278,30 +279,31 @@ For several independent pivots, call `deluge.place_pivots(mut bodies, mut water)
 
 ## 3. Validation against a collapsing column
 
-We tested the v1.1.2 water preset against [Martin and Moyce’s collapsing column](https://doi.org/10.1098/rsta.1952.0006) with a 57.15 mm base and twice that height. The table gives dimensionless travel times from the 1.44 station and the height remaining at two instants. The last column is the fall between those instants. The [experiment](docs/AUDIT.md#collapsing-column-experiment) defines the measurements and comparison bands. The [latest results](docs/STABILITY.md#collapsing-column) cover two transfers, three resolutions and an inviscid control.
+We tested the v1.2.0 water preset in an eight-cell slice against [Martin and Moyce’s collapsing column](https://doi.org/10.1098/rsta.1952.0006) with a 57.15 mm base and twice that height. The table gives dimensionless travel times from the 1.44 station and the height remaining at two instants. The last column is the fall between those instants. The [experiment](docs/AUDIT.md#collapsing-column-experiment) defines the measurements and comparison bands. The [latest results](docs/TRANSFER.md#collapsing-column) cover three transfers, three resolutions and an inviscid control.
 
 | Model | Cells across base | ΔT to 3.00 | ΔT to 4.11 | H(1) | H(2) | Fall |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Experiment | | 1.320 | 2.140 | 0.806 | 0.500 | 0.306 |
-| Water, APIC | 12 | 1.363 | 2.172 | 0.804 | 0.497 | 0.307 |
-| Water, APIC | 24 | 1.451 | 2.257 | 0.801 | 0.496 | 0.306 |
-| Water, APIC | 48 | 1.441 | 2.212 | 0.802 | 0.497 | 0.305 |
-| Water, 98% FLIP | 48 | 1.449 | 2.235 | 0.802 | 0.497 | 0.305 |
+| Water, APIC | 12 | 1.358 | 2.119 | 0.804 | 0.497 | 0.307 |
+| Water, APIC | 24 | 1.440 | 2.183 | 0.801 | 0.496 | 0.306 |
+| Water, APIC | 48 | 1.401 | 2.143 | 0.802 | 0.497 | 0.305 |
+| Water, 98% FLIP | 48 | 1.410 | 2.158 | 0.802 | 0.497 | 0.305 |
+| Water, filtered FLIP | 48 | 1.405 | 2.171 | 0.802 | 0.497 | 0.305 |
 | Inviscid, APIC | 48 | 1.385 | 2.137 | 0.801 | 0.467 | 0.334 |
 
-All six water runs met the [FieldCraft comparison bands](https://tangency-labs.github.io/fieldcraft/oracle.html). At 48 cells with APIC, the water preset took 9.14% longer than measured to reach 3.00 and 3.35% longer to reach 4.11.
+All nine water runs in this slice met the [FieldCraft comparison bands](https://tangency-labs.github.io/fieldcraft/oracle.html) and the extra H(1) check. At 48 cells with APIC, the front took 6.12% longer than measured to reach 3.00 and 0.16% longer to reach 4.11.
 
 The inviscid control’s final height was 6.60% low with APIC and 6.55% low with FLIP. In the v1.1.0 [controlled comparison](docs/AUDIT.md#inviscid-control-settings), changing only the initial marker placement to stratified sampling brought both of those height errors below 1%.
 
-Refining the grid did not consistently improve arrival times. The leading marker can detach and the eight-cell span changes physical width with resolution. In v1.1.0, all [48 square-reservoir trials](docs/AUDIT.md#sensitivity-to-marker-placement) met the bands across eight paired seeds per resolution. They also compare a median front across twelve strips and check [local marker counts](docs/AUDIT.md#square-reservoir).
+Refining the grid did not consistently improve arrival times. The leading marker can detach and the eight-cell span changes physical width with resolution. All nine [square-reservoir trials](docs/TRANSFER.md#holding-the-width-constant) in v1.2.0 passed with a fixed physical width. The largest timing errors were still at 24 cells. In v1.1.0, all [48 square-reservoir trials](docs/AUDIT.md#sensitivity-to-marker-placement) met the bands across eight paired seeds per resolution. They also compare a median front across twelve strips and check [local marker counts](docs/AUDIT.md#square-reservoir).
 
 The [station plots](docs/AUDIT.md#station-by-station-comparison) and [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) refer to v1.1.0. The [research audit](docs/AUDIT.md) also covers buoyancy, optics, surface quality, GPU dispatch and image error.
 
-In the eight-cell slice, the largest arrival error with the default water preset fell from [+11.37% in v1.1.1](docs/FREE_SURFACE.md#collapsing-column) to +9.95% in v1.1.2. Both occurred at 24 cells with APIC. [Run the benchmark](demos/README.md#dam-break) to measure the current checkout and compare serial with pooled execution.
+The largest travel time error in the slice fell from [+9.95% in v1.1.2](docs/STABILITY.md#collapsing-column) to +9.05% in v1.2.0. Both occurred at 24 cells with APIC. At the farther station, the largest error fell from +5.48% to +2.17%. [Run the benchmark](demos/README.md#dam-break) to measure the current checkout and compare serial with pooled execution.
 
 ## 4. Performance
 
-On seven [wave and drop benchmarks](docs/STABILITY.md#cpu-cost), median user CPU time increased by 4.4–11.4% from v1.1.1 to v1.1.2. The largest increase was in `drops pair 32`.
+In the [serial wave tests](docs/TRANSFER.md#cpu-cost) on an Apple M2 Max, median user CPU time rose by 10.7–11.3% for APIC and 7.9–8.9% for 98% FLIP from v1.1.2 to v1.2.0. At a fixed 100% FLIP fraction, enabling the optional filter added 56.3–59.5% at the two grid sizes.
 
 [Particle transfers](fluid/concurrency_tests.blood) preserve the order of contributions to a given face across worker counts. Parallel work includes particle updates, grid operations, reconstruction, irradiance and tiled exposure. The checks compare serial and pooled results within a build. Floating-point results may vary by compiler, hardware and particle order.
 

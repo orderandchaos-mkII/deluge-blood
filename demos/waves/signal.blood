@@ -1,0 +1,65 @@
+// Project the piecewise-linear marker signal onto one theoretical period.
+// A positive angle means the signal leads sin(2πt). Keep the wrapped value,
+// since a vanishing wave cannot supply a reliable cumulative phase.
+namespace waves
+
+@derive(Copy)
+priv struct WaveSignal {
+    time: f64 = 0.0
+    value: f64 = 0.0
+    sine: f64 = 0.0
+    cosine: f64 = 0.0
+}
+
+priv fn integrate_signal(mut q: WaveSignal,t: f64,value: f64) {
+    let k = 2.0*std.f64.PI
+    let slope = (value-q.value)/((t-q.time)*k)
+    let s0 = std.f64.sin(k*q.time)
+    let c0 = std.f64.cos(k*q.time)
+    let s1 = std.f64.sin(k*t)
+    let c1 = std.f64.cos(k*t)
+    q.sine += 2.0/k*(q.value*c0-value*c1+slope*(s1-s0))
+    q.cosine += 2.0/k*(value*s1-q.value*s0+slope*(c1-c0))
+    q.time = t
+    q.value = value
+}
+
+// Split a step crossing the window boundary between both integrals.
+priv fn track_signal(mut q: WaveSignal,t: f64,value: f64,end: f64) -> (f64,f64) {
+    assert q.time < end && t > q.time && t < end+1.0
+    if t < end {
+        integrate_signal(mut q,t,value)
+        return (0.0,0.0)
+    }
+    let v = if t == end { value } else { q.value+(value-q.value)*((end-q.time)/(t-q.time)) }
+    integrate_signal(mut q,end,v)
+    let a = std.f64.sqrt(q.sine*q.sine+q.cosine*q.cosine)
+    let lead = if a > 0.0 { std.f64.atan2(q.cosine,q.sine)/(2.0*std.f64.PI) } else { 0.0f64 }
+    q.sine = 0.0
+    q.cosine = 0.0
+    if t > end { integrate_signal(mut q,t,value) }
+    (a,lead)
+}
+
+test "the Fourier probe divides a crossing segment and rejects a constant offset" {
+    // Unit triangle on a baseline of 3. The zero crossing of the triangle
+    // at t = 1 falls halfway between the samples at 0.75 and 1.25.
+    let q = WaveSignal { value:3.0 }
+    let expected = 8.0/(std.f64.PI*std.f64.PI)
+    track_signal(mut q,0.25,4.0,1.0)
+    track_signal(mut q,0.75,2.0,1.0)
+    let (a,p) = track_signal(mut q,1.25,4.0,1.0)
+    track_signal(mut q,1.75,2.0,2.0)
+    let (b,r) = track_signal(mut q,2.0,3.0,2.0)
+    assert std.f64.abs(a-expected) < 1.0e-10 && std.f64.abs(p) < 1.0e-10
+    assert std.f64.abs(b-expected) < 1.0e-10 && std.f64.abs(r) < 1.0e-10
+}
+
+test "the Fourier probe distinguishes a quarter period lead from a lag" {
+    for sign in [-1.0f64,1.0] {
+        let q = WaveSignal { value:sign }
+        track_signal(mut q,0.5,-sign,1.0)
+        let (a,p) = track_signal(mut q,1.0,sign,1.0)
+        assert a > 0.8 && a < 0.82 && std.f64.abs(p-sign*0.25) < 1.0e-10
+    }
+}

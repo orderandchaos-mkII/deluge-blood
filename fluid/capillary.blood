@@ -416,6 +416,7 @@ priv fn apply_surface_terms(mut s: Solver,dt: f32) {
         refine_curvature(mut s.surface_pressure,s.solid,g)
     }
     filter_regions(mut s.surface_pressure)
+    predict_capillary_jump(mut s.surface_pressure,g,s.velocity,dt)
     for row in mut s.surface_pressure.rows {
         row.jump *= scale
         let j = 2*row.slot.to_u64()
@@ -467,7 +468,8 @@ priv fn extend_impulse(s: Solver,nearest: f32,inner: u64,d: u64) -> f32 {
 @overflow(wrap)
 priv fn exterior_impulse(s: Solver,source: u64,air: u64,axis: u64,strides: [u64;3],normal: f32) -> f32 {
     let d = strides[axis]
-    if s.mass[3*air+axis] <= 0.000001 || s.occupied[air] != 0 || s.occupied[air-d] != 0 ||
+    let inertia = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
+    if inertia[3*air+axis] <= FACE_EPSILON || s.occupied[air] != 0 || s.occupied[air-d] != 0 ||
        s.solid[air] != 0 || s.solid[air-d] != 0 { return 0.0 }
     let a = strides[(axis+1)%3]
     let b = strides[(axis+2)%3]

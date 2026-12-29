@@ -100,7 +100,10 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
         preconditioner:.Multigrid,ghost_surface:true,relative_tolerance:1.0e-5,
         absolute_tolerance:1.0e-9,max_iterations:160
     }
-    if flip { opt.transfer = .Flip { fraction:0.98 } }
+    if flip {
+        opt.transfer = .Flip { fraction:settings.fraction }
+        opt.flip_filter = settings.filter
+    }
     let seed = if jitter { settings.seed } else { 0u64 }
     if jitter { opt.seeding = .Stratified { seed,jitter:0.72 } }
     let s = deluge.Solver.new(g,n*n*4*width,opt)
@@ -126,6 +129,8 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
     if report is .Sustained { count, .. } { duration = count.to_f64() }
     let initial = if sustained { motion(s) } else { Motion {} }
     let energy = EnergyRange {}
+    let signal = WaveSignal {}
+    let drift = TransferWindow {}
     while s.time < period*duration && r.crossings < 3 {
         let dt = std.num.min((period/intervals.to_f64()).to_f32(),0.5*s.step_bound(s.speed(),0.75))
         s.step(dt)
@@ -136,12 +141,28 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
         // loses a crossing. Include the step reaching each window end.
         if report is .Sustained { .. } {
             observe_window(mut window,value,speed)
-            measure_motion(mut energy,initial,motion(s),gravity,omega*a)
+            let now = motion(s)
+            measure_motion(mut energy,initial,now,gravity,omega*a)
+            let (harmonic_amplitude,lead) = if settings.study {
+                track_transfer(mut drift,initial,now,n0,h,omega*a)
+                track_signal(mut signal,s.time/period,value,window.number.to_f64())
+            } else { (0.0f64,0.0f64) }
             if speed >= 2.0 { inspect_velocity(mut local,s,depth,omega*a) }
-            if s.time >= period*window.number.to_f64() {
-                let transfer = if flip { "FLIP" } else { "APIC" }
-                let amount = if jitter { 0.72f32 } else { 0.0f32 }
-                std.sys.Stdio.write_out("$transfer,$amount,$seed,$width,$intervals,$n,$mode,$amplitude,${window.number},${s.tick},${window.trough},${window.crest},${window.peak},${local.most},${local.depth},${energy.transverse},${energy.low},${energy.high}\n")?
+            let reached = if settings.study { s.time/period >= window.number.to_f64() }
+                          else { s.time >= period*window.number.to_f64() }
+            if reached {
+                if settings.check {
+                    assert settings.study
+                    check_filtered_wave(window,energy,drift,harmonic_amplitude,lead)
+                } else {
+                    let transfer = if !flip { "APIC" } else if settings.fraction == 0.0 { "PIC" } else { "FLIP" }
+                    let amount = if jitter { 0.72f32 } else { 0.0f32 }
+                    let tail = if settings.study {
+                        ",${settings.fraction},${settings.filter},${drift.rms},${drift.min_height},${drift.max_height},$harmonic_amplitude,$lead"
+                    } else { "" }
+                    std.sys.Stdio.write_out("$transfer,$amount,$seed,$width,$intervals,$n,$mode,$amplitude,${window.number},${s.tick},${window.trough},${window.crest},${window.peak},${local.most},${local.depth},${energy.transverse},${energy.low},${energy.high}$tail\n")?
+                }
+                drift = TransferWindow {}
                 window = WaveWindow { number:window.number+1 }
                 local = VelocityProbe {}
                 energy = EnergyRange {}
@@ -200,6 +221,7 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
     let args = std.os.args()
+    if !args.is_empty() && args[0] == "transfer" { transfer_run(args)?; return }
     if !args.is_empty() && args[0] == "controls" {
         if args.len() != 1 { fail std.Malformed { at:1 } }
         wave_controls()?
@@ -275,7 +297,11 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.
         for n in [32u64,48] {
             standing(n,1,0.02,.Cycles { count:16,check:true,layout:.Standard })?
         }
-        std.sys.Stdio.write_out("Passed six standing waves and six sustained checks of 8 to 32 periods, including peak speeds.\n")?
+        for layout in [Layout.Flip,.FlipJitter] {
+            let settings = WaveSettings { study:true,check:true,fraction:1.0,filter:1.0 }
+            standing(32,0,0.02,.Sustained { count:40,layout,settings })?
+        }
+        std.sys.Stdio.write_out("Passed six standing waves and eight sustained checks of 8 to 40 periods, including filtered FLIP.\n")?
         return
     }
     let amplitudes = !args.is_empty() && args[0] == "amplitudes"

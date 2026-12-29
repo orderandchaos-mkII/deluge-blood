@@ -72,11 +72,12 @@ priv fn scale_defects(mut s: Solver,dt: f32) {
         }
         let rate = std.num.min(0.125f32,std.f32.sqrt(impulse*dt/g.h))
         // With tension, moving markers changes the curvature used on
-        // the next step. Limit weak pressure corrections to the impulse
-        // divided by the capillary speed at the scale of one cell.
+        // the next step. Limit weak pressure corrections using the
+        // capillary speed at the scale of one cell. The gain of two
+        // is empirical. See the 16-period study in docs/TRANSFER.md.
         if capillary > 0.0 {
             let speed = if weighted { capillary/std.f32.sqrt(cap(s.cell_density[i],0.05,20.0)) } else { capillary }
-            rate = std.num.min(rate,impulse/speed)
+            rate = std.num.min(rate,2.0*impulse/speed)
         }
         s.surface_pressure.defect[i] = cap(defect,-0.125,0.125)*rate
     }

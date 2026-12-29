@@ -288,3 +288,51 @@ priv fn evaluate_curvature(mut surf: SurfacePressure,terms: u64) {
         }
     }
 }
+
+// Predict the change in the dimensionless jump h*kappa using the
+// pre-projection face velocities. For a flat interface, let S be the
+// neighbour average used for curvature. The correction is proportional
+// to (I-S)^2 applied to the normal velocity. The second difference
+// suppresses the response to long waves. See docs/TRANSFER.md.
+@overflow(wrap)
+priv fn predict_capillary_jump(mut surf: SurfacePressure,g: Grid,v: [f32],dt: f32) {
+    if surf.links.is_empty() { return }
+    for t in mut surf.vertices {
+        t.delta = 0.0
+        t.sum = 0.0
+    }
+    // Project the difference in cell velocities onto the mean normal
+    // of each link. A uniform translation cancels even on a curved patch.
+    let strides = [3u64,3*g.nx,3*g.slab]
+    for e in surf.links {
+        let a = e.a.to_u64()
+        let b = e.b.to_u64()
+        let i = 3*surf.rows[a].cell.to_u64()
+        let j = 3*surf.rows[b].cell.to_u64()
+        let change = 0.0f32
+        for k in 0..3u64 {
+            let step = strides[k]
+            let du = (v[i+k]-v[j+k])+(v[i+k+step]-v[j+k+step])
+            let normal = surf.vertices[a].n[k]+surf.vertices[b].n[k]
+            change += normal*du
+        }
+        let diff = e.weight*change*0.25
+        surf.vertices[a].delta += diff
+        surf.vertices[b].delta -= diff
+    }
+    // evaluate_curvature left (8/7)/degree in each vertex. Cancel
+    // both scale factors together after the second traversal.
+    for t in mut surf.vertices { t.delta *= t.degree }
+    for e in surf.links {
+        let a = e.a.to_u64()
+        let b = e.b.to_u64()
+        let diff = e.weight*(surf.vertices[a].delta-surf.vertices[b].delta)
+        surf.vertices[a].sum += diff
+        surf.vertices[b].sum -= diff
+    }
+    let weight = 2.0*(7.0/8.0)*(7.0/8.0)*dt/g.h
+    for j in 0..surf.rows.len() {
+        let t = surf.vertices[j]
+        surf.rows[j].jump += weight*t.degree*t.sum
+    }
+}

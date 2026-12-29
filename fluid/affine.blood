@@ -103,7 +103,7 @@ priv fn deposit_weighted(mut s: Solver) {
         let alpha = if adaptive { s.apic_support[cell].to_f32()*0.25 } else { 1.0f32 }
         let volume = s.particle_weight(i)
         let rho = if phases {
-            cap(s.phases[s.particle_phase[i].to_u64()].density / s.phases[0].density, 0.05, 20.0)
+            relative_density(s.phases,s.particle_phase,i)
         } else { 1.0f32 }
         affine_scatter(mut s.velocity,mut s.mass,mut s.face_inertia,volume,rho,s.gradients,r,0,row,slab,0,0,v.vx[i],alpha,x,y-0.5,z-0.5)
         affine_scatter(mut s.velocity,mut s.mass,mut s.face_inertia,volume,rho,s.gradients,r+3,1,row,slab,0,0,v.vy[i],alpha,x-0.5,y,z-0.5)
@@ -113,22 +113,23 @@ priv fn deposit_weighted(mut s: Solver) {
 
 @inline(always)
 @overflow(wrap)
-priv fn gradient(g: [f32], mut c: [f32], r: u64, axis: u64, row: u64, slab: u64, x: f32, y: f32, z: f32) {
+priv fn gradient(g: [f32], air: [u8], mut c: [f32], r: u64, axis: u64, row: u64, slab: u64, x: f32, y: f32, z: f32) {
     let i = x.to_u64()
     let j = y.to_u64()
     let k = z.to_u64()
     let dx = x - i.to_f32()
     let dy = y - j.to_f32()
     let dz = z - k.to_f32()
-    let q = 3 * i + row * j + slab * k + axis
-    let a = g[q]
-    let b = g[q + 3]
-    let d = g[q + row]
-    let e = g[q + row + 3]
-    let f = g[q + slab]
-    let l = g[q + slab + 3]
-    let m = g[q + slab + row]
-    let n = g[q + slab + row + 3]
+    let base = i+row*j+slab*k
+    let corner = local_stencil(g,air,axis,row,slab,base,dx,dy,dz,0.0)
+    let a = corner[0]
+    let b = corner[1]
+    let d = corner[2]
+    let e = corner[3]
+    let f = corner[4]
+    let l = corner[5]
+    let m = corner[6]
+    let n = corner[7]
     let ax = a + dx * (b - a)
     let bx = d + dx * (e - d)
     let cx = f + dx * (l - f)
@@ -139,9 +140,9 @@ priv fn gradient(g: [f32], mut c: [f32], r: u64, axis: u64, row: u64, slab: u64,
 }
 
 @overflow(wrap)
-priv fn affine_gradients_range(v: Particle.SoA.View, start: u64, count: u64, velocity: [f32], mut c: [f32], grid: Grid) {
-    let row = grid.nx * 3
-    let slab = grid.slab * 3
+priv fn affine_gradients_range(v: Particle.SoA.View, start: u64, count: u64, velocity: [f32], air: [u8], mut c: [f32], grid: Grid) {
+    let row = grid.nx
+    let slab = grid.slab
     let inv = 1.0 / grid.h
     let half = grid.nx.to_f32() * 0.5
     for i in 0..count {
@@ -150,13 +151,13 @@ priv fn affine_gradients_range(v: Particle.SoA.View, start: u64, count: u64, vel
         let x = v.x[p] * inv + half
         let y = v.y[p] * inv + 2.0
         let z = v.z[p] * inv + 2.0
-        gradient(velocity, mut c, r, 0, row, slab, x, y - 0.5, z - 0.5)
-        gradient(velocity, mut c, r + 3, 1, row, slab, x - 0.5, y, z - 0.5)
-        gradient(velocity, mut c, r + 6, 2, row, slab, x - 0.5, y - 0.5, z)
+        gradient(velocity, air, mut c, r, 0, row, slab, x, y - 0.5, z - 0.5)
+        gradient(velocity, air, mut c, r + 3, 1, row, slab, x - 0.5, y, z - 0.5)
+        gradient(velocity, air, mut c, r + 6, 2, row, slab, x - 0.5, y - 0.5, z)
     }
 }
 
-priv fn affine_gradients(pts: Particle.SoA, velocity: [f32], mut c: [f32], grid: Grid) {
+priv fn affine_gradients(pts: Particle.SoA, velocity: [f32], air: [u8], mut c: [f32], grid: Grid) {
     let v = pts.view_of()
-    affine_gradients_range(v, 0, v.x.len(), velocity, mut c, grid)
+    affine_gradients_range(v, 0, v.x.len(), velocity, air, mut c, grid)
 }

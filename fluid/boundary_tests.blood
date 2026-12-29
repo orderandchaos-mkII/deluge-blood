@@ -188,7 +188,7 @@ test "midpoint samples the half-cell guard symmetrically on open faces" {
             s.velocity[3*i] = 0.5*sign
             s.velocity[3*i+1] = x
         }
-        soa_gather(mut s.particles,s.velocity,[],s.solid,[],g,s.config,dt)
+        soa_gather(mut s.particles,s.velocity,[],s.solid,[],[],g,s.config,dt)
         let p = s.particles.at(0)
         assert p.x == sign*0.5234375
         assert p.y == 0.5+dt*sign*0.5078125
@@ -217,7 +217,7 @@ priv fn diagonal_trial(first: u64,second: u64,sign: f32,mask: u64,tied: bool) ->
         s.velocity[3*i+first] = 0.75*sign
         s.velocity[3*i+second] = 0.75*sign
     }
-    soa_gather(mut s.particles,s.velocity,[],s.solid,[],g,s.config,0.125)
+    soa_gather(mut s.particles,s.velocity,[],s.solid,[],[],g,s.config,0.125)
     let p = s.particles.at(0)
     assert s.solid[g.cell(p.x,p.y,p.z)] == 0
     p

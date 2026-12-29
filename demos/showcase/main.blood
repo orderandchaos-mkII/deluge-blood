@@ -358,14 +358,61 @@ priv fn run_rheology(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, he
 // Scene 3: Surface-Tension Capillary Crown & Droplet Breakup (ACES + Orbit)
 // ---------------------------------------------------------------------------
 
-priv fn tension_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics.Environment {
+// Keep the drop in stage coordinates and give fast spray room to travel.
+// The domain is wider on the side towards which the drop is moving.
+priv const TANK_X: f32 = -0.37
+priv const TANK_Y: f32 = 0.75
+
+@derive(Copy)
+priv struct SplashMargins {
+    cells: f32 = 1.0e9
+    outside: u64 = 0
+}
+
+// Check the marker centres even on skipped frames. Exclude the floor,
+// where the pool is supposed to rest. Count any spray out of shot.
+@overflow(wrap)
+priv fn stage_splash(mut xyz: [f32],g: deluge.Grid,lens: optics.Lens,mut margin: SplashMargins) {
+    let side = (g.nx-4).to_f32()*g.h*0.5
+    let far = (g.ny-4).to_f32()*g.h
+    let high = (g.nz-4).to_f32()*g.h
+    let gap = high
+    let outside = 0u64
+    for j in 0..xyz.len()/3 {
+        let i = 3*j
+        gap = std.num.min(gap,side-std.f32.abs(xyz[i]))
+        gap = std.num.min(gap,std.num.min(xyz[i+1],far-xyz[i+1]))
+        gap = std.num.min(gap,high-xyz[i+2])
+        xyz[i] -= TANK_X
+        xyz[i+1] -= TANK_Y
+        if lens.depth(optics.v3(xyz[i],xyz[i+1],xyz[i+2])) <= 0.0 {
+            outside += 1
+            continue
+        }
+        let (u,v) = optics.project(lens,xyz[i],xyz[i+1],xyz[i+2])
+        if u < 0.0 || v < 0.0 || u >= 2.0*lens.cx || v >= 2.0*lens.cy { outside += 1 }
+    }
+    margin.outside = std.num.max(margin.outside,outside)
+    margin.cells = std.num.min(margin.cells,gap/g.h)
+}
+
+// Frame the same instant identically for a still, preview or full take.
+priv fn tension_lens(w: u64,h: u64,f: u64) -> optics.Lens {
+    let progress = std.num.min(1.0f32,f.to_f32()/95.0)
     let ang = 0.42 - 0.56 * progress
     let (sn, cs) = std.f32.sin_cos(ang)
-    let r = 1.54 - 0.08 * progress
-    let eye = optics.v3(0.04 + r * sn, 0.45 - r * cs, 0.60 - 0.04 * progress)
-    let target = optics.v3(0.05, 0.45, 0.14)
-    let focal = w.to_f32() * (1.22 - 0.22 * progress * progress)
-    let lens = optics.Lens.look_at(eye, target, optics.v3(0.0, 0.0, 1.0), focal, w.to_f32() * 0.5, h.to_f32() * 0.5)
+    let p = progress*progress
+    let pull = p*progress
+    let r = 1.44 + 0.45*pull
+    let x = 0.02 + 0.09*p
+    let z = 0.155 - 0.065*std.f32.sin(std.f32.PI*progress) + 0.065*pull
+    let eye = optics.v3(x + r * sn, 0.45 - r * cs, 0.60 + 0.16*pull)
+    let target = optics.v3(x, 0.45, z)
+    let focal = w.to_f32() * (1.38 - 0.18*p)
+    optics.Lens.look_at(eye,target,optics.v3(0.0,0.0,1.0),focal,w.to_f32()*0.5,h.to_f32()*0.5)
+}
+
+priv fn tension_env(sky: optics.SkyMap, w: u64, h: u64, lens: optics.Lens) -> optics.Environment {
     let proj = optics.Projection { lens, frame_width: w.to_f32(), frame_height: h.to_f32() }
     let env = optics.Environment {
         projection: proj,
@@ -384,13 +431,14 @@ priv fn tension_env(sky: optics.SkyMap, w: u64, h: u64, progress: f32) -> optics
     env
 }
 
-priv fn run_tension(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool, stride: u64)
+priv fn run_tension(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, hero_only: bool, stride: u64,
+                    transfer: deluge.Transfer, filter: f32)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, deluge.SurfaceError, optics.Error } {
     std.sys.Fs.make_dir_all(out_dir)?
-    let grid = deluge.Grid.new(1.08, 0.90, 0.50, 0.010)
+    let grid = deluge.Grid.new(2.40, 2.40, 1.10, 0.010)
     let opt = deluge.Options {
-        transfer: .Apic,
+        transfer, flip_filter: filter,
         advection: .Midpoint,
         preconditioner: .Multigrid,
         seeding: .Stratified { seed: 42, jitter: 0.72 },
@@ -401,11 +449,13 @@ priv fn run_tension(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
         relative_tolerance: 0.0002,
     }
     let sim = deluge.Solver.new(grid, grid.capacity(0.032), opt)
-    sim.seed { x, y, z =>
-        let a = x + 0.135
+    sim.seed { px, py, z =>
+        let x = px-TANK_X
+        let y = py-TANK_Y
+        let a = x + 0.10
         let b = y - 0.45
-        let c = z - 0.295
-        if a * a + b * b + c * c < 0.138 * 0.138 { .Some([1.52, 0.12, -2.55]) }
+        let c = z - 0.256
+        if a * a + b * b + c * c < 0.138 * 0.138 { .Some([1.0, 0.08, -1.60]) }
         else if x * x + b * b < 0.275 * 0.275 && z < 0.042 { .Some([0.0, 0.0, 0.0]) }
         else { .None }
     }
@@ -432,18 +482,19 @@ priv fn run_tension(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
     let png_sc = optics.PngScratch.new()
     let png_buf = Vec.new<u8>()
     let xyz = Vec.new<f32>()
-    // 0.24 s simulated over 96 frames -> rich slow-mo impact, crown rise & droplet pinch.
-    let dt_frame = 0.0025f64
+    // 200 ms over 96 frames, or 20x slow motion at 24 fps.
+    let margin = SplashMargins {}
     let target_hero = 56u64
     let n_frames = if hero_only { target_hero + 1 } else { frames }
     let t0 = std.time.Timer.start()
     for f in 0..n_frames {
-        let target_t = (f + 1).to_f64() * dt_frame
+        let target_t = (f + 1).to_f64() / 480.0
         step_until(mut sim, target_t, 0.0025)
-        if !selected_frame(f,frames,target_hero,hero_only,stride) { continue }
+        let lens = tension_lens(w,h,f)
         extract_xyz(sim, mut xyz)
-        let prog = f.to_f32() / std.num.max(1u64, frames - 1).to_f32()
-        let view = build_view(settings, mut ws, xyz, grid.h, liquid, tension_env(sky, w, h, prog))?
+        stage_splash(mut xyz,grid,lens,mut margin)
+        if !selected_frame(f,frames,target_hero,hero_only,stride) { continue }
+        let view = build_view(settings, mut ws, xyz, grid.h, liquid, tension_env(sky, w, h, lens))?
         let linear = studio_exposure(view,settings)
         let img = optics.develop_with_parallel(linear, w, h, .Aces)
         let path = if hero_only { "$out_dir/hero-03-tension.png" } else { "$out_dir/${pad4(f + 1)}.png" }
@@ -452,6 +503,7 @@ priv fn run_tension(out_dir: str, frames: u64, w: u64, h: u64, samples: u64, her
             std.sys.Stdio.write_out("[tension] frame ${f + 1}/$n_frames  pts=${sim.particles.len()}  ${t0.elapsed_ms()} ms\n")?
         }
     }
+    std.sys.Stdio.write_out("[tension] frames=$n_frames markers=${sim.particles.len()} min_outer_cells=${margin.cells} max_outside=${margin.outside}\n")?
 }
 
 // ---------------------------------------------------------------------------
@@ -600,7 +652,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
     if args.len() == 1 && args[0] == "quality" { quality_study()?; return }
     if args.len() < 2 {
         std.sys.Stdio.eprintln("Usage: showcase quality")
-        std.sys.Stdio.eprintln("Usage: showcase <rigid|rheology|tension|hdr|caustics|whitewater|multiphase|aov|hero|hero_v1> <out_dir> [frames] [width] [height] [samples] [still|stride]")
+        std.sys.Stdio.eprintln("Usage: showcase <rigid|rheology|tension|tension-flip|tension-filtered|hdr|caustics|whitewater|multiphase|aov|hero|hero_v1> <out_dir> [frames] [width] [height] [samples] [still|stride]")
         fail std.Malformed { at: 0 }
     }
     let scene = args[0]
@@ -618,7 +670,7 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
         if scene == "hero" {
             run_rigid(out_dir, frames, w, h, samples, true, 1)?
             run_rheology(out_dir, frames, w, h, samples, true, 1)?
-            run_tension(out_dir, frames, w, h, samples, true, 1)?
+            run_tension(out_dir, frames, w, h, samples, true, 1, .Apic, 0.0)?
             run_hdr(out_dir, frames, w, h, samples, true, 1)?
         } else if scene == "hero_v1" {
             run_caustics(out_dir, frames, w, h, samples, true, 1)?
@@ -630,7 +682,11 @@ pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock }
         } else if scene == "rheology" {
             run_rheology(out_dir, frames, w, h, samples, still, stride)?
         } else if scene == "tension" {
-            run_tension(out_dir, frames, w, h, samples, still, stride)?
+            run_tension(out_dir, frames, w, h, samples, still, stride, .Apic, 0.0)?
+        } else if scene == "tension-flip" {
+            run_tension(out_dir, frames, w, h, samples, still, stride, .Flip { fraction:0.98 }, 0.0)?
+        } else if scene == "tension-filtered" {
+            run_tension(out_dir, frames, w, h, samples, still, stride, .Flip { fraction:1.0 }, 1.0)?
         } else if scene == "hdr" {
             run_hdr(out_dir, frames, w, h, samples, still, stride)?
         } else if scene == "caustics" {

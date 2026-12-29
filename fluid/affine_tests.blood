@@ -16,7 +16,7 @@ test "all three affine rows survive P2G and G2P on a staggered grid" {
     for i in 0..g.len() {
         if m[i] > 0.0 { g[i] /= m[i] }
     }
-    affine_gradients(sim.particles,g,mut out,grid)
+    affine_gradients(sim.particles,g,[],mut out,grid)
     for i in 0..9u64 { assert std.f32.abs(out[i]-c[i]) < 0.000001 }
     let x = pt.x/grid.h+0.5*grid.nx.to_f32()
     let y = pt.y/grid.h+2.0

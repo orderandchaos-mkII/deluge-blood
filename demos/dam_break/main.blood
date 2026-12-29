@@ -122,6 +122,13 @@ priv fn run_dam() needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.T
         factors(n)?
         return
     }
+    if args.len() > 0 && args[0] == "filtered" {
+        if args.len() != 2 { fail std.Malformed { at:1 } }
+        let n = std.num.parse_u64(args[1])?
+        if n != 12 && n != 24 && n != 48 { fail std.Malformed { at:1 } }
+        filtered_column(n)?
+        return
+    }
     if args.len() > 0 && args[0] == "verify" {
         if args.len() > 2 || (args.len() == 2 && args[1] != "full") { fail std.Malformed { at:1 } }
         verify_column(args.len() == 2)?

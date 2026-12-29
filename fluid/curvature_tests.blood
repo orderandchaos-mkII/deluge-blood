@@ -529,3 +529,55 @@ test "wide curvature uses the weakest confidence per region and clears the recur
         if v.component == 2 { assert std.f32.abs(v.value-error*0.5*(1.0-outer)) < 0.00001 }
     }
 }
+
+test "capillary prediction preserves uniform motion, tangential flow and disconnected points" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let first = g.cell(-0.3125,0.5625,0.5625)
+    let surf = SurfacePressure {}
+    let v = Vec.filled<f32>(3*g.size,2.0)
+    for j in 0..3u64 {
+        let i = first+2*j
+        let n = if j == 1 { [0.0f32,0.6,0.8] } else { [0.0f32,0.0,1.0] }
+        surf.rows.push(SurfaceRow { cell:i.to_u32(),slot:j.to_u32(),w:[0.0;3],total:1.0,jump:0.75 })
+        surf.vertices.push(CurvatureSample { n,value:0.75,degree:16.0,delta:9.0,sum:7.0 })
+        v[3*i] = j.to_f32()
+    }
+    predict_capillary_jump(mut surf,g,v,g.h)
+    surf.links.push(SurfaceLink { a:0,b:1,weight:4.0 })
+    surf.regions.push(CurvatureRegion {})
+    evaluate_curvature(mut surf,0)
+    v[3*(first+4)+2] = 10.0
+    predict_capillary_jump(mut surf,g,v,g.h)
+    for t in surf.rows { assert t.jump == 0.75 }
+}
+
+test "capillary prediction uses both MAC faces and two degree-normalized differences" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let first = g.cell(-0.3125,0.5625,0.5625)
+    let v = Vec.filled<f32>(3*g.size,0.0)
+    let surf = SurfacePressure {}
+    for j in 0..2u64 {
+        let i = first+j
+        surf.rows.push(SurfaceRow { cell:i.to_u32(),slot:j.to_u32(),w:[0.0;3],total:1.0,jump:0.0 })
+        let degree = if j == 0 { 16.0f32 } else { 32.0f32 }
+        surf.vertices.push(CurvatureSample { n:[0.0,0.0,1.0],value:0.25,degree })
+        v[3*i+2] = if j == 0 { 1.5f32 } else { -2.5f32 }
+        v[3*(i+g.slab)+2] = 0.5
+    }
+    surf.links.push(SurfaceLink { a:0,b:1,weight:4.0 })
+    surf.regions.push(CurvatureRegion {})
+    evaluate_curvature(mut surf,0)
+    // Cell-centred normal speeds [1,-1] give first differences
+    // [1/2,-1/4] and second differences [3/16,-3/32].
+    for direction in [1.0f32,-1.0] {
+        for t in mut surf.rows { t.jump = 0.25 }
+        for t in mut surf.vertices { t.n[2] = direction }
+        predict_capillary_jump(mut surf,g,v,g.h*0.25)
+        let a = surf.rows[0].jump-0.25
+        let b = surf.rows[1].jump-0.25
+        assert std.f32.abs(a-direction*0.09375) < 1.0e-6
+        assert std.f32.abs(b+direction*0.046875) < 1.0e-6
+        assert std.f32.abs(a+2.0*b) < 1.0e-6
+        surf.links[0] = SurfaceLink { a:1,b:0,weight:4.0 }
+    }
+}

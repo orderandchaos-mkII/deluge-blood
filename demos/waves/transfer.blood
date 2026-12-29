@@ -1,0 +1,72 @@
+// Compare transfers at fixed physical dimensions. All grids here resolve
+// the same channel of width L/8 with an even number of cells across it.
+namespace waves
+
+priv const TRANSFER_HEADER: str = "transfer,jitter,seed,width_cells,intervals,cells,mode,A_over_L,period,steps,trough,crest,max_speed_ratio,max_fast_count,deepest_fast_cells,max_transverse_ratio,min_energy_ratio,max_energy_ratio,fraction,filter,max_rms_transverse_ratio,min_height_cells,max_height_cells,harmonic_amplitude,phase_cycles\n"
+
+@derive(Copy)
+priv struct TransferWindow {
+    first: bool = true
+    rms: f64 = 0.0
+    min_height: f64 = 0.0
+    max_height: f64 = 0.0
+}
+
+priv fn track_transfer(mut w: TransferWindow,start: Motion,now: Motion,n: u64,h: f32,unit: f32) {
+    let height = (now.height-start.height)/(n.to_f64()*h.to_f64())
+    let rms = std.f64.sqrt(now.lateral_square/n.to_f64())/unit.to_f64()
+    assert std.f64.is_finite(height) && std.f64.is_finite(rms)
+    w.min_height = if w.first { height } else { std.num.min(w.min_height,height) }
+    w.max_height = if w.first { height } else { std.num.max(w.max_height,height) }
+    w.rms = std.num.max(w.rms,rms)
+    w.first = false
+}
+
+// Both 32-cell layouts must pass every window. Limit local spikes as well
+// as the RMS across all markers. Bounds here are numerical regressions for
+// this driver, separate from the linear small-amplitude reference.
+priv fn check_filtered_wave(w: WaveWindow,energy: EnergyRange,drift: TransferWindow,harmonic: f64,lead: f64) {
+    assert w.trough < -0.85 && w.trough > -1.15
+    assert w.crest > 0.85 && w.crest < 1.15
+    assert w.peak < 1.65 && energy.transverse < 0.35 && drift.rms < 0.02
+    assert drift.min_height > -0.015 && drift.max_height < 0.015
+    assert harmonic > 0.85 && harmonic < 1.15 && std.f64.abs(lead) < 0.30
+}
+
+// waves transfer CELLS PERIODS SEED (apic|FLIP_FRACTION) FILTER [INTERVALS [A/L [MODE]]]
+// Seed zero selects the regular lattice. Nonzero seeds use 0.72 jitter.
+priv fn transfer_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() < 6 || args.len() > 9 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[1])?
+    let periods = std.num.parse_u64(args[2])?
+    let seed = std.num.parse_u64(args[3])?
+    let apic = args[4] == "apic"
+    let fraction = if apic { 0.0f32 } else { std.num.parse_f32(args[4])? }
+    let filter = std.num.parse_f32(args[5])?
+    let intervals = if args.len() > 6 { std.num.parse_u64(args[6])? } else { 192u64 }
+    let amplitude = if args.len() > 7 { std.num.parse_f32(args[7])? } else { 0.02f32 }
+    let mode = if args.len() > 8 { args[8] } else { "gravity" }
+    if n < 16 || n > 64 || n%16 != 0 { fail std.Malformed { at:1 } }
+    if periods == 0 || periods > 100 { fail std.Malformed { at:2 } }
+    if !(fraction >= 0.0 && fraction <= 1.0) { fail std.Malformed { at:4 } }
+    if !(filter >= 0.0 && filter <= 1.0) || (fraction == 0.0 && filter != 0.0) { fail std.Malformed { at:5 } }
+    if intervals < 48 || intervals > 768 { fail std.Malformed { at:6 } }
+    if !(amplitude >= 0.005 && amplitude <= 0.03) { fail std.Malformed { at:7 } }
+    if mode != "gravity" && mode != "capillary" && mode != "combined" { fail std.Malformed { at:8 } }
+    let kind = if mode == "gravity" { 0u64 } else if mode == "capillary" { 1u64 } else { 2u64 }
+    if kind != 0 && periods > 16 { fail std.Malformed { at:2 } }
+    let layout = if apic {
+        if seed == 0 { Layout.Standard } else { Layout.Jitter }
+    } else if seed == 0 { Layout.Flip } else { Layout.FlipJitter }
+    let settings = WaveSettings { seed,width:n/8,intervals,fraction,filter,study:true }
+    std.sys.Stdio.write_out(TRANSFER_HEADER)?
+    standing(n,kind,amplitude,.Sustained { count:periods,layout,settings })?
+}
+
+test "transverse RMS and centre of mass use all markers and physical units" {
+    let q = TransferWindow {}
+    let start = Motion { height:1.0 }
+    track_transfer(mut q,start,Motion { height:1.25,lateral_square:9.0 },4,0.25,3.0)
+    track_transfer(mut q,start,Motion { height:1.5,lateral_square:1.0 },4,0.25,3.0)
+    assert q.rms == 0.5 && q.min_height == 0.25 && q.max_height == 0.5
+}

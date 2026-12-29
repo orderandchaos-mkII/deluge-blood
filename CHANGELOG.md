@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.2.0 (2026-12-29)
+
+This minor release adds `Options.flip_filter`. It defaults to zero. The numerical fixes can change trajectories even with the filter off. Rebuild simulation caches when switching versions within a shot. Existing checkpoint and frame formats and the host ABI remain unchanged.
+
+- Fit local particle velocities before the FLIP update. The filter accounts for marker volume and phase density. It works with serial and pooled stepping. PIC and APIC skip the fit.
+- Preserve the motion of isolated droplets in midpoint advection. Extend the same samples for APIC gradients and distinguish an unsupported face from a real zero speed. Use the mass that normalized momentum when extending pressure and velocity in mixtures.
+- Allow stronger marker spacing corrections under weak capillary pressure gradients. Retain the displacement bound of one thirty-second of a cell per axis. Use differences in surface velocity to predict pressure changes on short ripples.
+- Compare amplitude, phase and local motion over 100 periods. The [study](docs/TRANSFER.md) covers sensitivity to marker placement, resolution, time step and wave height. [Explore the charts and splash frames](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Comparison.html) or [download the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Measurements.zip).
+- Give the splash demo more space for spray. Match the camera to simulated time so a still and a strided preview frame the same instant identically. Report clearance from the tank sides and ceiling and the number of markers outside the image.
+- Add a Blood model check for reuse and partitioning of filter storage. The archive includes three deliberate faults and the shortest failures found for each.
+
 ## v1.1.2 (2026-12-28)
 
 This patch reduces local currents in sustained waves and improves pressure estimates on fine curved surfaces. Public Blood entry points, file formats and the host ABI are unchanged. Rebuild cached simulations before continuing a shot across versions.

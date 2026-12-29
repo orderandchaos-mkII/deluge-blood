@@ -52,6 +52,9 @@ pub struct Options {
     pub restitution: [f32; 3] = [0.0,0.0,0.0]
     pub seeding: Seeding = .Lattice
     pub transfer: Transfer = .Flip { fraction: 0.98 }
+    /// Fraction of the FLIP particle velocity replaced by a local affine
+    /// fit before adding the grid impulse. Zero retains conventional FLIP.
+    pub flip_filter: f32 = 0.0
     /// Support-adaptive APIC/PIC soft-switch (Yao & Zhao, 2026) stabilizing thin sheets & droplets.
     pub adaptive_apic: bool = false
     pub advection: Advection = .Euler
@@ -91,6 +94,7 @@ pub struct Solver {
     pub particle_phase: Vec<u8> = []
     pub particle_color: Vec<[f32; 3]> = []
     priv deposit: DepositWorkspace = DepositWorkspace {}
+    priv filter: FilterWorkspace = FilterWorkspace {}
     priv face_inertia: Vec<f32> = []
     priv phase_volume: Vec<f32> = []
     priv apic_support: Vec<u8> = []
@@ -115,6 +119,7 @@ pub struct Solver {
     priv original: Vec<f32>
     priv mass: Vec<f32>
     priv occupied: Vec<u8>
+    priv air_faces: Vec<u8> = []
     priv stencil: Vec<f32>
     priv active: Vec<u32>
     priv pcg: Projector
@@ -127,6 +132,7 @@ pub fn Solver.new(grid: Grid, capacity: u64, move config: Options) -> Solver {
     assert config.wall_friction >= 0.0 && config.wall_friction <= 1.0
     for b in config.restitution { assert b >= 0.0 && b <= 1.0 }
     assert config.transfer.blend() >= 0.0 && config.transfer.blend() <= 1.0
+    assert config.flip_filter >= 0.0 && config.flip_filter <= 1.0
     Solver {
         grid, config,
         particles: Particle.SoA.with_capacity(capacity),
@@ -420,8 +426,9 @@ priv fn assemble_pressure(mut s: Solver, dt: f32) {
     // The pressure stencil sees the current boundary flux in exactly
     // the same units as the velocities deposited by the markers.
     for face in s.moving { s.velocity[face.dof] = face.speed }
-    complete_faces(mut s.velocity,mut s.original,s.mass,s.occupied,s.solid,g.nx,g.slab)
     let multiphase = s.is_multiphase()
+    let inertia = momentum_weights(multiphase,s.mass,s.face_inertia)
+    complete_faces(mut s.velocity,mut s.original,inertia,s.occupied,s.solid,g.nx,g.slab)
     if multiphase || has_phase_viscosity(s) { deposit_phase_fields(mut s) }
     if s.config.vorticity > 0.0 { apply_vorticity(mut s.velocity,mut s.curl,s.occupied,s.solid,g,s.config.vorticity,dt) }
     if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) || has_phase_viscosity(s) {
@@ -449,7 +456,9 @@ priv fn project_phases(mut s: Solver) {
 priv fn finish_grid(mut s: Solver,dt: f32) {
     if s.config.ghost_surface { scale_defects(mut s,dt) }
     if s.config.ghost_surface || s.config.surface_tension > 0.0 { project_surface(mut s) }
-    free_slip(mut s.velocity,mut s.original,s.mass,s.solid,s.grid.nx,s.grid.slab)
+    let inertia = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
+    free_slip(mut s.velocity,mut s.original,inertia,s.solid,s.grid.nx,s.grid.slab)
+    if s.config.advection is .Midpoint || s.config.transfer.is_affine() { mark_air_faces(mut s) }
 }
 
 priv fn solve_grid(mut s: Solver, dt: f32) {
@@ -461,7 +470,7 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
         deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
     }
 
-    let inertia = if s.is_multiphase() { s.face_inertia.view_of() } else { s.mass.view_of() }
+    let inertia = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
     faces(mut s.velocity,mut s.original,inertia,s.solid,g.nx,g.slab,dt,s.config)
     assemble_pressure(mut s,dt)
     if s.is_multiphase() {
@@ -538,18 +547,19 @@ pub fn Solver.trim_interior(mut s: Solver, band_cells: u64, keep_per_cell: u64) 
 pub fn Solver.step(mut s: Solver, dt: f32) {
     solve_grid(mut s,dt)
     if s.particles.is_empty() { return }
-    if s.config.transfer.is_affine() { affine_gradients(s.particles,s.velocity,mut s.gradients,s.grid) }
-    soa_gather(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.grid,s.config,dt)
+    if s.config.flip_filter > 0.0 && s.config.transfer.blend() > 0.0 { filter_flip(mut s) }
+    if s.config.transfer.is_affine() { affine_gradients(s.particles,s.velocity,s.air_faces,mut s.gradients,s.grid) }
+    soa_gather(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.air_faces,s.grid,s.config,dt)
     drain_outflows(mut s)
 }
 
 /// A task owns only the particles it advances. All tasks read the same
 /// projected field. A separate barrier protects APIC's gradient sampling.
-priv fn gradients_parallel(points: Particle.SoA, v: [f32], mut c: [f32], g: Grid) needs { std.tasks.Tasks } {
+priv fn gradients_parallel(points: Particle.SoA, v: [f32], air: [u8], mut c: [f32], g: Grid) needs { std.tasks.Tasks } {
     let view = points.view_of()
     std.tasks.par_for_chunks_mut(mut c,9*4096) { i,mut part =>
         let start = i*4096
-        affine_gradients_range(view,start,part.len()/9,v,mut part,g)
+        affine_gradients_range(view,start,part.len()/9,v,air,mut part,g)
     }
 }
 
@@ -557,7 +567,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     if !begin_grid(mut s,dt) { return }
     let g = s.grid
     deposit_parallel(mut s)
-    let inertia = if s.is_multiphase() { s.face_inertia.view_of() } else { s.mass.view_of() }
+    let inertia = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
     if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
         faces_parallel(mut s.velocity,mut s.original,inertia,s.solid,g.nx,g.slab,dt,s.config)
     } else {
@@ -590,9 +600,10 @@ pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
         return
     }
     solve_grid_parallel(mut s,dt)
+    if s.config.flip_filter > 0.0 && s.config.transfer.blend() > 0.0 { filter_flip_parallel(mut s) }
     if s.config.transfer.is_affine() {
-        gradients_parallel(s.particles,s.velocity,mut s.gradients.slice_mut(0,9*s.particles.len()),s.grid)
+        gradients_parallel(s.particles,s.velocity,s.air_faces,mut s.gradients.slice_mut(0,9*s.particles.len()),s.grid)
     }
-    soa_gather_parallel(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.grid,s.config,dt)
+    soa_gather_parallel(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.air_faces,s.grid,s.config,dt)
     drain_outflows(mut s)
 }

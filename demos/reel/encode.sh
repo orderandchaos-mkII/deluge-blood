@@ -20,7 +20,7 @@ case "$edit" in
 esac
 frames=$((seconds*24))
 samples=$((seconds*48000))
-output=${OUTPUT:-output/showcase/Deluge-v1.1.2-$name.mp4}
+output=${OUTPUT:-output/showcase/Deluge-v1.2.0-$name.mp4}
 ffmpeg=${FFMPEG:-ffmpeg}
 if ! command -v "$ffmpeg" >/dev/null 2>&1 && [ -z "${FFMPEG:-}" ]; then ffmpeg=.work/bin/ffmpeg; fi
 "$ffmpeg" -hide_banner -filters 2>/dev/null | grep -q ' drawtext ' || { echo 'FFmpeg with drawtext is required.' >&2; exit 1; }

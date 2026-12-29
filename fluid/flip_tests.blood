@@ -1,0 +1,220 @@
+namespace deluge
+
+test "FLIP filter starts disabled, round trips through JSON and validates edited settings" {
+    let legacy = Options.from_json("{}")?
+    assert legacy.flip_filter == 0.0 && legacy.transfer.blend() == 0.98
+    let opt = Options { flip_filter:0.75,transfer:.Flip { fraction:1.0 } }
+    let cfg = Options.from_json(opt.to_json())?
+    assert cfg.flip_filter == 0.75 && cfg.transfer.blend() == 1.0
+    let s = Solver.from_options(Grid.new(1.0,1.0,1.0,0.125),1,cfg)?
+    for value in [-0.01f32,1.01,std.f32.from_bits(0x7f800000),std.f32.from_bits(0x7fc00000)] {
+        s.config.flip_filter = value
+        assert (try s.step_checked(0.001)) is .Err(Error { kind:.InvalidOptions,field:"flip_filter" })
+        assert s.tick == 0 && s.time == 0.0
+    }
+}
+
+test "FLIP filter respects the PIC endpoint and leaves APIC and old transfers untouched" {
+    for mode in [Transfer.Pic,.Flip { fraction:0.0 },.Apic] {
+        let g = Grid.new(1.0,1.0,1.0,0.125)
+        let a = Solver.new(g,0,Options { transfer:mode })
+        let b = Solver.new(g,0,Options { transfer:mode,flip_filter:1.0 })
+        a.seed { x,y,z => if z < 0.5 { .Some([x*y,y*z,z*x]) } else { .None } }
+        b.load_checkpoint(a.save_checkpoint())?
+        for _ in 0..2u64 { a.step(0.003); b.step(0.003) }
+        assert a.save_checkpoint() == b.save_checkpoint()
+        assert a.filter.bands.is_empty() && b.filter.bands.is_empty()
+    }
+}
+
+test "FLIP filter removes unresolved velocity without filtering the grid impulse" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    for advection in [Advection.Euler,.Midpoint] {
+        for fraction in [0.25f32,1.0] {
+            for strength in [0.0f32,0.75,1.0] {
+                let s = Solver.new(g,2,Options { transfer:.Flip { fraction },flip_filter:strength,
+                    gravity:0.0,acceleration:[0.0,0.0,3.0],advection,residual_advection:0.5 })
+                for u in [-1.0f32,1.0] { s.add(0.0625,0.5625,0.5625,u,0.0,0.0) }
+                s.step(0.01)
+                assert s.filter.bands.is_empty() == (strength == 0.0)
+                for i in 0..2u64 {
+                    let p = s.particles.at(i)
+                    let u = (2.0*i.to_f32()-1.0)*fraction*(1.0-strength)
+                    assert std.f32.abs(p.vx-u) < 1.0e-6 && std.f32.abs(p.vz-0.03) < 1.0e-6
+                    assert std.f32.abs(p.x-(0.0625+0.005*u)) < 1.0e-6
+                    assert std.f32.abs(p.z-0.5628) < 1.0e-6
+                }
+            }
+        }
+    }
+}
+
+test "FLIP filter uses the same volume and capped phase mass as momentum deposition" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,2,Options { flip_filter:1.0,transfer:.Flip { fraction:1.0 },gravity:0.0 })
+    let a = s.add_phase(Phase { density:100.0 })
+    let b = s.add_phase(Phase { density:3000.0 })
+    s.add_phased(0.015625,0.53,0.4,10.0,1.0,-3.0,a)
+    s.add_phased(0.015625,0.53,0.4,-1.0,1.0,0.0,b)
+    s.particle_weights = [2.0,1.0]
+    filter_flip(mut s)
+    // Relative masses 2 and 20, regardless of the 30:1 phase density ratio.
+    for i in 0..2u64 {
+        let p = s.particles.at(i)
+        assert std.f32.abs(p.vx) < 1.0e-6 && p.vy == 1.0 && std.f32.abs(p.vz+3.0/11.0) < 1.0e-6
+    }
+    assert s.particle_phase[0] == a && s.particle_phase[1] == b && s.volume() == 3.0/4096.0
+}
+
+test "FLIP filter resolves a shear on a sheet and the three slopes in a full cell" {
+    // For offsets ±1/4 the variance about each weighted corner mean is
+    // 3/64. The interpolation of those means has slope 1/4.
+    let variance = 3.0f32/64.0
+    let response = 0.25+0.75*variance/(variance+0.0001)
+    for flat in [true,false] {
+        let g = Grid.new(1.0,1.0,1.0,0.125)
+        let s = Solver.new(g,8,Options { flip_filter:1.0 })
+        for i in 0..8u64 {
+            let x = (i%2).to_f32()*0.5-0.25
+            let y = (i/2%2).to_f32()*0.5-0.25
+            let z = if flat { 0.0f32 } else { (i/4).to_f32()*0.5-0.25 }
+            s.add((x+0.5)*g.h,(y+4.5)*g.h,(z+4.5)*g.h,2.0+y-z,1.0+z-x,x-y)
+        }
+        let before = s.particles.clone_all()
+        filter_flip(mut s)
+        for i in 0..8u64 {
+            let a = before.at(i)
+            let b = s.particles.at(i)
+            assert std.f32.abs((b.vx-2.0)-response*(a.vx-2.0)) < 1.0e-6
+            assert std.f32.abs((b.vy-1.0)-response*(a.vy-1.0)) < 1.0e-6
+            assert std.f32.abs(b.vz-response*a.vz) < 1.0e-6
+        }
+    }
+}
+
+test "FLIP filter angular momentum follows the spacing and strength on a rotating square" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    for a in [0.5f32,0.25,0.0625,0.015625] {
+        for strength in [0.25f32,1.0] {
+            let s = Solver.new(g,4,Options { transfer:.Flip { fraction:1.0 },flip_filter:strength })
+            // Centre the square on a grid node. For v_y, the two x
+            // positions at central nodes have variance a^2. Each outlying
+            // node sees only one x. Interpolation gives those nodes
+            // weights 1-a and a respectively. Exchange x and y for v_x.
+            let r = a*g.h
+            for x in [-1.0f32,1.0] {
+                for y in [-1.0f32,1.0] {
+                    s.add(r*x,0.5+r*y,0.5,2.0-y,x-1.0,0.25)
+                }
+            }
+            filter_flip(mut s)
+            let expected = 1.0-strength*(1.0-a)*0.0001/(a*a+0.0001)
+            let angular = 0.0f32
+            let u = 0.0f32
+            let v = 0.0f32
+            for i in 0..4u64 {
+                let p = s.particles.at(i)
+                angular += p.x*p.vy-(p.y-0.5)*p.vx
+                u += p.vx
+                v += p.vy
+                assert p.vz == 0.25
+            }
+            assert std.f32.abs(angular/(8.0*r)-expected) < 1.0e-6
+            assert std.f32.abs(u-8.0) < 1.0e-6 && std.f32.abs(v+4.0) < 1.0e-6
+        }
+    }
+}
+
+test "FLIP filter keeps separated parcels independent across a one-cell baffle" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    for axis in 0..3u64 {
+        let s = Solver.new(g,4,Options { flip_filter:1.0 })
+        let sides = [0.75f32,0.75,0.75]
+        sides[axis] = g.h
+        let center = [0.0625f32,0.5625,0.5625]
+        g.obstacle(mut s.solid,bounds(center[0],center[1],center[2],sides[0],sides[1],sides[2]))
+        for side in [-1.0f32,1.0] {
+            let p = center
+            p[axis] += side*g.h*0.501
+            s.add(p[0],p[1],p[2],side,side*2.0,-side)
+        }
+        let bytes = s.save_checkpoint()
+        filter_flip(mut s)
+        assert bytes == s.save_checkpoint()
+    }
+}
+
+test "FLIP filter preserves weighted momentum and contracts kinetic energy on scattered markers" {
+    verify.property(verify.TrialOptions { seed:3079,trials:64,name:"flip_filter" }) { mut t =>
+        let g = Grid.new(1.0,1.0,1.0,0.125)
+        let s = Solver.new(g,48,Options { flip_filter:tape_f32(mut t,0.1,1.0) })
+        let a = s.add_phase(Phase { density:800.0 })
+        let b = s.add_phase(Phase { density:2000.0 })
+        for _ in 0..48u64 {
+            let x = tape_f32(mut t,-0.14,0.14)
+            let y = tape_f32(mut t,0.22,0.50)
+            let z = tape_f32(mut t,0.12,0.57)
+            let u = tape_f32(mut t,-3.0,3.0)
+            let v = tape_f32(mut t,-3.0,3.0)
+            let w = tape_f32(mut t,-3.0,3.0)
+            let tag = if t.uint_span(0u64,1) == 0 { a } else { b }
+            s.add_phased(x,y,z,u,v,w,tag)
+        }
+        for _ in 0..48u64 { s.particle_weights.push(tape_f32(mut t,0.05,2.5)) }
+        let input = s.particles.clone_all()
+        filter_flip(mut s)
+        let momentum = [0.0f64;3]
+        let kinetic = 0.0f64
+        let total = 0.0f64
+        for i in 0..48u64 {
+            let mass = s.particle_weights[i].to_f64()*(if s.particle_phase[i] == a { 1.0f64 } else { 2.5f64 })
+            let p = input.at(i)
+            let q = s.particles.at(i)
+            if p.x != q.x || p.y != q.y || p.z != q.z { return false }
+            let v = [p.vx,p.vy,p.vz]
+            let u = [q.vx,q.vy,q.vz]
+            total += mass
+            for c in 0..3u64 {
+                let before = v[c].to_f64()
+                let after = u[c].to_f64()
+                momentum[c] += mass*(after-before)
+                kinetic += mass*(after*after-before*before)
+            }
+        }
+        for component in momentum { if std.f64.abs(component) > 1.0e-7*total { return false } }
+        kinetic < 0.0
+    }
+}
+
+test "FLIP filter agrees across worker splits, changing marker counts and a weighted restart" {
+    let a = mixed_slabs(.Multigrid)
+    a.config.flip_filter = 1.0
+    a.config.transfer = .Flip { fraction:1.0 }
+    a.config.advection = .Midpoint
+    for i in 0..a.particles.len() { a.particle_weights.push(0.75+(i%5).to_f32()*0.125) }
+    let b = Solver.new(a.grid,0,a.config.clone())
+    b.load_checkpoint(a.save_checkpoint())?
+    for step in 0..3u64 {
+        if step == 1 {
+            // Force a different last band and reuse stored indices after
+            // a sharp decrease in count. Maintain weighted marker alignment.
+            truncate_markers(mut a,35001)
+            truncate_markers(mut b,35001)
+        }
+        a.step(0.0005)
+        provide { std.tasks.PoolTasks } { b.step_parallel(0.0005) }
+        assert a.save_checkpoint() == b.save_checkpoint()
+        assert a.velocity == b.velocity && a.pressure == b.pressure
+        if step == 1 { b.load_checkpoint(a.save_checkpoint())? }
+    }
+}
+
+test "FLIP filter reuses its warmed buffers including in a diffusive midpoint step" {
+    let s = pool_case(.Flip { fraction:1.0 })
+    s.config.flip_filter = 1.0
+    s.config.advection = .Midpoint
+    s.step(0.0005)
+    warmed_step(mut s)
+    assert s.filter.order.len() >= s.particles.len() && s.filter.bands[0].plane.len() == s.grid.slab
+    assert s.tick == 2
+}

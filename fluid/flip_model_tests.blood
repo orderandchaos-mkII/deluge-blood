@@ -1,0 +1,95 @@
+namespace deluge
+
+// Four source slots can be empty or belong to any of three separated
+// parcels. Coincident markers must receive the mean of their own parcel,
+// including at a worker split. Replay each edge on one reused workspace.
+@derive(Copy, Eq, Hash)
+priv struct FilterState {
+    slot: [u8;4] = [0;4]
+    split: bool = false
+    valid: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum FilterAction {
+    Place { index:u64, parcel:u8 }
+    Switch
+}
+
+@derive(Copy)
+priv struct FilterModel {}
+
+priv fn filter_matches(mut w: FilterWorkspace,s: FilterState) -> bool {
+    let g = Grid.new(0.25,0.25,1.0,0.125)
+    let p = Particle.SoA.with_capacity(4)
+    let sum = [0.0f32;4]
+    let count = [0.0f32;4]
+    for i in 0..4u64 {
+        let zone = s.slot[i].to_u64()
+        if zone == 0 { continue }
+        let velocity = (i+1).to_f32()
+        p.push(Particle { x:0.03125,y:0.09375,z:zone.to_f32()*0.25+0.03125,vx:velocity })
+        sum[zone] += velocity
+        count[zone] += 1.0
+    }
+    let n = p.len()
+    let bands = if s.split { 2u64 } else { 1u64 }
+    prepare_filter(mut w,p.z,g,bands)
+    let offset = 0u64
+    for k in 0..g.nz {
+        if w.starts[k] != offset { return false }
+        for i in 0..n {
+            if (p.z[i]*8.0+2.0).to_u64() == k {
+                if w.order[offset].to_u64() != i { return false }
+                offset += 1
+            }
+        }
+    }
+    if offset != n || w.starts[g.nz] != n { return false }
+    for b in 0..bands {
+        fit_band(mut w.bands[b],g,p.view_of(),w.order,w.starts,[],[],[],b*n/bands,(b+1)*n/bands)
+    }
+    commit_filter(mut p,w,bands,1.0)
+    let i = 0u64
+    for value in s.slot {
+        let zone = value.to_u64()
+        if zone == 0 { continue }
+        if !(std.f32.abs(p.vx[i]-sum[zone]/count[zone]) < 0.000001) { return false }
+        i += 1
+    }
+    true
+}
+
+impl verify.Model<FilterState, FilterAction> for FilterModel {
+    fn init(_m: FilterModel, mut out: Vec<FilterState>) { out.push(FilterState {}) }
+    fn actions(_m: FilterModel, s: FilterState, mut out: Vec<FilterAction>) {
+        out.push(.Switch)
+        for index in 0..4u64 {
+            for parcel in 0..4u8 {
+                if parcel != s.slot[index] { out.push(.Place { index,parcel }) }
+            }
+        }
+    }
+    fn step(_m: FilterModel, s: FilterState, a: FilterAction) -> Option<FilterState> {
+        let t = s
+        match a {
+            .Switch => { t.split = !s.split },
+            .Place { index,parcel } => { t.slot[index] = parcel },
+        }
+        let work = FilterWorkspace {}
+        t.valid = filter_matches(mut work,s) && filter_matches(mut work,t)
+        .Some(t)
+    }
+    fn check(_m: FilterModel, s: FilterState, mut broken: Vec<verify.FailureId>) {
+        if !s.valid {
+            broken.push(verify.FailureId.invariant("filter_flip", .Custom("unexpected_order_or_velocity")))
+        }
+    }
+}
+
+test "verify model: FLIP filter fits survive marker moves, removal, insertion and partition changes" {
+    let spec = verify.spec<FilterModel, FilterState, FilterAction>(FilterModel {})
+    let space = spec.explore(verify.ExploreOptions { name:"flip_bands" })
+    assert space.is_exhausted() && space.states_len() == 2*4*4*4*4
+    assert space.generated_edges() == 512*13
+}

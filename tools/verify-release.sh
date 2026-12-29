@@ -38,6 +38,32 @@ tools/blood --frozen build waves.main --opt 3 -o "$stage/waves"
 test "$(wc -l < "$stage/sustained.csv")" -eq 5
 "$stage/waves" speeds 32 > "$stage/speeds.csv"
 test "$(wc -l < "$stage/speeds.csv")" -eq 5
+"$stage/waves" transfer 16 1 519 1 1 96 0.01 gravity > "$stage/transfer.csv"
+awk -F, 'NR==1 && $24=="harmonic_amplitude" && $25=="phase_cycles" { header=1 }
+    NR==2 && NF==25 && $1=="FLIP" && $3==519 && $4==2 && $5==96 && $6==16 &&
+    $7=="gravity" && $8==0.01 && $9==1 && $19==1 && $20==1 && $24>0.8 && $24<1.2 { data=1 }
+    END { exit !(NR==2 && header && data) }' "$stage/transfer.csv"
+"$stage/waves" transfer 16 1 0 0 0 > "$stage/pic.csv"
+awk -F, 'NR==2 && $1=="PIC" && $19==0 && $20==0 { ok=1 } END { exit !(NR==2 && ok) }' "$stage/pic.csv"
+reject_transfer() {
+    field=$1
+    shift
+    if "$stage/waves" transfer "$@" > "$stage/invalid" 2>&1; then
+        echo "Unexpectedly accepted transfer $*" >&2
+        exit 1
+    fi
+    grep -Fq "blood failure: { at: $field }" "$stage/invalid" || { cat "$stage/invalid" >&2; exit 1; }
+}
+reject_transfer 1 24 1 0 1 1
+reject_transfer 2 16 17 0 1 1 192 0.02 capillary
+reject_transfer 4 16 1 0 -0.5 0
+reject_transfer 5 16 1 0 apic 1
+reject_transfer 5 16 1 0 0 1
+reject_transfer 5 16 1 0 1 1.1
+reject_transfer 5 16 1 0 1 nan
+reject_transfer 6 16 1 0 1 0 22
+reject_transfer 7 16 1 0 1 1 96 0.2
+reject_transfer 8 16 1 0 1 1 96 0.02 mixed
 tools/blood --frozen build dam.main --opt 3 -o "$stage/dam"
 if [ "${FULL_DAM:-0}" = 1 ]; then "$stage/dam" verify full; else "$stage/dam" verify; fi
 if [ "${FULL_SPAN:-0}" = 1 ]; then "$stage/dam" span; else "$stage/dam" span 12; fi
@@ -48,11 +74,18 @@ fi
 test "$(wc -l < "$stage/probes.csv")" -eq 113
 test "$(wc -l < "$stage/errors.csv")" -eq 13
 grep -q '</svg>' "$stage/column.svg"
+"$stage/dam" filtered 12 > "$stage/filtered.csv"
+awk -F, 'NR>1 && $1==12 && $2==(NR==2 ? 8 : 12) && $8=="true" { good++ }
+    END { exit !(NR==3 && good==2) }' "$stage/filtered.csv"
 "$stage/dam" factors 12 > "$stage/factors.csv"
 test "$(wc -l < "$stage/factors.csv")" -eq 17
 tools/blood --frozen build showcase.main --opt 3 -o "$stage/showcase"
 "$stage/showcase" quality > "$stage/quality.csv"
 test "$(wc -l < "$stage/quality.csv")" -eq 9
+for scene in tension-flip tension-filtered; do
+    "$stage/showcase" "$scene" "$stage/$scene" 1 32 18 1
+    test -s "$stage/$scene/0001.png"
+done
 tools/blood --frozen build preview.main --opt 3 -o "$stage/preview"
 "$stage/preview" "$stage/gpu"
 for source in classify.wgsl p2g.wgsl preview.wgsl preview.metal index.html; do
@@ -69,6 +102,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
     test ! -d .blood && test ! -d extras && test ! -d demos || exit 1
     test -s docs/FREE_SURFACE.md && test -s docs/gravity.svg || exit 1
     test -s docs/STABILITY.md && test -s docs/stability.svg || exit 1
+    test -s docs/TRANSFER.md && test -s docs/transfer.svg || exit 1
     cp package.lock ../pinned
     tools/blood pkg fetch
     tools/blood check

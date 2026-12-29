@@ -4,13 +4,16 @@ Run these commands from the repository root with Blood 0.0.22 and Clang. The dem
 
 ## Reproduce the measurements
 
-Run [`tools/measure.sh`](../tools/measure.sh) with a new directory to measure the current checkout. The `stability` option builds two Blood drivers for the [long wave and pressure study](../docs/STABILITY.md#reproduction) and saves twelve CSV files. The `surface` option saves 38 CSV files for the [earlier tests](../docs/FREE_SURFACE.md#reproduction) on pools, waves, drops and cavities. The full run also records column histories, station plots, square reservoirs, seed trials and moving-image errors. It can take hours. Choose one of the commands below or run an individual experiment.
+Run [`tools/measure.sh`](../tools/measure.sh) with a new directory to measure the current checkout. The `transfer` option saves 75 CSV files for the [fixed-width study](../docs/TRANSFER.md), including filter settings, marker placement, time steps, wave amplitude and collapsing columns. The `stability` option builds two Blood drivers for the [long wave and pressure study](../docs/STABILITY.md#reproduction) and saves twelve CSV files. The `surface` option saves 38 CSV files for the [earlier tests](../docs/FREE_SURFACE.md#reproduction) on pools, waves, drops and cavities. The full run also records column histories, station plots, square reservoirs, seed trials and moving-image errors. It can take hours. Choose one of the commands below or run an individual experiment.
 
 ```sh
+tools/measure.sh .work/transfer-results transfer
 tools/measure.sh .work/stability-results stability
 tools/measure.sh .work/surface-results surface
 tools/measure.sh .work/results
 ```
+
+Download the [v1.2.0 measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Measurements.zip) for the new study or open the [offline comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Comparison.html) locally to explore the waves and splash renders.
 
 The [v1.1.2 measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip) compare v1.1.1 and v1.1.2 using the same drivers. Download the [interactive charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) and open them locally to compare wave amplitude, peak speeds and pressure errors. The [v1.1.1 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Measurements.zip) contains paired results for both solver versions, including the additional column seeds. The [v1.1.0 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) covers the [release audit](../docs/AUDIT.md), including the 1.0.1 controls and the release elevator logs. Repeating the current library measurements does not require a background image or video encoder. Elapsed times depend on the machine and its workload.
 
@@ -65,11 +68,13 @@ The [inviscid comparison](../docs/AUDIT.md#inviscid-control-settings) runs all e
 .work/dam/measure ensemble 12 > .work/dam/trials.csv 2> .work/dam/stats.csv
 ```
 
+Use `.work/dam/measure filtered 12` for a water column with FLIP fraction and filter strength both set to one. The command accepts 12, 24 or 48 cells per base length and reports both the eight-cell slice and the square reservoir. The last column records whether all five measurements lie within the [existing bands](dam_break/verify.blood).
+
 ## Standing waves
 
 Compare [hydrostatic balance and wave periods](../docs/FREE_SURFACE.md) against their analytical values. `pool` samples the centre, edge and corner of the surface layer in a tank at rest. `drift` tracks jittered water at three levels for five seeds.
 
-`verify` checks 2% waves at 24 cells with gravity, surface tension and both together. It also checks a 16-cell capillary wave, a 48-cell gravity wave and a 3% capillary wave at 24 cells. The 32-cell gravity checks cover 32 periods with regular APIC markers, 16 with jittered APIC markers and eight with regular 98% FLIP markers. The capillary checks with regular APIC markers cover eight periods at 24 cells and sixteen at both 32 and 48 cells. Every case checks the fastest marker.
+`verify` checks 2% waves at 24 cells with gravity, surface tension and both together. It also checks a 16-cell capillary wave, a 48-cell gravity wave and a 3% capillary wave at 24 cells. The 32-cell gravity checks cover 32 periods with regular APIC markers, 16 with jittered APIC markers and eight with regular 98% FLIP markers. The capillary checks with regular APIC markers cover eight periods at 24 cells and sixteen at both 32 and 48 cells. Two filtered FLIP checks run for 40 periods at 32 cells, one with regular and one with jittered markers. They also bound phase, amplitude, mean height change and transverse motion. Every case checks the fastest marker.
 
 A cell count runs all three modes at two amplitudes and writes a CSV. The default is 24. Use `amplitudes` for capillary waves at 1%, 3%, 4% and 6% of the channel length on grids with 24, 32 and 40 cells along the channel. The channel holds half a wavelength.
 
@@ -109,6 +114,24 @@ Use `sustained [cells] [periods]` for [long gravity waves](../docs/STABILITY.md#
 .work/waves/measure controls > .work/waves/controls.csv
 ```
 
+### Fixed-width transfer comparison
+
+Use `transfer CELLS PERIODS SEED (apic|FLIP_FRACTION) FILTER [INTERVALS [A/L [MODE]]]` to vary marker placement and transfer independently. The channel width is one eighth of its length, so each refinement keeps the same physical tank.
+
+- Choose 16, 32, 48 or 64 cells along the channel. Use 1–100 periods for `gravity` (default) or 1–16 for `capillary` and `combined`.
+- Seed 0 gives a regular lattice. Any other unsigned seed selects stratified markers with jitter 0.72.
+- Both the FLIP fraction and the filter strength range from 0 to 1. Set the filter to zero for APIC and for pure PIC (fraction 0).
+- The time step is at most one period divided by `INTERVALS` (48–768, default 192). The solver may take smaller steps. The amplitude ratio ranges from 0.005 to 0.03 and defaults to 0.02.
+
+```sh
+.work/waves/measure transfer 32 100 0 apic 0 > .work/waves/apic.csv
+.work/waves/measure transfer 32 100 0 0.98 0 > .work/waves/flip.csv
+.work/waves/measure transfer 32 100 0 1 1 > .work/waves/filtered.csv
+.work/waves/measure transfer 32 16 0 1 1 192 0.02 combined > .work/waves/combined.csv
+```
+
+The first 18 columns match `sustained`. The last seven give the FLIP fraction, filter strength, maximum RMS transverse speed, minimum and maximum change in mean marker height, harmonic amplitude and wrapped phase in cycles. Peak and RMS speeds use the reference surface speed. Height is in cells. A positive phase means a lead. Read [how to interpret the measurements](../docs/TRANSFER.md) before comparing runs.
+
 ## Free drops
 
 Measure [surface pressure and spurious motion](../docs/FREE_SURFACE.md#drops-and-cavities) on a sphere and compare the oscillation period of a stretched drop with the small-amplitude prediction. `verify` checks 24 pressure jumps, 48 shape trials, twelve cavities at 96, 128 and 192 cells per radius, eight pairs of cylinders, a drop initially at rest and a stretched drop. `jump`, `rest` and `oscillate` write CSV data. `shapes` tests all four placements of a sphere and a cylinder, each filled with liquid or cut out of it. The cavity reverses the pressure difference. The cylinder has just one curved direction. Omit the optional radius in cells for the full sweep. The standard sweep ends at 24 cells per radius and can take several minutes.
@@ -135,7 +158,7 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 
 ## Elevator
 
-The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.1.2 so you can keep both sets.
+The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.2.0 so you can keep both sets.
 
 [*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
@@ -202,6 +225,15 @@ tools/blood build showcase.main --opt 3 -o .work/showcase
 .work/showcase tension output/stills 96 960 540 6 still
 ```
 
+To reproduce the [splash comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Comparison.html), hold the camera, seed, material, sample count and time step limits fixed. Each command writes frames 1, 29, 57, 85 and 96. In order, the transfers are APIC, 98% FLIP and fully filtered FLIP. The 96 frames cover 200 ms of simulated time. Each run reports the minimum marker clearance from the sides and ceiling in cells and the largest number of marker centres outside the frame. These measurements include skipped frames.
+
+```sh
+for scene in tension tension-flip tension-filtered
+do
+    .work/showcase "$scene" ".work/renders/$scene" 96 960 540 12 28
+done
+```
+
 For the full technical reel, render 96 frames at 1920 × 1080 for each study. The [Blood editor](reel/) draws the graphics, adds notes and animates the transitions. FFmpeg rasterizes text and encodes both films. It needs `drawtext`, libx264, WebVTT and the `mov_text` encoder. Set `FONT_SERIF`, `FONT_SANS`, `FONT_BODY` and `FONT_LABEL` to installed font paths if the macOS or DejaVu defaults are unavailable.
 
 ```sh
@@ -216,8 +248,8 @@ Both edits start with four seconds of silence. To add sound, pass a local WAV as
 
 | Edit | Default file under `output/showcase/` | Frames | Chapters | Description cues |
 | --- | --- | ---: | ---: | ---: |
-| `elevator` | `Deluge-v1.1.2-Elevator.mp4` | 672 | 2 | 7 |
-| `studies` | `Deluge-v1.1.2-Showreel.mp4` | 960 | 10 | 10 |
+| `elevator` | `Deluge-v1.2.0-Elevator.mp4` | 672 | 2 | 7 |
+| `studies` | `Deluge-v1.2.0-Showreel.mp4` | 960 | 10 | 10 |
 
 Set `OUTPUT` to change the destination. Blood streams the edit to FFmpeg. Set `KEEP_CACHE=1` to keep a second set of PNGs with the graphics baked in. Before installing the film, the encoder checks the frame sequence, decodes the visual descriptions and verifies the audio timing when present.
 
@@ -243,7 +275,7 @@ tools/blood build preview.main --opt 3 -o .work/preview-export
 .work/preview-export .work/preview
 ```
 
-Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
+Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
 
 ## Interactive terminal viewer
 

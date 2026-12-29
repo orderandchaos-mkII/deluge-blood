@@ -13,9 +13,7 @@ priv fn arrival(front: [f64],target: f64) -> f64 {
     -1.0
 }
 
-priv fn verify_case(cells: u64,affine: bool,water: bool) -> [f64;5] needs { std.tasks.Tasks } {
-    let serial = column(cells,affine,0.98,water,8)
-    let pooled = column(cells,affine,0.98,water,8)
+priv fn verify_slice(cells: u64,move serial: deluge.Solver,move pooled: deluge.Solver) -> [f64;5] needs { std.tasks.Tasks } {
     let initial = serial.volume()
     let count = 128*cells*cells
     let stations = Stations {}
@@ -67,7 +65,7 @@ priv fn verify_column(full: bool) needs { std.sys.Stdio, std.tasks.Tasks } fails
             let label = if affine { "APIC" } else { "FLIP 0.98" }
             for cells in [12u64,24,48] {
                 if !full && cells == 48 { continue }
-                let values = verify_case(cells,affine,water)
+                let values = verify_slice(cells,column(cells,affine,0.98,water,8),column(cells,affine,0.98,water,8))
                 let row = "$model $label $cells"
                 for v in values { row.push(" "); row.push(std.text.fmt_f64_fixed(v,6)) }
                 for i in 0..5u64 {

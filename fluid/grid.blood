@@ -102,7 +102,7 @@ priv fn scatter_band(mut local: DepositBand, grid: Grid, order: [u32], v: Partic
         if iz >= z0 && iz < z1 { local.occ[cell-z0*slab] = 1u8 }
         let alpha = if adaptive { support[cell].to_f32()*0.25 } else { 1.0f32 }
         let volume = if weights.is_empty() { 1.0f32 } else { weights[p] }
-        let rho = if multiphase { cap(phases[tags[p].to_u64()].density/phases[0].density,0.05,20.0) } else { 1.0f32 }
+        let rho = if multiphase { relative_density(phases,tags,p) } else { 1.0f32 }
         affine_scatter(mut local.g,mut local.mass,mut local.inertia,volume,rho,gradients,9*p,0,row3,slab3,z0,z1,v.vx[p],alpha,x,y-0.5,z-0.5)
         affine_scatter(mut local.g,mut local.mass,mut local.inertia,volume,rho,gradients,9*p+3,1,row3,slab3,z0,z1,v.vy[p],alpha,x-0.5,y,z-0.5)
         affine_scatter(mut local.g,mut local.mass,mut local.inertia,volume,rho,gradients,9*p+6,2,row3,slab3,z0,z1,v.vz[p],alpha,x-0.5,y-0.5,z)
@@ -184,6 +184,17 @@ priv fn deposit_parallel(mut s: Solver) needs { std.tasks.Tasks } {
     }
 }
 
+// Momentum is deposited by volume for a single fluid and by relative
+// mass for mixtures. Every stage that consumes a normalized face must
+// agree on the denominator. The pressure volume estimate still uses mass.
+priv const FACE_EPSILON: f32 = 0.000001
+
+@inline(always)
+priv fn momentum_weights(multiphase: bool,volume: [f32],inertia: [f32]) -> [f32] {
+    if multiphase { inertia } else { volume }
+}
+
+// Discard sub-threshold momentum before interpreting the buffer as speed.
 // Keep the unprojected field for FLIP differences. For faces at a solid,
 // substitute the normal speed of that solid (or prescribed boundary flux).
 @overflow(wrap)
@@ -194,23 +205,23 @@ priv fn faces(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u64, s
         let b = 3 * i
         let edge = solid[i] == 1
         let w = mass[b]
-        if w > 0.000001 {
+        if w > FACE_EPSILON {
             let v = g[b] / w
             if keep { old[b] = v }
             g[b] = if edge || solid[i - 1] == 1 { 0.0f32 } else { v + dt * a[0] }
-        }
+        } else { g[b] = 0.0 }
         w = mass[b + 1]
-        if w > 0.000001 {
+        if w > FACE_EPSILON {
             let v = g[b + 1] / w
             if keep { old[b + 1] = v }
             g[b + 1] = if edge || solid[i - nx] == 1 { 0.0f32 } else { v + dt * a[1] }
-        }
+        } else { g[b + 1] = 0.0 }
         w = mass[b + 2]
-        if w > 0.000001 {
+        if w > FACE_EPSILON {
             let v = g[b + 2] / w
             if keep { old[b + 2] = v }
             g[b + 2] = if edge || solid[i - slab] == 1 { 0.0f32 } else { v - dt * (cfg.gravity-a[2]) }
-        }
+        } else { g[b + 2] = 0.0 }
     }
 }
 
@@ -286,9 +297,9 @@ priv fn faces_parallel(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], n
                 let i = start + local
                 let b = 3 * i
                 let lb = 3 * local
-                if mass[b] > 0.000001 { dst[lb] = g[b] / mass[b] }
-                if mass[b + 1] > 0.000001 { dst[lb + 1] = g[b + 1] / mass[b + 1] }
-                if mass[b + 2] > 0.000001 { dst[lb + 2] = g[b + 2] / mass[b + 2] }
+                if mass[b] > FACE_EPSILON { dst[lb] = g[b] / mass[b] }
+                if mass[b + 1] > FACE_EPSILON { dst[lb + 1] = g[b + 1] / mass[b + 1] }
+                if mass[b + 2] > FACE_EPSILON { dst[lb + 2] = g[b + 2] / mass[b + 2] }
             }
         }
     }
@@ -301,17 +312,17 @@ priv fn faces_parallel(mut g: [f32], mut old: [f32], mass: [f32], solid: [u8], n
             let lb = 3 * local
             let edge = solid[i] == 1
             let w = mass[b]
-            if w > 0.000001 {
+            if w > FACE_EPSILON {
                 dst[lb] = if edge || solid[i - 1] == 1 { 0.0f32 } else { dst[lb] / w + dt * a[0] }
-            }
+            } else { dst[lb] = 0.0 }
             w = mass[b + 1]
-            if w > 0.000001 {
+            if w > FACE_EPSILON {
                 dst[lb + 1] = if edge || solid[i - nx] == 1 { 0.0f32 } else { dst[lb + 1] / w + dt * a[1] }
-            }
+            } else { dst[lb + 1] = 0.0 }
             w = mass[b + 2]
-            if w > 0.000001 {
+            if w > FACE_EPSILON {
                 dst[lb + 2] = if edge || solid[i - slab] == 1 { 0.0f32 } else { dst[lb + 2] / w - dt * (cfg.gravity - a[2]) }
-            }
+            } else { dst[lb + 2] = 0.0 }
         }
     }
 }
@@ -566,9 +577,86 @@ priv fn transport_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32
     }
 }
 
+// A midpoint can move beyond all deposited samples of a sparse parcel.
+// Mark only unsupported air-air faces. A true zero at a liquid boundary,
+// a solid or a prescribed face is data and must take part in interpolation.
+@overflow(wrap)
+priv fn mark_air_faces(mut s: Solver) {
+    let g = s.grid
+    let strides = [1u64,g.nx,g.slab]
+    if s.air_faces.len() != g.size { s.air_faces = Vec.filled<u8>(g.size,0) }
+    let mass = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
+    for i in g.slab..g.size {
+        let mask = 0u8
+        if s.occupied[i] == 0 && s.solid[i] == 0 {
+            for axis in 0..3u64 {
+                let j = i-strides[axis]
+                if mass[3*i+axis] <= FACE_EPSILON && s.occupied[j] == 0 && s.solid[j] == 0 {
+                    mask |= (1u64 << axis).to_u8()
+                }
+            }
+        }
+        s.air_faces[i] = mask
+    }
+    for face in s.imposed { s.air_faces[face.dof/3] &= (7u64 ^ (1u64 << (face.dof%3))).to_u8() }
+    for face in s.moving { s.air_faces[face.dof/3] &= (7u64 ^ (1u64 << (face.dof%3))).to_u8() }
+}
+
+// Extend a component from the available corners of the local stencil.
+// Normalizing their trilinear weights preserves constant flow and supplies
+// a local value for the missing differences in APIC. The projected field
+// stays read-only. Two markers cannot write each other's extension.
+@inline(always)
+priv fn interpolate_stencil(a: [f32;8],dx: f32,dy: f32,dz: f32) -> f32 {
+    let l = 1.0-dx
+    let r = 1.0-dy
+    let low = (l*a[0]+dx*a[1])*r+(l*a[2]+dx*a[3])*dy
+    let high = (l*a[4]+dx*a[5])*r+(l*a[6]+dx*a[7])*dy
+    (1.0-dz)*low+dz*high
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn local_stencil(v: [f32],air: [u8],axis: u64,nx: u64,slab: u64,i: u64,
+                      dx: f32,dy: f32,dz: f32,fallback: f32) -> [f32;8] {
+    let j = i+nx
+    let k = i+slab
+    let h = k+nx
+    let a = 3*i+axis
+    let b = 3*j+axis
+    let c = 3*k+axis
+    let d = 3*h+axis
+    let out = [v[a],v[a+3],v[b],v[b+3],v[c],v[c+3],v[d],v[d+3]]
+    let bit = (1u64 << axis).to_u8()
+    if !air.is_empty() && ((air[i]|air[i+1]|air[j]|air[j+1]|air[k]|air[k+1]|air[h]|air[h+1])&bit) != 0 {
+        let q = [i,i+1,j,j+1,k,k+1,h,h+1]
+        let valid = [1.0f32;8]
+        for t in 0..8u64 {
+            if (air[q[t]]&bit) != 0 { out[t] = 0.0; valid[t] = 0.0 }
+        }
+        let weight = interpolate_stencil(valid,dx,dy,dz)
+        let value = if weight > 0.000001 { interpolate_stencil(out,dx,dy,dz)/weight } else { fallback }
+        for t in 0..8u64 { if valid[t] == 0.0 { out[t] = value } }
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sample_midpoint(v: [f32],air: [u8],axis: u64,nx: u64,slab: u64,x: f32,y: f32,z: f32,fallback: f32) -> f32 {
+    let i = x.to_u64()
+    let j = y.to_u64()
+    let k = z.to_u64()
+    let dx = x-i.to_f32()
+    let dy = y-j.to_f32()
+    let dz = z-k.to_f32()
+    let values = local_stencil(v,air,axis,nx,slab,i+j*nx+k*slab,dx,dy,dz,fallback)
+    interpolate_stencil(values,dx,dy,dz)
+}
+
 // Second-order midpoint (RK2) particle advection directly over native SoA columns.
 @overflow(wrap)
-priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], defect: [f32], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, floor_drag: f32, restitution: [f32; 3]) {
+priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut pvx: [f32], mut pvy: [f32], mut pvz: [f32], g: [f32], old: [f32], solid: [u8], defect: [f32], air: [u8], nx: u64, slab: u64, inv: f32, dt: f32, blend: f32, advect: f32, floor_drag: f32, restitution: [f32; 3]) {
     let half = nx.to_f32() * 0.5
     let row3 = nx * 3
     let slab3 = slab * 3
@@ -614,9 +702,9 @@ priv fn transport_midpoint_soa(mut px: [f32], mut py: [f32], mut pz: [f32], mut 
         let mx = cap(x + 0.5 * dt * cap(u0 + residual*du, -limit, limit) * inv, 1.5, max_x)
         let my = cap(y + 0.5 * dt * cap(v0 + residual*dv, -limit, limit) * inv, 1.5, max_y)
         let mz = cap(z + 0.5 * dt * cap(w0 + residual*dw, -limit, limit) * inv, 1.5, max_z)
-        let u = sample_field(g, 0, row3, slab3, mx, my - 0.5, mz - 0.5) + residual*du
-        let v = sample_field(g, 1, row3, slab3, mx - 0.5, my, mz - 0.5) + residual*dv
-        let w = sample_field(g, 2, row3, slab3, mx - 0.5, my - 0.5, mz) + residual*dw
+        let u = sample_midpoint(g, air, 0, nx, slab, mx, my - 0.5, mz - 0.5,u0) + residual*du
+        let v = sample_midpoint(g, air, 1, nx, slab, mx - 0.5, my, mz - 0.5,v0) + residual*dv
+        let w = sample_midpoint(g, air, 2, nx, slab, mx - 0.5, my - 0.5, mz,w0) + residual*dw
         step_particle_soa(mut px, mut py, mut pz, mut pvx, mut pvy, mut pvz, p, solid, defect, nx, slab, half, inv, dt, limit, radius, floor_drag, restitution, x, y, z, u, v, w)
     }
 }
@@ -635,11 +723,11 @@ priv fn complete_faces(mut v: [f32], mut old: [f32], mass: [f32], occupied: [u8]
             let d = stride[axis]
             let a = 3*i + axis
             let b = a+3*d
-            if mass[a] <= 0.000001 && mass[b] > 0.000001 && solid[i-d] == 0 && occupied[i-d] == 0 {
+            if mass[a] <= FACE_EPSILON && mass[b] > FACE_EPSILON && solid[i-d] == 0 && occupied[i-d] == 0 {
                 v[a] = v[b]
                 if keep { old[a] = old[b] }
             }
-            if mass[b] <= 0.000001 && mass[a] > 0.000001 && solid[i+d] == 0 && occupied[i+d] == 0 {
+            if mass[b] <= FACE_EPSILON && mass[a] > FACE_EPSILON && solid[i+d] == 0 && occupied[i+d] == 0 {
                 v[b] = v[a]
                 if keep { old[b] = old[a] }
             }
@@ -667,7 +755,7 @@ priv fn free_slip(mut v: [f32], mut old: [f32], mass: [f32], solid: [u8], nx: u6
         if solid[i] == 0 { continue }
         for axis in 0..3u64 {
             let face = 3*i+axis
-            if mass[face] < 0.000001 { continue }
+            if mass[face] <= FACE_EPSILON { continue }
             let normal = pitch[axis]
             if solid[i-normal] == 0 { continue }
             let a = pitch[(axis+1)%3]

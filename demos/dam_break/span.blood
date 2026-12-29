@@ -39,8 +39,7 @@ priv fn span_sample(s: deluge.Solver,n: u64) -> SpanSample {
     SpanSample { median:middle.to_f64(),rms:std.f64.sqrt(square/16.0),worst }
 }
 
-priv fn span_case(cells: u64,affine: bool,seed: Option<u64>) -> [f64;9] needs { std.tasks.Tasks } {
-    let sim = seeded_column(cells,affine,0.98,true,cells,seed)
+priv fn span_case(cells: u64,move sim: deluge.Solver) -> [f64;9] needs { std.tasks.Tasks } {
     let count = 16*cells*cells*cells
     let vol = sim.volume()
     let tip = Vec.filled<f64>(121,0.0)
@@ -70,7 +69,32 @@ priv fn span_case(cells: u64,affine: bool,seed: Option<u64>) -> [f64;9] needs { 
      arrival(median,3.0)-b,arrival(median,4.11)-b,rms,worst]
 }
 
-priv fn within_bands(values: [f64;9]) -> bool {
+// Keep the water preset, geometry, seed and detectors fixed. Reuse the
+// serial/pooled comparison in the slice and the square-reservoir probe.
+priv fn filtered_column(cells: u64) needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let cfg = deluge.Options.water()
+    cfg.transfer = .Flip { fraction:1.0 }
+    cfg.flip_filter = 1.0
+    std.sys.Stdio.write_out("cells,width_cells,tip3,tip411,H1,H2,fall,within_bands\n")?
+    for width in [8u64,cells] {
+        let sim = configured_column(cells,width,cfg.clone())
+        let values = if width == 8 {
+            verify_slice(cells,sim,configured_column(cells,width,cfg.clone()))
+        } else {
+            let q = span_case(cells,sim)
+            [q[0],q[1],q[2],q[3],q[4]]
+        }
+        let line = "$cells,$width"
+        let pass = within_bands(values)
+        for value in values {
+            line.push(",")
+            line.push(std.text.fmt_f64_fixed(value,6))
+        }
+        std.sys.Stdio.write_out("$line,$pass\n")?
+    }
+}
+
+priv fn within_bands(values: [f64]) -> bool {
     for i in 0..5u64 {
         if !(std.f64.abs(values[i]/REFERENCE[i]-1.0) <= BANDS[i]) { return false }
     }
@@ -96,7 +120,8 @@ priv fn span_study(only: u64,ensemble: bool) needs { std.tasks.Tasks, std.sys.St
             for trial in 0..trials {
                 // Fixed in advance. The first run reproduces Options.water().
                 let seed = 42+104729*trial
-                let values = span_case(cells,affine,if ensemble { .Some(seed) } else { .None })
+                let sim = seeded_column(cells,affine,0.98,true,cells,if ensemble { .Some(seed) } else { .None })
+                let values = span_case(cells,sim)
                 let line = "$mode,$cells,$count"
                 for v in values {
                     line.push(",")

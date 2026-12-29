@@ -18,11 +18,11 @@ priv fn diffuse(mut v: [f32], mut delta: [f32], mass: [f32], solid: [u8], nx: u6
         for axis in 0..3u64 {
             let f = 3*i + axis
             let step = strides[axis]
-            if mass[f] <= 0.000001 || solid[i-step] != 0 { continue }
+            if mass[f] <= FACE_EPSILON || solid[i-step] != 0 { continue }
             for d in strides {
                 let j = i+d
                 let t = 3*j+axis
-                if mass[t] > 0.000001 && solid[j] == 0 && solid[j-step] == 0 {
+                if mass[t] > FACE_EPSILON && solid[j] == 0 && solid[j-step] == 0 {
                     let flux = nu_dt_h2 * (v[t]-v[f])
                     delta[f] += flux
                     delta[t] -= flux
@@ -47,14 +47,14 @@ priv fn viscous_component(mut s: Solver, axis: u64, a: f32) -> Residual {
     std.slice.fill(mut s.diffusion.slice_mut(0,g.size),0.0)
     for i in g.slab..g.size-g.slab {
         let f = 3*i+axis
-        if s.solid[i] != 0 || s.solid[i-step] != 0 || s.mass[f] <= 0.000001 { continue }
+        if s.solid[i] != 0 || s.solid[i-step] != 0 || s.mass[f] <= FACE_EPSILON { continue }
         let diagonal = 1.0f32/a
         let flux = 0.0f32
         let value = s.velocity[f]
         for d in strides {
             for j in [i-d,i+d] {
                 let other = 3*j+axis
-                if s.solid[j] == 0 && s.solid[j-step] == 0 && s.mass[other] > 0.000001 {
+                if s.solid[j] == 0 && s.solid[j-step] == 0 && s.mass[other] > FACE_EPSILON {
                     diagonal += 1.0
                     flux += s.velocity[other]-value
                 } else if d != step && s.solid[j] != 0 && s.solid[j-step] != 0 {

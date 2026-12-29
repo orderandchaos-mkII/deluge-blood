@@ -50,6 +50,13 @@ pub fn Solver.add_phase_checked(mut s: Solver,phase: Phase) -> u8 fails { Error 
     id
 }
 
+// Use identical relative masses for serial and banded momentum deposition
+// and for the particle velocity fit. Each marker has an independent volume.
+@inline(always)
+priv fn relative_density(phases: [Phase],tags: [u8],i: u64) -> f32 {
+    cap(phases[tags[i].to_u64()].density/phases[0].density,0.05,20.0)
+}
+
 /// Returns true when the variable-density pressure projection is active.
 pub fn Solver.is_multiphase(s: Solver) -> bool {
     s.phases.len() > 1 && !s.particle_phase.is_empty()

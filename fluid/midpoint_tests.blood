@@ -1,0 +1,160 @@
+namespace deluge
+
+test "midpoint translates a sparse parcel in all octants without sampling air as stationary liquid" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let dt = 0.0625f32
+    for mode in [Transfer.Pic,.Flip { fraction:0.98 },.Apic] {
+        for bits in 0..8u64 {
+            let u = if (bits&1) != 0 { 1.0f32 } else { -1.0f32 }
+            let v = if (bits&2) != 0 { 1.0f32 } else { -1.0f32 }
+            let w = if (bits&4) != 0 { 1.0f32 } else { -1.0f32 }
+            let s = Solver.new(g,1,Options { advection:.Midpoint,transfer:mode,gravity:0.0 })
+            s.add(0.0625,0.5625,0.5625,u,v,w)
+            for step in 1..=4u64 {
+                s.step(dt)
+                let p = s.particles.at(0)
+                let t = dt*step.to_f32()
+                assert std.f32.abs(p.x-0.0625-t*u) < 1.0e-6
+                assert std.f32.abs(p.y-0.5625-t*v) < 1.0e-6
+                assert std.f32.abs(p.z-0.5625-t*w) < 1.0e-6
+                assert p.vx == u && p.vy == v && p.vz == w
+            }
+        }
+    }
+}
+
+test "midpoint distinguishes missing air samples from valid zero speeds on all three axes" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let step = [1u64,g.nx,g.slab]
+    let i = g.cell(0.0,0.5,0.5)
+    for axis in 0..3u64 {
+        let s = Solver.new(g,0,Options { advection:.Midpoint })
+        let j = i-step[axis]
+        let face = 3*i+axis
+        mark_air_faces(mut s)
+        assert sample_midpoint(s.velocity,s.air_faces,axis,g.nx,g.slab,6.0,6.0,6.0,1.0) == 1.0
+        s.mass[face] = 0.125
+        mark_air_faces(mut s)
+        assert sample_midpoint(s.velocity,s.air_faces,axis,g.nx,g.slab,6.0,6.0,6.0,1.0) == 0.0
+        s.mass[face] = 0.0
+        for cell in [i,j] {
+            s.occupied[cell] = 1
+            mark_air_faces(mut s)
+            assert sample_midpoint(s.velocity,s.air_faces,axis,g.nx,g.slab,6.0,6.0,6.0,1.0) == 0.0
+            s.occupied[cell] = 0
+            s.solid[cell] = 1
+            mark_air_faces(mut s)
+            assert sample_midpoint(s.velocity,s.air_faces,axis,g.nx,g.slab,6.0,6.0,6.0,1.0) == 0.0
+            s.solid[cell] = 0
+        }
+        s.moving.push(MovingFace { dof:face,fluid:i,speed:0.0,arm:1.0 })
+        mark_air_faces(mut s)
+        assert sample_midpoint(s.velocity,s.air_faces,axis,g.nx,g.slab,6.0,6.0,6.0,1.0) == 0.0
+        assert sample_midpoint(s.velocity,s.air_faces,(axis+1)%3,g.nx,g.slab,6.0,6.0,6.0,1.0) == 1.0
+    }
+}
+
+test "midpoint renormalizes unequal partial support including a valid zero" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let i = g.cell(0.0,0.5,0.5)
+    let j = i+g.nx+1
+    let s = Solver.new(g,0,Options { advection:.Midpoint })
+    for axis in 0..3u64 {
+        // The two supported weights are 9/32 and 1/32. Leave stale
+        // nonzero values in the other corners to catch accidental reads.
+        std.slice.fill(mut s.velocity,42.0)
+        s.mass[3*i+axis] = 1.0
+        s.mass[3*j+axis] = 1.0
+        s.velocity[3*i+axis] = 0.0
+        s.velocity[3*j+axis] = 20.0
+        mark_air_faces(mut s)
+        assert sample_midpoint(s.velocity,s.air_faces,axis,g.nx,g.slab,6.25,6.25,6.5,3.0) == 2.0
+    }
+}
+
+test "midpoint uses the same normalization threshold as multiphase momentum" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,1,Options { advection:.Midpoint })
+    let a = s.add_phase(Phase { density:100.0 })
+    let b = s.add_phase(Phase { density:1000.0 })
+    assert a != b
+    s.add_phased(0.03125,0.5,0.5,0.0,0.0,0.0,b)
+    deposit_weighted(mut s)
+    let i = 4+4*g.nx+4*g.slab
+    let strides = [1u64,g.nx,g.slab]
+    s.mass[3*i] = 0.0000005
+    s.face_inertia[3*i] = 0.000005
+    mark_air_faces(mut s)
+    assert sample_midpoint(s.velocity,s.air_faces,0,g.nx,g.slab,4.0,4.0,4.0,1.0) == 0.0
+    assert exterior_impulse(s,i,i,0,strides,0.25) == 0.25
+    s.mass[3*i] = 0.000002
+    s.face_inertia[3*i] = 0.000001
+    mark_air_faces(mut s)
+    assert sample_midpoint(s.velocity,s.air_faces,0,g.nx,g.slab,4.0,4.0,4.0,1.0) == 1.0
+    assert exterior_impulse(s,i,i,0,strides,0.25) == 0.0
+}
+
+test "midpoint retains a prescribed zero normal speed in an open guard" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { advection:.Midpoint })
+    s.add_outflow(.MinX)
+    set_outflow_guards(mut s,true)
+    s.prescribe(.MinX,3,3,0.0)
+    mark_air_faces(mut s)
+    assert sample_midpoint(s.velocity,s.air_faces,0,g.nx,g.slab,2.0,5.0,5.0,1.0) == 0.0
+    s.clear_boundary()
+    mark_air_faces(mut s)
+    assert sample_midpoint(s.velocity,s.air_faces,0,g.nx,g.slab,2.0,5.0,5.0,1.0) == 1.0
+}
+
+test "serial and parallel face support never leaks unnormalized momentum" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let q = 3*g.cell(0.0625,0.5625,0.5625)
+    for pooled in [false,true] {
+        let s = Solver.new(g,0,Options { transfer:.Flip { fraction:1.0 },gravity:0.0 })
+        for a in 0..3u64 {
+            s.mass[q+a] = 0.0000005*(a+1).to_f32()
+            s.velocity[q+a] = -2.0*s.mass[q+a]
+        }
+        if pooled {
+            provide { std.tasks.PoolTasks } {
+                faces_parallel(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,0.01,s.config)
+            }
+        } else {
+            faces(mut s.velocity,mut s.original,s.mass,s.solid,g.nx,g.slab,0.01,s.config)
+        }
+        for a in 0..3u64 {
+            let expected = if a == 2 { -2.0f32 } else { 0.0f32 }
+            assert s.velocity[q+a] == expected && s.original[q+a] == expected
+        }
+    }
+}
+
+test "multiphase face support uses inertia to extend velocity and FLIP history" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let i = g.cell(0.0625,0.5625,0.5625)
+    let strides = [1u64,g.nx,g.slab]
+    let s = Solver.new(g,1,Options { transfer:.Flip { fraction:1.0 },gravity:0.0 })
+    assert s.add_phase(Phase { density:100.0 }) == 0
+    assert s.add_phase(Phase { density:1000.0 }) == 1
+    s.add_phased(0.0625,0.5625,0.5625,0.0,0.0,0.0,1)
+    deposit_weighted(mut s)
+    for a in 0..3u64 {
+        let lo = 3*i+a
+        let hi = lo+3*strides[a]
+        s.mass[lo] = 0.0000005
+        s.face_inertia[lo] = 0.000005
+        s.velocity[lo] = 0.75
+        s.original[lo] = -0.25
+        s.mass[hi] = 0.000002
+        s.face_inertia[hi] = 0.000001
+        s.velocity[hi] = 0.0
+        s.original[hi] = 0.0
+    }
+    assemble_pressure(mut s,0.01)
+    for a in 0..3u64 {
+        for k in [i,i+strides[a]] {
+            assert s.velocity[3*k+a] == 0.75 && s.original[3*k+a] == -0.25
+        }
+    }
+}

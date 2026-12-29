@@ -143,7 +143,7 @@ priv fn circle_error(method: Advection,n: u64) -> f64 {
         s.velocity[3*q+1] = 2.0*x
     }
     for _ in 0..n {
-        soa_gather(mut s.particles,s.velocity,[],s.solid,[],g,s.config,0.5/n.to_f32())
+        soa_gather(mut s.particles,s.velocity,[],s.solid,[],[],g,s.config,0.5/n.to_f32())
     }
     let p = s.particles.at(0)
     let dx = p.x.to_f64()-0.125*std.f64.cos(1.0)
@@ -181,7 +181,7 @@ test "midpoint transports the FLIP residual through both stages of a linear shea
     let expected = 0.125*dt*dt
     for _ in 0..4097u64 { s.add(0.0,0.5,0.25,0.0,0.5,0.0) }
     provide { std.tasks.PoolTasks } {
-        soa_gather_parallel(mut s.particles,s.velocity,old,s.solid,[],g,s.config,dt)
+        soa_gather_parallel(mut s.particles,s.velocity,old,s.solid,[],[],g,s.config,dt)
     }
     for i in 0..s.particles.len() {
         let p = s.particles.at(i)
@@ -191,7 +191,7 @@ test "midpoint transports the FLIP residual through both stages of a linear shea
     }
     s.config.residual_advection = 0.0
     s.particles.put(0,Particle { x:0.0,y:0.5,z:0.25,vy:0.5 })
-    soa_gather(mut s.particles,s.velocity,old,s.solid,[],g,s.config,dt)
+    soa_gather(mut s.particles,s.velocity,old,s.solid,[],[],g,s.config,dt)
     let p = s.particles.at(0)
     assert p.x == 0.0 && p.y == 0.5
 }

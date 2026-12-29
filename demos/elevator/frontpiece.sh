@@ -4,7 +4,7 @@
 set -eu
 [ "$#" -le 2 ] || { echo 'Usage: frontpiece.sh [FRAMES|MOVIE [STILLS.zip]]' >&2; exit 2; }
 root=$(CDPATH='' cd "$(dirname "$0")/../.." && pwd)
-default="$root/output/showcase/Deluge-v1.1.2-Elevator.mp4"
+default="$root/output/showcase/Deluge-v1.2.0-Elevator.mp4"
 if [ ! -f "$default" ]; then default="$root/output/showcase/Deluge-v1.1.0-Elevator.mp4"; fi
 if [ ! -f "$default" ]; then default="$root/output/Deluge.mp4"; fi
 src=${1:-"$default"}

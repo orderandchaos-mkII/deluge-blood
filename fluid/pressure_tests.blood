@@ -448,8 +448,10 @@ test "air extension averages parallel density weighted impulses once at a step" 
     let heavy = s.add_phase(Phase { density:3000.0 })
     s.add_phased(0.0625,0.4375,0.5625,0.0,0.0,0.0,heavy)
     s.cell_density = Vec.filled<f32>(g.size,1.0)
+    prepare_scatter(mut s)
     let face = 3*air
     s.mass[face] = 1.0
+    s.face_inertia[face] = 3.0
     // Normal extension would contribute +5. The parallel liquid pairs
     // supply +2 and -1 instead, with conductances 1/2 and 1.
     let end = air-2

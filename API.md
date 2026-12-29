@@ -1,12 +1,12 @@
-# Deluge and Optics 1.1 API
+# Deluge and Optics 1.2 API
 
-`deluge.VERSION` and `optics.VERSION` are both `"1.1.2"`. The two libraries depend only on the Blood standard library at runtime. The [examples](README.md#use-the-solver-independently) cover a complete application. The [stability study](docs/STABILITY.md), [free-surface study](docs/FREE_SURFACE.md) and [1.1.0 audit](docs/AUDIT.md) cover numerical assumptions and measured limits.
+`deluge.VERSION` and `optics.VERSION` are both `"1.2.0"`. The two libraries depend only on the Blood standard library at runtime. The [examples](README.md#use-the-solver-independently) cover a complete application. The [transfer study](docs/TRANSFER.md), [stability study](docs/STABILITY.md), [free-surface study](docs/FREE_SURFACE.md) and [1.1.0 audit](docs/AUDIT.md) cover numerical assumptions and measured limits.
 
 ## Compatibility
 
-The public entry points in the 1.0 [contract](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.0.1/API.md) remain available throughout 1.x. Version 1.1 adds weighted reconstruction, smoothing, pigment, receiver lighting, temporal history and reusable frame buffers. Corrections can change numerical trajectories, images and mesh indexing. Rebuild cached footage when switching versions mid-shot.
+The public entry points in the 1.0 [contract](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.0.1/API.md) remain available throughout 1.x. Version 1.1 adds weighted reconstruction, smoothing, pigment, receiver lighting, temporal history and reusable frame buffers. Version 1.2 adds an optional FLIP filter. Corrections can change numerical trajectories, images and mesh indexing. Rebuild cached footage when switching versions mid-shot.
 
-| Data | Readable in 1.1 | What it stores |
+| Data | Readable in 1.2 | What it stores |
 | --- | --- | --- |
 | [Particle frames](fluid/frames.blood) | `DLG1`, `DLG2` | Quantized positions at 16 bits per axis. Keep phase data and marker weights separately if rendering from these files. |
 | [Coatings](fluid/wet_cache.blood) | `WET1`, `WET2` | Wall deposits and airborne droplets |
@@ -21,8 +21,8 @@ Recreate the same grid, options, static geometry, boundaries and external body s
 Install from the tagged Git repository with Blood 0.0.22. `optics` depends on `deluge`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.2 --name=deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.1.2 --name=optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.0 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.0 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -38,7 +38,7 @@ Package {
             name: "deluge"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.1.2"
+                tag: "v1.2.0"
                 path: "fluid"
             }
             caps: [.Scheduler]
@@ -47,7 +47,7 @@ Package {
             name: "optics"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.1.2"
+                tag: "v1.2.0"
                 path: "render"
             }
             caps: [.Scheduler]
@@ -83,9 +83,27 @@ All distances are in metres and time is in seconds. Use checked constructors for
 
 Read `sim.pressure[i]` for `i` in `sim.pressure_cells()`, converting each index to `u64`. The cells describe the liquid **before** marker advection. The pressure unit is $\rho_{ref} h / \Delta t$ in pascals for that substep. A checkpoint can hold pressure for a warm start without a current list of pressure cells. With `ghost_surface`, a lightly filled cell at the exposed edge of a pool may have markers and no pressure unknown. It still contributes mass to the velocity grid. Pressure increments can extend to marker-supported faces outside that domain. Those faces do not acquire pressure unknowns.
 
-Conversely, an interior cell without a marker centre can carry pressure if its deposited volume is at least 75% of a cell and each open face neighbour has at least 50%. With `ghost_surface = true`, the solver also adjusts marker positions under a pressure gradient. The adjustment is limited to 1/32 cell per axis before travel and contact limits. With surface tension, the local capillary speed further limits the response to weak gradients. The adjustment leaves the transfer velocity alone. See [marker volume](docs/STABILITY.md#marker-volume) for the calculation and limits. The option still defaults to `false`.
+Conversely, an interior cell without a marker centre can carry pressure if its deposited volume is at least 75% of a cell and each open face neighbour has at least 50%. With `ghost_surface = true`, the solver also adjusts marker positions under a pressure gradient. The adjustment is limited to 1/32 cell per axis before travel and contact limits. With surface tension, the local capillary speed further limits the response to weak gradients. The adjustment leaves the transfer velocity alone. See [spacing and the current rate limit](docs/TRANSFER.md#pressure-and-marker-spacing). The option defaults to `false`.
+
+With positive `surface_tension`, the solver [predicts a change in the pressure jump](docs/TRANSFER.md#predicting-short-ripples) from differences in surface velocity. This applies to all transfers, including when `ghost_surface` is off. The update is explicit. Continue to call `step_bound` before stepping.
 
 After an external particle permutation, apply it to each populated `particle_phase`, `particle_color` and `particle_weights` array and call `reset_affine()`. Library insertion and compaction keep the arrays aligned. APIC splitting evaluates the parent velocity field at opposite offsets. Merging averages each gradient by volume and can dissipate kinetic energy.
+
+### Filtered FLIP
+
+`Options.flip_filter: f32` accepts a finite fraction from 0 to 1. A JSON configuration that omits `flip_filter` gets zero and keeps its previous transfer setting. `Options.validate` and checked steps reject invalid strengths with `.InvalidOptions` and field `"flip_filter"`. Set both fields when starting from `Options.water()`, which selects APIC.
+
+```blood
+let options = deluge.Options.water()
+options.transfer = .Flip { fraction: 1.0 }
+options.flip_filter = 1.0
+```
+
+The FLIP fraction controls how much particle velocity survives the PIC blend. The filter strength controls how much of that carried velocity comes from a [local affine fit](fluid/flip.blood). It uses marker volume and the same capped phase densities as momentum deposition. The grid is projected before filtering. `residual_advection` uses the filtered residual in both midpoint stages. PIC, APIC and zero FLIP fraction skip the fit. A nonzero strength can smooth thin sheets, reduce spray or change wave timing. Co-located phases share a fit.
+
+The solver reuses its working memory. At a fixed worker count, allow 16 bytes per marker plus 176 bytes per padded xy cell per active filter worker, plane offsets and vector overhead. Capacity can remain allocated after switching modes. Checkpoints need no additional fields. Restore the same options separately when continuing a shot.
+
+In 1.2, midpoint advection and APIC gradient sampling distinguish missing air samples from valid zero velocities. Their shared mask costs one byte per padded grid cell. The solver interpolates over supported corners and retains the first-stage velocity if the midpoint has no support. This can change trajectories even at zero filter strength. See [measurements and limits](docs/TRANSFER.md).
 
 ### Viscosity and shear
 
@@ -136,7 +154,7 @@ Create one `history = optics.SvgfHistory.new()` per camera. The call `history.re
 
 [`deluge.cabi`](extras/cabi/) implements the fixed 1.x host ABI in Blood. `deluge_abi_version()` returns `0x0100_0000`. The generated header preserves `SimConfigC`, `BoxC`, `RenderConfigC`, `LiquidC` and six exports. State is passed as checkpoint bytes owned by the caller. On `deluge_checkpoint_step` success the return value is the marker count and `out_ckp_len[0]` is the checkpoint byte count. On `-6` that slot reports the required **number of markers**, so allocate three floats per marker. On `-4` it reports the required **checkpoint bytes**. Retry with the original checkpoint. Each of those failures leaves both output buffers intact.
 
-The release includes the [generated host header](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/deluge.h) and a [WebAssembly module](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/deluge.wasm) for runtimes with SIMD128. The module needs no imports. A WebAssembly host should allocate in linear memory and refresh typed array views after any call that can grow it. See the [executable host example](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.1.2/.github/workflows/ci.yml) for buffer lengths, checkpoint retry and rendering.
+The release includes the [generated host header](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/deluge.h) and a [WebAssembly module](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/deluge.wasm) for runtimes with SIMD128. The module needs no imports. A WebAssembly host should allocate in linear memory and refresh typed array views after any call that can grow it. See the [executable host example](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.2.0/.github/workflows/ci.yml) for buffer lengths, checkpoint retry and rendering.
 
 [`deluge.gpu`](extras/gpu/) provides shared buffer layouts, Metal and WGSL preview kernels, active-block classification and a fixed-point WGSL transfer example. [The demo](demos/README.md#interactive-webgpu-preview) captures a field in Blood and renders it in a browser. The full solver and reference renderer run on the CPU.
 

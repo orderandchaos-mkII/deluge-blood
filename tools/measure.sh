@@ -3,8 +3,8 @@
 # All simulations, statistics and plots are produced by the Blood programs.
 set -eu
 scope=${2-full}
-if [ "$#" -gt 2 ] || [ -z "${1-}" ] || { [ "$scope" != full ] && [ "$scope" != surface ] && [ "$scope" != stability ]; }; then
-    echo 'Usage: tools/measure.sh NEW_DIRECTORY [full|surface|stability]' >&2
+if [ "$#" -gt 2 ] || [ -z "${1-}" ] || { [ "$scope" != full ] && [ "$scope" != surface ] && [ "$scope" != stability ] && [ "$scope" != transfer ]; }; then
+    echo 'Usage: tools/measure.sh NEW_DIRECTORY [full|surface|stability|transfer]' >&2
     exit 2
 fi
 case "$1" in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
@@ -18,6 +18,7 @@ trap 'rm -rf "$bin"' EXIT
 
 tools/blood check
 set -- drops waves
+if [ "$scope" = transfer ]; then set -- waves dam; fi
 if [ "$scope" = full ]; then set -- "$@" dam showcase; fi
 for entry do
     tools/blood --frozen build "$entry.main" --opt 3 -o "$bin/$entry"
@@ -29,6 +30,72 @@ rows() {
         exit 1
     fi
 }
+
+# Keep the dimensions fixed when changing resolution. One CSV per run
+# also makes it possible to repeat a single comparison on a different CPU.
+wave_run() {
+    file=$1
+    shift
+    "$bin/waves" transfer "$@" > "$dest/$file.csv"
+    rows "$dest/$file.csv" "$(($2 + 1))"
+}
+
+wave_group() {
+    # prefix, length in cells, periods, placement, step divisor, A/L, force
+    wave_run "$1-apic-$4" "$2" "$3" "$4" apic 0 "$5" "$6" "$7"
+    wave_run "$1-flip-$4" "$2" "$3" "$4" 0.98 0 "$5" "$6" "$7"
+    wave_run "$1-filtered-$4" "$2" "$3" "$4" 1 1 "$5" "$6" "$7"
+}
+
+if [ "$scope" = transfer ] || [ "$scope" = full ]; then
+    dest="$out"
+    if [ "$scope" = full ]; then dest="$out/transfers"; mkdir "$dest"; fi
+    mkdir "$dest/checks"
+    for n in 32 48 64; do
+        echo "Fixed-width gravity waves, $n cells, 100 periods"
+        for seed in 0 93871; do
+            wave_group "gravity-$n" "$n" 100 "$seed" 192 0.02 gravity
+        done
+    done
+    echo 'Transfer controls at 32 cells'
+    for seed in 0 93871; do
+        wave_run "checks/pure-$seed" 32 40 "$seed" 1 0
+        wave_run "checks/half-$seed" 32 40 "$seed" 1 0.5
+        wave_run "checks/blended-$seed" 32 40 "$seed" 0.98 1
+    done
+    for seed in 519 3307 27331 88807 424081; do
+        wave_group checks/seed 32 40 "$seed" 192 0.02 gravity
+    done
+    for steps in 96 384; do
+        wave_group "checks/steps-$steps" 32 40 0 "$steps" 0.02 gravity
+    done
+    for amp in 0.01 0.03; do
+        wave_group "checks/height-$amp" 32 40 0 192 "$amp" gravity
+    done
+    for n in 16 32 48 64; do
+        periods=16
+        if [ "$n" = 64 ]; then periods=8; fi
+        echo "Fixed-width capillary waves, $n cells"
+        wave_group "capillary-$n" "$n" "$periods" 0 192 0.02 capillary
+    done
+    wave_group combined-32 32 16 0 192 0.02 combined
+    # Isolate the PIC blend on capillary waves. Unfiltered pure FLIP
+    # can grow strong local currents before the wave itself visibly fades.
+    for n in 32 48; do
+        wave_run "checks/capillary-$n-pure-0" "$n" 3 0 1 0 192 0.02 capillary
+        wave_run "checks/capillary-$n-blended-0" "$n" 16 0 0.98 1 192 0.02 capillary
+        wave_run "checks/capillary-$n-blend99-0" "$n" 16 0 0.99 1 192 0.02 capillary
+    done
+    for n in 12 24 48; do
+        echo "Filtered water column at $n cells in both tanks"
+        "$bin/dam" filtered "$n" > "$dest/filtered-$n.csv"
+        rows "$dest/filtered-$n.csv" 3
+    done
+    if [ "$scope" = transfer ]; then
+        echo "Transfer measurements complete in $out"
+        exit 0
+    fi
+fi
 
 if [ "$scope" != surface ]; then
     for n in 32 48 64; do
