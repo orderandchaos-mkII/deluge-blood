@@ -14,6 +14,7 @@ priv struct SurfaceRow {
 
 priv struct SurfacePressure {
     rows: Vec<SurfaceRow> = []
+    heights: HeightWorkspace = HeightWorkspace {}
     vertices: Vec<CurvatureSample> = []
     links: Vec<SurfaceLink> = []
     regions: Vec<CurvatureRegion> = []
@@ -303,7 +304,7 @@ priv fn curvature_at_scale(color: [f32], solid: [u8], i: u64, strides: [u64; 3],
 // Measure the distance from a liquid centre to the air interface, in
 // cell widths. A pair of centre samples straddling a resolved boundary
 // contains half a cell plus the height. Count from the shared face with
-// the inward neighbour. Its sampling error should not move this surface.
+// the inward neighbour. This is the local estimate before filtering.
 //
 // With two regular markers per axis, the support of the linear hat
 // changes a quarter cell from each end of the interval. As the interface
@@ -376,34 +377,72 @@ priv fn apply_surface_terms(mut s: Solver,dt: f32) {
     let scale = s.config.surface_tension * dt / (g.h*g.h)
     let weighted = s.is_multiphase()
     s.surface_pressure.rows.clear()
+    s.surface_pressure.heights.columns.clear()
     for j in 0..s.wet {
         let i = s.active[j].to_u64()
-        let base = if weighted { 1.0/s.cell_density[i] } else { 1.0f32 }
-        let w = [0.0f32;3]
+        // Select a single well-supported normal before doing any of
+        // the local tangential averaging. At an ambiguous corner keep
+        // the original face-by-face construction in every direction.
+        let left = [false;3]
+        let right = [false;3]
+        let candidates = 0u64
+        let normal = 0u64
+        let outward = 0u64
         let air = 0.0f32
-        let total = 0.0f32
         for axis in 0..3u64 {
             let d = strides[axis]
-            let left = s.solid[i-d] == 0 && s.occupied[i-d] == 0
-            let right = s.solid[i+d] == 0 && s.occupied[i+d] == 0
-            if !left && !right { continue }
+            left[axis] = s.solid[i-d] == 0 && s.occupied[i-d] == 0
+            right[axis] = s.solid[i+d] == 0 && s.occupied[i+d] == 0
+            if left[axis] { air += 1.0 }
+            if right[axis] { air += 1.0 }
+            if s.config.ghost_surface && left[axis] != right[axis] {
+                let step = if right[axis] { d } else { 0u64-d }
+                if resolved_column(s.surface_pressure.color,s.solid,s.occupied,i,i-step,i+step) {
+                    candidates += 1
+                    normal = axis
+                    outward = step
+                }
+            }
+        }
+        if air == 0.0 { continue }
+        let base = if weighted { 1.0/s.cell_density[i] } else { 1.0f32 }
+        let w = [0.0f32;3]
+        let total = 0.0f32
+        for axis in 0..3u64 {
+            if !left[axis] && !right[axis] { continue }
+            let both = left[axis] && right[axis]
             let theta = 1.0f32
-            if s.config.ghost_surface {
-                let outer = if left { i-d } else { i+d }
-                let inner = if left { i+d } else { i-d }
+            if s.config.ghost_surface && !(candidates == 1 && axis == normal) {
+                let d = strides[axis]
+                let inner = if left[axis] { i+d } else { i-d }
+                let outer = if left[axis] { i-d } else { i+d }
                 let distance = smooth_distance(s.surface_pressure.color,s.solid,s.occupied,i,inner,outer,
-                                               left && right,strides[(axis+1)%3],strides[(axis+2)%3])
-                // Bound the ghost coefficient by 1,000 times the base.
+                                               both,strides[(axis+1)%3],strides[(axis+2)%3])
                 theta = cap(distance,0.001,1.0)
             }
             w[axis] = base/theta
-            let n = if left && right { 2.0f32 } else { 1.0f32 }
-            total += n*w[axis]
-            air += n
+            // For a deferred row keep just the extra contribution of
+            // each double face. Its two equal weights cannot be split.
+            if candidates != 1 { total += if both { 2.0*w[axis] } else { w[axis] } }
+            else if both { total += w[axis] }
         }
-        if air == 0.0 { continue }
-        s.stencil[2*j+1] += total-air*base
+        if candidates == 1 {
+            let c = s.surface_pressure.color.view_of()
+            let height = column_height(c,s.solid,i,i-outward,i+outward)
+            let taper = std.num.min(1.0f32,8.0*std.num.min(c[i]-0.5,0.5-c[i+outward]))
+            let row = s.surface_pressure.rows.len().to_u32()
+            let col = HeightColumn { cell:s.active[j],row,normal,step:outward,height,taper,air_diagonal:air*base }
+            s.surface_pressure.heights.columns.push(col)
+        } else {
+            s.stencil[2*j+1] += total-air*base
+        }
         s.surface_pressure.rows.push(SurfaceRow { cell:s.active[j],slot:j.to_u32(),w,total,jump:0.0 })
+    }
+    if !s.surface_pressure.heights.columns.is_empty() {
+        if s.pcg.map.len() != g.size { s.pcg.map = Vec.filled<u32>(g.size,0) }
+        let carry = s.config.transfer.blend()*(1.0-s.config.flip_filter)
+        resolve_heights(mut s.surface_pressure,mut s.pcg.map,s.solid,s.occupied,g,mut s.stencil,
+                        s.config.transfer.is_affine(),carry)
     }
     if scale <= 0.0 || s.surface_pressure.rows.is_empty() { return }
     // The projector clears its map after each solve. Return it in

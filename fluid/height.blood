@@ -1,0 +1,187 @@
+// Reconstruct one height per resolved liquid column. Units are cell
+// widths from the last wet pressure sample, positive toward the air.
+// See docs/ACCURACY.md for the sampling model and filter response.
+namespace deluge
+
+@derive(Copy)
+priv struct HeightColumn {
+    cell: u32
+    row: u32
+    normal: u64
+    step: u64
+    height: f32
+    taper: f32
+    air_diagonal: f32
+    correction: f32 = 0.0
+}
+
+priv struct HeightWorkspace {
+    columns: Vec<HeightColumn> = []
+    adjacent: Vec<[u32;4]> = []
+    delta: Vec<f32> = []
+    next: Vec<f32> = []
+}
+
+// Require a wet neighbour on the inside and at least one more wet
+// centre or a solid backing. Keep both sides of thin sheets independent.
+@inline
+@overflow(wrap)
+priv fn resolved_column(c: [f32],solid: [u8],wet: [u8],i: u64,inner: u64,outer: u64) -> bool {
+    let far = inner+inner-i
+    wet[inner] != 0 && (solid[far] != 0 || wet[far] != 0) &&
+        c[i] >= 0.5 && c[outer] < 0.5 && c[inner]-c[outer] >= 0.5
+}
+
+// In the linear part of the crossing, moving volume between the two
+// samples leaves their sum unchanged. Use half the inward residual
+// to average two independent normal fluxes on the resting lattice.
+// Fade it out when either end leaves the central half-cell.
+@inline
+priv fn column_height(c: [f32],solid: [u8],i: u64,inner: u64,outer: u64) -> f32 {
+    let raw = face_height(c,solid,i,inner,outer,false)
+    let fade = cap(8.0*std.num.min(c[outer],1.0-c[i]),0.0,1.0)
+    raw+fade*cap(0.5*(c[inner]-1.0),-0.125,0.125)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tangent_cells(col: HeightColumn,g: Grid) -> [u64;4] {
+    let strides = [1u64,g.nx,g.slab]
+    let i = col.cell.to_u64()
+    let a = strides[(col.normal+1)%3]
+    let b = strides[(col.normal+2)%3]
+    [i-a,i+a,i-b,i+b]
+}
+
+// The next column can end one cell higher or lower. Require a continuous
+// path on *both* sides of a step, so neither a solid nor a second layer of
+// liquid can bridge two surfaces. The outward stride includes its sign.
+@overflow(wrap)
+priv fn link_heights(mut h: HeightWorkspace,ids: [u32],solid: [u8],wet: [u8],g: Grid) {
+    h.adjacent.clear()
+    h.delta.clear()
+    h.next.clear()
+    for r in 0..h.columns.len() {
+        let col = h.columns[r]
+        let d = col.step
+        let js = tangent_cells(col,g)
+        let near = [r.to_u32();4]
+        let sum = 0.0f32
+        for k in 0..4u64 {
+            let j = js[k]
+            if solid[j] != 0 { continue }
+            let down = wet[j] == 0
+            let up = !down && wet[j+d] != 0
+            if down || up {
+                let beyond = if down { j+d } else { col.cell.to_u64()+d+d }
+                if solid[beyond] != 0 || wet[beyond] != 0 { continue }
+            }
+            let other = if down { j-d } else if up { j+d } else { j }
+            let id = ids[other].to_u64()
+            if id == 0 { continue }
+            let neighbor = h.columns[id-1]
+            if neighbor.step != d { continue }
+            let offset = if down { -1.0f32 } else if up { 1.0f32 } else { 0.0f32 }
+            let difference = neighbor.height-col.height+offset
+            if std.f32.abs(difference) > 0.5 { continue }
+            near[k] = (id-1).to_u32()
+            sum += difference
+        }
+        h.adjacent.push(near)
+        h.delta.push(sum/8.0)
+        h.next.push(0.0)
+    }
+}
+
+// One diffusion step S = I - L/8 for the symmetric graph Laplacian L.
+// Missing neighbours point back to the central column. Work with height
+// differences throughout so a level patch has exactly zero correction.
+priv fn diffuse_heights(mut cols: [HeightColumn],adjacent: [[u32;4]],v: [f32],mut w: [f32],coefficient: f32) {
+    for i in 0..cols.len() {
+        let q = adjacent[i]
+        let x = v[q[0].to_u64()]+v[q[1].to_u64()]
+        let y = v[q[2].to_u64()]+v[q[3].to_u64()]
+        w[i] = 0.5*v[i]+(x+y)/8.0
+        cols[i].correction += coefficient*v[i]
+    }
+}
+
+// With zero unfiltered carry, target 1/8 I + 7/8 S^16 [I + gamma (I-S)]. The pressure and marker
+// response lose 7/24 (kh)^2. A trilinear round trip loses a further
+// 33/112 (kh)^2. Since 1-S ~ (kh)^2/8, multiply these losses by 64/7.
+// Work with (S-I)H so that no world-space height enters the filter.
+@overflow(wrap)
+priv fn filter_heights(mut h: HeightWorkspace,affine: bool,carry: f32,g: Grid) {
+    let extra = if affine { 0.0f32 } else { 132.0f32/49.0 }
+    let gamma = 16.0+8.0/3.0+extra
+    // B = (I + S + ... + S^15 - gamma S^16) H. Accumulate its
+    // nonlocal part as sum (15-k-gamma) S^k (S-I) H, k = 0..15.
+    // For raw FLIP carry, use S^2 with the same slope c=7/8 (gamma-16).
+    // Substituting B = 8/7 [I + S - (2+c) S^16] leaves the coefficient
+    // of H unchanged. The increment for k=0 is -1/7 and for k>0 it
+    // is 1+k-16/7. Weight that increment by the unfiltered fraction.
+    for k in 0..8u64 {
+        let factor = (15-2*k).to_f32()-gamma
+        let low = if k == 0 { -1.0f32/7.0 } else { (1+2*k).to_f32()-16.0/7.0 }
+        let high = (2+2*k).to_f32()-16.0/7.0
+        diffuse_heights(mut h.columns,h.adjacent,h.delta,mut h.next,factor+carry*low)
+        diffuse_heights(mut h.columns,h.adjacent,h.next,mut h.delta,factor-1.0+carry*high)
+    }
+    // Apply 7/8 (S-I) B once, with the same taper on both ends
+    // of a link. Before clipping, each exchange sums to zero.
+    for r in 0..h.columns.len() {
+        let col = h.columns[r]
+        let cells = tangent_cells(col,g)
+        let sum = 0.0f32
+        for k in 0..4u64 {
+            let j = h.adjacent[r][k].to_u64()
+            if r == j { continue }
+            let other = h.columns[j]
+            let i = other.cell.to_u64()
+            let offset = if i == cells[k] { 0.0f32 } else if i == cells[k]+col.step { 1.0f32 } else { -1.0f32 }
+            let difference = other.height-col.height+offset
+            let flux = (16.0-gamma)*difference+(other.correction-col.correction)
+            sum += std.num.min(col.taper,other.taper)*flux
+        }
+        h.delta[r] = sum/8.0
+    }
+    for r in 0..h.columns.len() {
+        let height = h.columns[r].height+0.875*h.delta[r]
+        h.columns[r].height = cap(height,0.001,1.0)
+    }
+}
+
+// Reuse the pressure solver's cleared cell map for the column lookup.
+// Each surface row has at most one resolved normal. Corners with two
+// valid normals use the original local reconstruction on every face.
+priv fn resolve_heights(mut surf: SurfacePressure,mut ids: [u32],solid: [u8],wet: [u8],g: Grid,mut stencil: [f32],affine: bool,carry: f32) {
+    for r in 0..surf.heights.columns.len() {
+        ids[surf.heights.columns[r].cell.to_u64()] = (r+1).to_u32()
+    }
+    link_heights(mut surf.heights,ids,solid,wet,g)
+    for col in surf.heights.columns { ids[col.cell.to_u64()] = 0 }
+    filter_heights(mut surf.heights,affine,carry,g)
+    for r in 0..surf.heights.columns.len() {
+        let col = surf.heights.columns[r]
+        let j = col.row.to_u64()
+        let base = surf.rows[j].w[col.normal]
+        let w = surf.rows[j].w
+        w[col.normal] = base/col.height
+        // Across a step, use the same two heights for the sideways cut.
+        // Keep the existing treatment for two open sides or a thin ledge.
+        let cells = tangent_cells(col,g)
+        for k in 0..4u64 {
+            let other = surf.heights.adjacent[r][k].to_u64()
+            if other == r || wet[cells[k]] != 0 || wet[cells[k^1]] == 0 { continue }
+            let gap = 1.0-surf.heights.columns[other].height
+            let cut = col.height/(col.height+gap)
+            w[(col.normal+1+k/2)%3] = base/cap(cut,0.001,1.0)
+        }
+        // The row already holds the second contribution of any double
+        // face. Form the diagonal once, after every conductance is known.
+        let total = surf.rows[j].total+w[0]+w[1]+w[2]
+        surf.rows[j].w = w
+        surf.rows[j].total = total
+        stencil[2*surf.rows[j].slot.to_u64()+1] += total-col.air_diagonal
+    }
+}

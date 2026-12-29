@@ -7,13 +7,14 @@ Run these commands from the repository root with Blood 0.0.22 and Clang. The dem
 Run [`tools/measure.sh`](../tools/measure.sh) with a new directory to measure the current checkout. The `transfer` option saves 75 CSV files for the [fixed-width study](../docs/TRANSFER.md), including filter settings, marker placement, time steps, wave amplitude and collapsing columns. The `stability` option builds two Blood drivers for the [long wave and pressure study](../docs/STABILITY.md#reproduction) and saves twelve CSV files. The `surface` option saves 38 CSV files for the [earlier tests](../docs/FREE_SURFACE.md#reproduction) on pools, waves, drops and cavities. The full run also records column histories, station plots, square reservoirs, seed trials and moving-image errors. It can take hours. Choose one of the commands below or run an individual experiment.
 
 ```sh
+tools/measure.sh .work/accuracy-results accuracy
 tools/measure.sh .work/transfer-results transfer
 tools/measure.sh .work/stability-results stability
 tools/measure.sh .work/surface-results surface
 tools/measure.sh .work/results
 ```
 
-Download the [v1.2.0 measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Measurements.zip) for the new study or open the [offline comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Comparison.html) locally to explore the waves and splash renders.
+The `accuracy` group generates 56 nonlinear reference runs and 96 channel and square-tank files from the [accuracy study](../docs/ACCURACY.md). The `full` run includes them under `accuracy/`. Download the [v1.2.1 measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Measurements.zip) for both solver revisions, the vortex tests and the alternative methods, or open the [offline comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Comparison.html) locally to explore the waves and splash renders.
 
 The [v1.1.2 measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Measurements.zip) compare v1.1.1 and v1.1.2 using the same drivers. Download the [interactive charts](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.2/Deluge-v1.1.2-Comparison.html) and open them locally to compare wave amplitude, peak speeds and pressure errors. The [v1.1.1 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.1/Deluge-v1.1.1-Measurements.zip) contains paired results for both solver versions, including the additional column seeds. The [v1.1.0 measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Measurements.zip) covers the [release audit](../docs/AUDIT.md), including the 1.0.1 controls and the release elevator logs. Repeating the current library measurements does not require a background image or video encoder. Elapsed times depend on the machine and its workload.
 
@@ -132,6 +133,22 @@ Use `transfer CELLS PERIODS SEED (apic|FLIP_FRACTION) FILTER [INTERVALS [A/L [MO
 
 The first 18 columns match `sustained`. The last seven give the FLIP fraction, filter strength, maximum RMS transverse speed, minimum and maximum change in mean marker height, harmonic amplitude and wrapped phase in cycles. Peak and RMS speeds use the reference surface speed. Height is in cells. A positive phase means a lead. Read [how to interpret the measurements](../docs/TRANSFER.md) before comparing runs.
 
+### Still water, a nonlinear reference and square tanks
+
+Use the same executable built above. The initial surface is level. The first example starts with zero velocity. In the others the standing wave starts with its maximum linear velocity.
+
+```sh
+.work/waves/measure balance 32 93871 filtered
+.work/waves/measure reference 24 100 768 0.02 > .work/waves/reference.csv
+.work/waves/measure modes 32 2 6791 apic
+```
+
+* `balance CELLS SEED METHOD` follows the channel for one gravity period. It reports the initial pressure-head error in cells and peak, RMS and final motion in m/s. Use 16, 32, 48 or 64 cells.
+* `reference NODES PERIODS INTERVALS A/L` solves a two-dimensional gravity wave in double precision. Use 8–32 nodes, 1–100 periods, 96–1536 RK4 steps per period and a relative amplitude between 0.0001 and 0.03. Compare the same window and amplitude in `transfer`. The [derivation and convergence checks](../docs/ACCURACY.md#how-much-lag-is-physical) describe the scope of the reference.
+* `modes CELLS DEPTH_QUARTERS SEED METHOD` runs four modes in a 16- or 32-cell square tank, with depth 1, 2 or 3 quarters of its side. The period ratio uses the first and third crossings. A zero indicates missing crossings. The harmonic amplitude and phase cover the second period. The speed ratio uses the fastest point of the corresponding linear solution.
+
+For `balance` and `modes` use `apic`, `flip` (98%) or `filtered` (100% FLIP and full filter). A seed of zero selects a regular lattice. Nonzero seeds use stratified jitter of 0.72. See the [study](../docs/ACCURACY.md) for the measured limits.
+
 ## Free drops
 
 Measure [surface pressure and spurious motion](../docs/FREE_SURFACE.md#drops-and-cavities) on a sphere and compare the oscillation period of a stretched drop with the small-amplitude prediction. `verify` checks 24 pressure jumps, 48 shape trials, twelve cavities at 96, 128 and 192 cells per radius, eight pairs of cylinders, a drop initially at rest and a stretched drop. `jump`, `rest` and `oscillate` write CSV data. `shapes` tests all four placements of a sphere and a cylinder, each filled with liquid or cut out of it. The cavity reverses the pressure difference. The cylinder has just one curved direction. Omit the optional radius in cells for the full sweep. The standard sweep ends at 24 cells per radius and can take several minutes.
@@ -158,7 +175,7 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 
 ## Elevator
 
-The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.2.0 so you can keep both sets.
+The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.2.1 so you can keep both sets.
 
 [*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
@@ -225,7 +242,7 @@ tools/blood build showcase.main --opt 3 -o .work/showcase
 .work/showcase tension output/stills 96 960 540 6 still
 ```
 
-To reproduce the [splash comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Comparison.html), hold the camera, seed, material, sample count and time step limits fixed. Each command writes frames 1, 29, 57, 85 and 96. In order, the transfers are APIC, 98% FLIP and fully filtered FLIP. The 96 frames cover 200 ms of simulated time. Each run reports the minimum marker clearance from the sides and ceiling in cells and the largest number of marker centres outside the frame. These measurements include skipped frames.
+To reproduce the [splash comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Comparison.html), hold the camera, seed, material, sample count and time step limits fixed. Each command writes frames 1, 29, 57, 85 and 96. In order, the transfers are APIC, 98% FLIP and fully filtered FLIP. The 96 frames cover 200 ms of simulated time. Each run reports the minimum marker clearance from the sides and ceiling in cells and the largest number of marker centres outside the frame. These measurements include skipped frames.
 
 ```sh
 for scene in tension tension-flip tension-filtered
@@ -248,8 +265,8 @@ Both edits start with four seconds of silence. To add sound, pass a local WAV as
 
 | Edit | Default file under `output/showcase/` | Frames | Chapters | Description cues |
 | --- | --- | ---: | ---: | ---: |
-| `elevator` | `Deluge-v1.2.0-Elevator.mp4` | 672 | 2 | 7 |
-| `studies` | `Deluge-v1.2.0-Showreel.mp4` | 960 | 10 | 10 |
+| `elevator` | `Deluge-v1.2.1-Elevator.mp4` | 672 | 2 | 7 |
+| `studies` | `Deluge-v1.2.1-Showreel.mp4` | 960 | 10 | 10 |
 
 Set `OUTPUT` to change the destination. Blood streams the edit to FFmpeg. Set `KEEP_CACHE=1` to keep a second set of PNGs with the graphics baked in. Before installing the film, the encoder checks the frame sequence, decodes the visual descriptions and verifies the audio timing when present.
 
@@ -275,7 +292,7 @@ tools/blood build preview.main --opt 3 -o .work/preview-export
 .work/preview-export .work/preview
 ```
 
-Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
+Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
 
 ## Interactive terminal viewer
 

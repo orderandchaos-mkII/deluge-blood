@@ -1,5 +1,7 @@
 # Particle transfer and wave timing
 
+This study records the **v1.2.0** implementation and results. For v1.2.1, see [wave accuracy and still water](ACCURACY.md), including changes to pressure heights, marker spacing, filter storage and model coverage.
+
 Deluge 1.2.0 adds an optional FLIP velocity filter. It also changes the way midpoint advection and APIC sample sparse liquid near air. The two changes can be tested separately.
 
 [Compare the runs offline](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Comparison.html) · [Download the measurements](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.0/Deluge-v1.2.0-Measurements.zip) · [API](../API.md#filtered-flip) · [Reproduction](#reproduction)

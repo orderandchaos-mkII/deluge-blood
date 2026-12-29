@@ -1,0 +1,289 @@
+namespace deluge
+
+test "a regular lattice translates through every branch of the subcell pressure height" {
+    let g = Grid.new(4.0,4.0,8.0,1.0)
+    for heavy in [false,true] {
+        for offset in 1..16u64 {
+            let theta = offset.to_f32()/16.0
+            let top = 3.5+theta
+            let s = Solver.new(g,0,Options { gravity:1.0,ghost_surface:true,
+                relative_tolerance:1.0e-7,absolute_tolerance:1.0e-9,max_iterations:160 })
+            if heavy {
+                assert s.add_phase(Phase { density:500.0 }) == 0
+                assert s.add_phase(Phase { density:2000.0 }) == 1
+            }
+            for j in 0..8u64 {
+                for i in 0..8u64 {
+                    let x = (i.to_f32()-3.5)/2.0
+                    let y = (j.to_f32()+0.5)/2.0
+                    let z = top-0.25
+                    while z > 0.0 {
+                        if heavy { s.add_phased(x,y,z,0.0,0.0,0.0,1u8) }
+                        else { s.add(x,y,z,0.0,0.0,0.0) }
+                        z -= 0.5
+                    }
+                }
+            }
+            solve_grid(mut s,0.0625)
+            assert s.surface_pressure.heights.columns.len() == 16
+            let base = if heavy { 0.25f32 } else { 1.0f32 }
+            for row in s.surface_pressure.rows {
+                let i = row.cell.to_u64()
+                assert i/g.slab == 5 && row.w[2] == base/theta
+                assert std.f32.abs(s.pressure[i]*base*16.0-theta) < 0.00001
+                assert std.f32.abs(s.velocity[3*(i+g.slab)+2]) < 0.00001
+            }
+        }
+    }
+}
+
+priv fn wall_mode(mx: u64,my: u64,i: u64,j: u64) -> f64 {
+    let x = (i.to_f64()+0.5)*std.f64.PI/8.0
+    let y = (j.to_f64()+0.5)*std.f64.PI/12.0
+    std.f64.cos(x*mx.to_f64())*std.f64.cos(y*my.to_f64())
+}
+
+test "surface pressure on a rectangular patch reproduces the graph response up to the walls" {
+    let g = Grid.new(8.0,12.0,8.0,1.0)
+    let s = Solver.new(g,0,Options { ghost_surface:true })
+    s.surface_pressure.color = Vec.filled<f32>(g.size,0.0)
+    s.wet = 96
+    for mode in [[0u64,0],[1,0],[0,1],[1,2],[2,5],[7,11]] {
+        let mx = mode[0]
+        let my = mode[1]
+        let dx = std.f64.sin(std.f64.PI*mx.to_f64()/16.0)
+        let dy = std.f64.sin(std.f64.PI*my.to_f64()/24.0)
+        let lambda = (dx*dx+dy*dy)/2.0
+        // Predict the response from the public settings, independently
+        // of the polynomial and transfer dispatch in the solver.
+        for profile in 0..8u64 {
+            let fraction = [0.0f32,0.0,0.0,1.0,1.0,1.0,0.98,0.37][profile]
+            let fit = [0.0f32,0.0,0.0,0.0,0.5,1.0,0.0,0.35][profile]
+            let transfer = if profile == 0 { Transfer.Apic } else if profile == 1 { Transfer.Pic }
+                           else { Transfer.Flip { fraction } }
+            s.config.transfer = transfer
+            s.config.flip_filter = fit
+            for j in 0..12u64 {
+                for i in 0..8u64 {
+                    let cell = i+2+(j+2)*g.nx+5*g.slab
+                    let r = 95-(8*j+i)
+                    s.active[r] = cell.to_u32()
+                    s.stencil[2*r+1] = 6.0
+                    for k in [cell,cell-g.slab,cell-2*g.slab] { s.occupied[k] = 1u8 }
+                    let q = wall_mode(mx,my,i,j).to_f32()/16.0
+                    s.surface_pressure.color[cell] = 0.875+q
+                    s.surface_pressure.color[cell+g.slab] = 0.125+q
+                    s.surface_pressure.color[cell-g.slab] = 1.0
+                }
+            }
+            apply_surface_terms(mut s,0.01)
+            assert s.surface_pressure.heights.columns.len() == 96
+            let carry = fraction.to_f64()*(1.0-fit.to_f64())
+            let coefficient = 7.0/24.0+(if profile == 0 { 0.0f64 } else { 33.0f64/112.0 })
+            let gamma = 16.0+64.0*coefficient/7.0
+            let p = std.f64.pow(1.0-lambda,16.0)
+            let original = 0.125+0.875*p*(1.0+gamma*lambda)
+            let local = (1.0-lambda)*(1.0-lambda)+(2.0+8.0*coefficient)*lambda*p
+            let gain = (1.0-carry)*original+carry*local
+            for row in s.surface_pressure.rows {
+                let cell = row.cell.to_u64()
+                let wave = wall_mode(mx,my,cell%g.nx-2,(cell%g.slab)/g.nx-2)
+                let measured = 1.0/row.w[2].to_f64()
+                assert std.f64.abs(measured-(0.5+gain*wave/8.0)) < 0.000001
+            }
+        }
+    }
+}
+
+test "ambiguous corners retain local cuts and a pair of open sides contributes twice" {
+    let g = Grid.new(6.0,6.0,6.0,1.0)
+    let s = Solver.new(g,0,Options { ghost_surface:true })
+    let i = g.cell(0.0,3.0,3.0)
+    s.active[0] = i.to_u32()
+    s.wet = 1
+    s.surface_pressure.color = Vec.filled<f32>(g.size,0.0)
+    s.surface_pressure.color[i] = 0.875
+    std.slice.fill(mut s.solid,1u8)
+    for d in [1u64,g.slab] {
+        for q in [i,i-d,i-d-d] { s.solid[q] = 0u8; s.occupied[q] = 1u8 }
+        s.solid[i+d] = 0u8
+        s.surface_pressure.color[i+d] = 0.125
+        s.surface_pressure.color[i-d] = 1.0
+    }
+    for double in [false,true] {
+        if double {
+            s.occupied[i-1] = 0u8
+            s.surface_pressure.color[i-1] = 0.125
+        }
+        s.stencil[1] = 6.0
+        apply_surface_terms(mut s,0.01)
+        assert s.surface_pressure.rows.len() == 1
+        let row = s.surface_pressure.rows[0]
+        assert row.w[1] == 0.0 && row.w[2] == 2.0
+        if double {
+            assert s.surface_pressure.heights.columns.len() == 1
+            assert row.w[0] == 1.0f32/0.5625
+            assert row.total == 2.0*row.w[0]+2.0
+            assert s.stencil[1] == 6.0+(row.total-3.0)
+        } else {
+            assert s.surface_pressure.heights.columns.is_empty()
+            assert row.w[0] == 2.0 && row.total == 4.0 && s.stencil[1] == 8.0
+        }
+    }
+}
+
+test "the crossing flux cancels and both inward fluxes contribute half the height response" {
+    // Move a small volume between adjacent samples with the taper
+    // saturated. A marker interval of width h/2 straddles the crossing,
+    // and each of the next two intervals has width h.
+    let g = Grid.new(4.0,4.0,4.0,1.0)
+    let s = Solver.new(g,0,Options {})
+    let i = g.cell(0.0,2.0,2.0)
+    let c = Vec.filled<f32>(g.size,0.0)
+    let amount = 5.0f32/1024.0
+    for d in [1u64,g.nx,g.slab] {
+        for k in 0..3u64 {
+            c[i] = 0.875
+            c[i+d] = 0.125
+            c[i-d] = 1.0
+            // Positive, negative, positive keep the taper at unity.
+            let sign = if k == 1 { -1.0f32 } else { 1.0f32 }
+            let j = i-k*d
+            c[j] -= sign*amount
+            c[j+d] += sign*amount
+            let change = if k == 0 { 0.0f32 } else { sign*amount*0.5 }
+            assert column_height(c,s.solid,i,i-d,i+d) == 0.5+change
+        }
+        c[i] = 0.875
+        c[i+d] = 0.125
+        c[i-d] = 2.0
+        assert column_height(c,s.solid,i,i-d,i+d) == 0.625
+        c[i] = 0.625
+        c[i+d] = 0.0
+        assert column_height(c,s.solid,i,i-d,i+d) == 0.125
+    }
+}
+
+test "two cut rows with unequal taper preserve the sum on each side of a wall" {
+    let g = Grid.new(6.0,5.0,8.0,1.0)
+    let s = Solver.new(g,0,Options { ghost_surface:true })
+    s.surface_pressure.color = Vec.filled<f32>(g.size,0.0)
+    let profile = [0.75f32,0.875,0.96875,1.0625,1.125,1.25]
+    // Two separate terraces. Unequal tapers at the rising step
+    // expose an imbalance if only the receiving end scales a link.
+    for y in 0..5u64 {
+        for x in 0..6u64 {
+            let base = 2+x+(2+y)*g.nx
+            if y == 2 {
+                for z in 2..10u64 { s.solid[base+z*g.slab] = 1u8 }
+                continue
+            }
+            let height = if y < 2 { profile[x] } else { 2.0-profile[5-x] }
+            let layer = if height > 1.0 { 6u64 } else { 5u64 }
+            let top = base+layer*g.slab
+            for z in 2..layer {
+                s.occupied[base+z*g.slab] = 1u8
+                s.surface_pressure.color[base+z*g.slab] = 1.0
+            }
+            s.active[s.wet] = top.to_u32()
+            s.wet += 1
+            s.occupied[top] = 1u8
+            s.surface_pressure.color[top] = if height > 1.0 { height-0.5 } else { 1.0f32 }
+            s.surface_pressure.color[top+g.slab] = if height > 1.0 { 0.0f32 } else { height-0.5 }
+        }
+    }
+    for method in [Transfer.Apic,.Flip { fraction:1.0 }] {
+        s.config.transfer = method
+        for r in 0..s.wet { s.stencil[2*r+1] = 6.0 }
+        apply_surface_terms(mut s,0.01)
+        assert s.surface_pressure.heights.columns.len() == 24
+        let change = [0.0f64;2]
+        let motion = [0.0f64;2]
+        for row in s.surface_pressure.rows {
+            let i = row.cell.to_u64()
+            let x = i%g.nx-2
+            let y = (i%g.slab)/g.nx-2
+            let side = if y < 2 { 0u64 } else { 1u64 }
+            let start = if y < 2 { profile[x] } else { 2.0-profile[5-x] }
+            let actual = (i/g.slab-5).to_f64()+1.0/row.w[2].to_f64()
+            let delta = actual-start.to_f64()
+            change[side] += delta
+            motion[side] += std.f64.abs(delta)
+        }
+        for i in 0..2u64 {
+            assert motion[i] > 0.001
+            assert std.f64.abs(change[i]) < 0.000002
+        }
+    }
+}
+
+// Independent evaluation on absolute levels. The solver uses differences
+// to avoid cancellation between nearby heights on a large world grid.
+priv fn direct_height_polynomial(level: [f64;6],affine: bool,carry: f64) -> [f64;6] {
+    let v = level
+    let b = [0.0f64;6]
+    let local = [0.0f64;6]
+    for k in 0..16u64 {
+        if k == 2 { local = b }
+        let next = v
+        for i in 0..6u64 {
+            b[i] += v[i]
+            if i > 0 { next[i] += (v[i-1]-v[i])/8.0 }
+            if i < 5 { next[i] += (v[i+1]-v[i])/8.0 }
+        }
+        v = next
+    }
+    let loss = 7.0/24.0+(if affine { 0.0f64 } else { 33.0f64/112.0 })
+    for i in 0..6u64 {
+        b[i] -= (16.0+64.0*loss/7.0)*v[i]
+        local[i] -= (2.0+8.0*loss)*v[i]
+        b[i] = (1.0-carry)*b[i]+carry*(8.0/7.0)*local[i]
+    }
+    b
+}
+
+test "pairwise smoothing matches the absolute height polynomial at all 729 taper patterns" {
+    let g = Grid.new(6.0,4.0,8.0,1.0)
+    let level = [0.6875f64,0.875,0.9375,1.125,1.25,1.3125]
+    let h = HeightWorkspace {}
+    for i in 0..6u64 {
+        let left = if i == 0 { i } else { i-1 }
+        let right = if i == 5 { i } else { i+1 }
+        let k = if i < 3 { 5u64 } else { 6u64 }
+        let cell = (i+2+2*g.nx+k*g.slab).to_u32()
+        h.adjacent.push([left.to_u32(),right.to_u32(),i.to_u32(),i.to_u32()])
+        h.columns.push(HeightColumn { cell,row:i.to_u32(),normal:2,step:g.slab,height:0.0,taper:0.0,air_diagonal:1.0 })
+        h.delta.push(0.0)
+        h.next.push(0.0)
+    }
+    for mode in 0..5u64 {
+        let affine = mode == 0
+        let carry = [0.0f32,0.0,0.5,0.98,1.0][mode]
+        let b = direct_height_polynomial(level,affine,carry.to_f64())
+        for code in 0..729u64 {
+            let number = code
+            let weight = [0.0f64;6]
+            for i in 0..6u64 {
+                weight[i] = [0.0f64,0.25,1.0][number%3]
+                number /= 3
+                let left = h.adjacent[i][0].to_u64()
+                let right = h.adjacent[i][1].to_u64()
+                h.columns[i].taper = weight[i].to_f32()
+                h.columns[i].height = (level[i]-(if i < 3 { 0.0f64 } else { 1.0f64 })).to_f32()
+                h.columns[i].correction = 0.0
+                h.delta[i] = ((level[left]+level[right]-2.0*level[i])/8.0).to_f32()
+            }
+            filter_heights(mut h,affine,carry,g)
+            let expected = level
+            for i in 1..6u64 {
+                let flux = 7.0/64.0*std.num.min(weight[i-1],weight[i])*(b[i]-b[i-1])
+                expected[i-1] += flux
+                expected[i] -= flux
+            }
+            for i in 0..6u64 {
+                let measured = h.columns[i].height.to_f64()+(if i < 3 { 0.0f64 } else { 1.0f64 })
+                assert std.f64.abs(measured-expected[i]) < 0.000001
+            }
+        }
+    }
+}

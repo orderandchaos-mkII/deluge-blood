@@ -1,0 +1,65 @@
+// Still-water control for "waves transfer". Use the same channel, time
+// window and placement. With no initial energy, measure speeds in m/s.
+namespace waves
+
+priv fn channel_method(method: str,at: u64) -> WaveSettings fails { std.Malformed } {
+    if method != "apic" && method != "filtered" && method != "flip" { fail std.Malformed { at } }
+    if method == "filtered" { WaveSettings { fraction:1.0,filter:1.0 } } else { WaveSettings {} }
+}
+
+priv fn balance_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() != 4 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[1])?
+    let seed = std.num.parse_u64(args[2])?
+    let method = args[3]
+    if n < 16 || n > 64 || n%16 != 0 { fail std.Malformed { at:1 } }
+    let settings = channel_method(method,3)?
+    let h = L/n.to_f32()
+    let width = n/8
+    let g = deluge.Grid.new(width.to_f32()*h,L,L,h)
+    let opt = channel_options(9.81,0.0,seed,method != "apic",settings)
+    let n0 = n*n*4*width
+    let s = deluge.Solver.new(g,n0,opt)
+    s.seed { _,_,z => if z < L*0.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    assert s.particles.len() == n0 && s.speed() == 0.0
+    let period = 2.0*std.f64.PI/frequency(9.81,0.0).to_f64()
+    let peak = 0.0f32
+    let side = 0.0f32
+    let maxrms = 0.0f64
+    let rms = 0.0f64
+    let mean = 0.0f64
+    let first = 0.0f32
+    let when = 0u64
+    let head_square = 0.0f64
+    let head_max = 0.0f64
+    while s.time < period {
+        let dt = channel_step(s,period,settings.intervals)
+        s.step(dt)
+        assert s.particles.len() == n0 && s.tick < 10000
+        let speed = s.speed()
+        if s.tick == 1 {
+            first = speed
+            // Hydrostatic pressure head at the initial top row is h/2.
+            for j in 2..2+n {
+                for i in 2..2+width {
+                    let cell = i+j*g.nx+(1+n/2)*g.slab
+                    let error = (s.pressure[cell]/(9.81*dt)-0.5).to_f64()
+                    head_square += error*error
+                    head_max = std.num.max(head_max,std.f64.abs(error))
+                }
+            }
+        }
+        let v = motion(s)
+        rms = std.f64.sqrt(v.square/n0.to_f64())
+        assert std.f64.is_finite(rms) && std.f32.is_finite(speed)
+        if speed > peak { peak = speed; when = s.tick }
+        side = std.num.max(side,v.transverse)
+        maxrms = std.num.max(maxrms,rms)
+        mean += rms
+    }
+    mean /= s.tick.to_f64()
+    let head = std.f64.sqrt(head_square/(n*width).to_f64())
+    assert std.f64.is_finite(head)
+    std.sys.Stdio.write_out("transfer,cells,seed,markers,steps,head_rms_cells,head_max_cells,first_speed,peak_speed,peak_step,peak_sideways,peak_rms,mean_rms,last_rms\n")?
+    std.sys.Stdio.write_out("$method,$n,$seed,$n0,${s.tick},$head,$head_max,$first,$peak,$when,$side,$maxrms,$mean,$rms\n")?
+}

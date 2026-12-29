@@ -2,11 +2,13 @@ namespace deluge
 
 // Four source slots can be empty or belong to any of three separated
 // parcels. Coincident markers must receive the mean of their own parcel,
-// including at a worker split. Replay each edge on one reused workspace.
+// including at a worker split. Each edge reuses the workspace
+// across two configurations, including switches between fit schedules.
 @derive(Copy, Eq, Hash)
 priv struct FilterState {
     slot: [u8;4] = [0;4]
     split: bool = false
+    rolling: bool = false
     valid: bool = true
 }
 
@@ -14,6 +16,7 @@ priv struct FilterState {
 priv enum FilterAction {
     Place { index:u64, parcel:u8 }
     Switch
+    Roll
 }
 
 @derive(Copy)
@@ -47,7 +50,7 @@ priv fn filter_matches(mut w: FilterWorkspace,s: FilterState) -> bool {
     }
     if offset != n || w.starts[g.nz] != n { return false }
     for b in 0..bands {
-        fit_band(mut w.bands[b],g,p.view_of(),w.order,w.starts,[],[],[],b*n/bands,(b+1)*n/bands)
+        fit_band(mut w.bands[b],g,p.view_of(),w.order,w.starts,[],[],[],b*n/bands,(b+1)*n/bands,s.rolling)
     }
     commit_filter(mut p,w,bands,1.0)
     let i = 0u64
@@ -64,6 +67,7 @@ impl verify.Model<FilterState, FilterAction> for FilterModel {
     fn init(_m: FilterModel, mut out: Vec<FilterState>) { out.push(FilterState {}) }
     fn actions(_m: FilterModel, s: FilterState, mut out: Vec<FilterAction>) {
         out.push(.Switch)
+        out.push(.Roll)
         for index in 0..4u64 {
             for parcel in 0..4u8 {
                 if parcel != s.slot[index] { out.push(.Place { index,parcel }) }
@@ -74,6 +78,7 @@ impl verify.Model<FilterState, FilterAction> for FilterModel {
         let t = s
         match a {
             .Switch => { t.split = !s.split },
+            .Roll => { t.rolling = !s.rolling },
             .Place { index,parcel } => { t.slot[index] = parcel },
         }
         let work = FilterWorkspace {}
@@ -90,6 +95,6 @@ impl verify.Model<FilterState, FilterAction> for FilterModel {
 test "verify model: FLIP filter fits survive marker moves, removal, insertion and partition changes" {
     let spec = verify.spec<FilterModel, FilterState, FilterAction>(FilterModel {})
     let space = spec.explore(verify.ExploreOptions { name:"flip_bands" })
-    assert space.is_exhausted() && space.states_len() == 2*4*4*4*4
-    assert space.generated_edges() == 512*13
+    assert space.is_exhausted() && space.states_len() == 2*2*4*4*4*4
+    assert space.generated_edges() == 1024*14
 }

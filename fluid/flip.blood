@@ -6,7 +6,8 @@ namespace deluge
 
 // Weighted moments for a single corner. Centre the normal equations and
 // solve in f64 so even thin layers can retain tangential velocity gradients.
-// The last three rows double as coefficients after the solve.
+// Each row holds one moment for all three velocity components. After
+// the solve the same rows store the intercept and three slopes.
 priv struct VelocityFit {
     mass: f64 = 0.0
     x: f64 = 0.0
@@ -18,7 +19,7 @@ priv struct VelocityFit {
     yy: f64 = 0.0
     yz: f64 = 0.0
     zz: f64 = 0.0
-    row: [[f64;4];3] = [[0.0;4];3]
+    row: [[f64;3];4] = [[0.0;3];4]
 }
 
 @inline(always)
@@ -37,10 +38,10 @@ priv fn fit_sample(mut f: VelocityFit,m: f64,x: f64,y: f64,z: f64,v: [f64;3]) {
     f.yz += dy*z
     f.zz += dz*z
     for c in 0..3u64 {
-        f.row[c][0] += m*v[c]
-        f.row[c][1] += dx*v[c]
-        f.row[c][2] += dy*v[c]
-        f.row[c][3] += dz*v[c]
+        f.row[0][c] += m*v[c]
+        f.row[1][c] += dx*v[c]
+        f.row[2][c] += dy*v[c]
+        f.row[3][c] += dz*v[c]
     }
 }
 
@@ -68,19 +69,24 @@ priv fn fit_solve(mut f: VelocityFit) {
     let h = xx*yy-xy*xy
     let scale = 1.0/(xx*a+xy*b+xz*c)
     for j in 0..3u64 {
-        let mean = f.row[j][0]*inv
-        let rx = f.row[j][1]*inv-mean*x
-        let ry = f.row[j][2]*inv-mean*y
-        let rz = f.row[j][3]*inv-mean*z
+        let mean = f.row[0][j]*inv
+        let rx = f.row[1][j]*inv-mean*x
+        let ry = f.row[2][j]*inv-mean*y
+        let rz = f.row[3][j]*inv-mean*z
         let u = (a*rx+b*ry+c*rz)*scale
         let v = (b*rx+d*ry+e*rz)*scale
         let w = (c*rx+e*ry+h*rz)*scale
-        f.row[j] = [mean-(u*x+v*y+w*z),u,v,w]
+        f.row[0][j] = mean-(u*x+v*y+w*z)
+        f.row[1][j] = u
+        f.row[2][j] = v
+        f.row[3][j] = w
     }
 }
 
 priv struct FilterBand {
+    previous: Vec<VelocityFit> = []
     plane: Vec<VelocityFit> = []
+    next: Vec<VelocityFit> = []
     delta: Vec<[f32;3]> = []
 }
 
@@ -126,56 +132,102 @@ priv fn fit_velocity(p: Particle.SoA.View,i: u64) -> [f64;3] {
     [p.vx[i].to_f64(),p.vy[i].to_f64(),p.vz[i].to_f64()]
 }
 
-// Each band owns a contiguous range of the sorted markers. Read the full
-// support of every corner even at a band boundary. All workers accumulate
-// in the same order and finish before any velocity column is modified.
+@inline(always)
+priv fn fit_apply(f: VelocityFit,weight: f64,x: f64,y: f64,z: f64,v: [f64;3],mut delta: [f64;3]) {
+    for c in 0..3u64 {
+        let fitted = f.row[0][c]+f.row[1][c]*x+f.row[2][c]*y+f.row[3][c]*z
+        delta[c] += weight*(fitted-v[c])
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn gather_plane(f: [VelocityFit],nx: u64,cell: u64,x: f64,y: f64,z: f64,v: [f64;3]) -> [f32;3] {
+    let d = [0.0f64;3]
+    // Offsets are differences of padded f32 coordinates and integer
+    // planes, promoted to f64. Opposite hat weights are exactly x and y.
+    let w = 1.0-std.f64.abs(z)
+    fit_apply(f[cell],w*(1.0-y)*(1.0-x),x,y,z,v,mut d)
+    fit_apply(f[cell+1],w*(1.0-y)*x,x-1.0,y,z,v,mut d)
+    fit_apply(f[cell+nx],w*y*(1.0-x),x,y-1.0,z,v,mut d)
+    fit_apply(f[cell+nx+1],w*y*x,x-1.0,y-1.0,z,v,mut d)
+    [d[0].to_f32(),d[1].to_f32(),d[2].to_f32()]
+}
+
+// A rolling fit uses two extra xy planes per band. Each VelocityFit holds
+// 22 doubles. Charge the extra 352 bytes per corner only when they cost
+// at most eight bytes per local marker. Sparse jobs retain the single plane.
+@inline
+priv fn roll_filter(n: u64,slab: u64) -> bool { n/44 >= slab }
+
+@inline(always)
+@overflow(wrap)
+priv fn scatter_plane(mut f: [VelocityFit],nx: u64,cell: u64,x: f64,y: f64,z: f64,v: [f64;3],m: f64) {
+    fit_sample(mut f[cell],m*(1.0-y)*(1.0-x),x,y,z,v)
+    fit_sample(mut f[cell+1],m*(1.0-y)*x,x-1.0,y,z,v)
+    fit_sample(mut f[cell+nx],m*y*(1.0-x),x,y-1.0,z,v)
+    fit_sample(mut f[cell+nx+1],m*y*x,x-1.0,y-1.0,z,v)
+}
+
+// Each band owns a contiguous range of the sorted markers. Both schedules
+// process every corner's complete support in the same order. Do not change
+// any marker's velocity until the last reader finishes.
 @overflow(wrap)
 priv fn fit_band(mut band: FilterBand,g: Grid,p: Particle.SoA.View,order: [u32],starts: [u64],
-                 weights: [f32],phases: [Phase],tags: [u8],lo: u64,hi: u64) {
+                 weights: [f32],phases: [Phase],tags: [u8],lo: u64,hi: u64,rolling: bool) {
     if hi <= lo { return }
     if band.plane.len() != g.slab { band.plane = Vec.filled<VelocityFit>(g.slab,VelocityFit {}) }
     if band.delta.len() < hi-lo { band.delta = Vec.filled<[f32;3]>(hi-lo,[0.0;3]) }
-    else { std.slice.fill(mut band.delta[..hi-lo],[0.0;3]) }
+    if rolling {
+        if band.previous.len() != g.slab {
+            band.previous = Vec.filled<VelocityFit>(g.slab,VelocityFit {})
+            band.next = Vec.filled<VelocityFit>(g.slab,VelocityFit {})
+        }
+        std.slice.fill(mut band.plane,VelocityFit {})
+    } else {
+        std.slice.fill(mut band.delta[..hi-lo],[0.0;3])
+    }
     let inv = 1.0/g.h
     let first = (p.z[order[lo].to_u64()]*inv+2.0).to_u64()
     let last = (p.z[order[hi-1].to_u64()]*inv+2.0).to_u64()+1
     for k in first..=last {
         let start = starts[k-1]
         let stop = starts[k+1]
+        // A gap in both layers leaves no pending contributions. A
+        // later layer starts on an empty plane and gathers no predecessor.
         if start == stop { continue }
-        std.slice.fill(mut band.plane,VelocityFit {})
-        for index in order[start..stop] {
+        if rolling { std.slice.fill(mut band.next,VelocityFit {}) }
+        else { std.slice.fill(mut band.plane,VelocityFit {}) }
+        // A rolling pass has already scattered the lower layer, except
+        // at the start of a band where the preceding layer is a halo.
+        let begin = if rolling && k != first { starts[k] } else { start }
+        for index in order[begin..stop] {
             let i = index.to_u64()
             let (cell,x,y,z) = fit_stencil(g,p,i,k,inv)
-            let u = fit_velocity(p,i)
+            let v = fit_velocity(p,i)
             let volume = if weights.is_empty() { 1.0f32 } else { weights[i] }
             let rho = if phases.len() > 1 { relative_density(phases,tags,i) } else { 1.0f32 }
-            let m = volume.to_f64()*rho.to_f64()*(1.0-std.f64.abs(z))
-            fit_sample(mut band.plane[cell],m*(1.0-y)*(1.0-x),x,y,z,u)
-            fit_sample(mut band.plane[cell+1],m*(1.0-y)*x,x-1.0,y,z,u)
-            fit_sample(mut band.plane[cell+g.nx],m*y*(1.0-x),x,y-1.0,z,u)
-            fit_sample(mut band.plane[cell+g.nx+1],m*y*x,x-1.0,y-1.0,z,u)
+            let m = volume.to_f64()*rho.to_f64()
+            scatter_plane(mut band.plane,g.nx,cell,x,y,z,v,m*(1.0-std.f64.abs(z)))
+            if rolling && z >= 0.0 && k < last {
+                scatter_plane(mut band.next,g.nx,cell,x,y,z-1.0,v,m*z)
+            }
         }
         for i in 0..g.slab { fit_solve(mut band.plane[i]) }
-        for r in std.num.max(start,lo)..std.num.min(stop,hi) {
+        // A rolling pass finishes a marker only after both planes have
+        // been solved. Round each half separately as in the sparse pass.
+        let end = if rolling { starts[k] } else { stop }
+        for r in std.num.max(start,lo)..std.num.min(end,hi) {
             let i = order[r].to_u64()
             let (cell,x,y,z) = fit_stencil(g,p,i,k,inv)
             let v = fit_velocity(p,i)
-            let correction = [0.0f64;3]
-            for b in 0..2u64 {
-                let dy = y-b.to_f64()
-                let w = (1.0-std.f64.abs(z))*(1.0-std.f64.abs(dy))
-                for a in 0..2u64 {
-                    let dx = x-a.to_f64()
-                    let weight = w*(1.0-std.f64.abs(dx))
-                    let q = cell+g.nx*b+a
-                    for c in 0..3u64 {
-                        let row = band.plane[q].row[c]
-                        correction[c] += weight*(row[0]+row[1]*dx+row[2]*dy+row[3]*z-v[c])
-                    }
-                }
-            }
-            for c in 0..3u64 { band.delta[r-lo][c] += correction[c].to_f32() }
+            let low = if rolling { gather_plane(band.previous,g.nx,cell,x,y,z+1.0,v) } else { band.delta[r-lo] }
+            let high = gather_plane(band.plane,g.nx,cell,x,y,z,v)
+            band.delta[r-lo] = [low[0]+high[0],low[1]+high[1],low[2]+high[2]]
+        }
+        if rolling {
+            std.mem.swap(mut band.plane,mut band.previous)
+            std.mem.swap(mut band.plane,mut band.next)
         }
     }
 }
@@ -196,9 +248,10 @@ priv fn commit_filter(mut p: Particle.SoA,w: FilterWorkspace,count: u64,strength
 }
 
 priv fn filter_flip(mut s: Solver) {
+    let n = s.particles.len()
     prepare_filter(mut s.filter,s.particles.z,s.grid,1)
     fit_band(mut s.filter.bands[0],s.grid,s.particles.view_of(),s.filter.order,s.filter.starts,
-             s.particle_weights,s.phases,s.particle_phase,0,s.particles.len())
+             s.particle_weights,s.phases,s.particle_phase,0,n,roll_filter(n,s.grid.slab))
     commit_filter(mut s.particles,s.filter,1,s.config.flip_filter)
 }
 
@@ -214,8 +267,9 @@ priv fn filter_flip_parallel(mut s: Solver) needs { std.tasks.Tasks } {
     let weights = s.particle_weights.view_of()
     let tags = s.particle_phase.view_of()
     let phases = s.phases.view_of()
+    let rolling = roll_filter(n/count,g.slab)
     std.tasks.par_for_chunks_mut(mut s.filter.bands[..count],1) { b,mut band =>
-        fit_band(mut band[0],g,p,order,starts,weights,phases,tags,b*n/count,(b+1)*n/count)
+        fit_band(mut band[0],g,p,order,starts,weights,phases,tags,b*n/count,(b+1)*n/count,rolling)
     }
     commit_filter(mut s.particles,s.filter,count,s.config.flip_filter)
 }

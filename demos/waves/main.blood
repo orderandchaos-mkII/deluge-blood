@@ -76,6 +76,26 @@ priv fn mode_name(kind: u64) -> str {
     if kind == 0 { "gravity" } else if kind == 1 { "capillary" } else { "combined" }
 }
 
+// The resting control and the wave use the same pressure
+// solve, placement and time-step ceiling. A zero seed selects the lattice.
+priv fn channel_options(gravity: f32,tension: f32,seed: u64,flip: bool,settings: WaveSettings) -> deluge.Options {
+    let opt = deluge.Options {
+        transfer:.Apic,advection:.Midpoint,gravity,surface_tension:tension,
+        preconditioner:.Multigrid,ghost_surface:true,relative_tolerance:1.0e-5,
+        absolute_tolerance:1.0e-9,max_iterations:160
+    }
+    if flip {
+        opt.transfer = .Flip { fraction:settings.fraction }
+        opt.flip_filter = settings.filter
+    }
+    if seed != 0 { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    opt
+}
+
+priv fn channel_step(s: deluge.Solver,period: f64,intervals: u64) -> f32 {
+    std.num.min((period/intervals.to_f64()).to_f32(),0.5*s.step_bound(s.speed(),0.75))
+}
+
 priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let h = L/n.to_f32()
     let k = std.f32.PI/L
@@ -95,17 +115,8 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
     if report is .Sustained { layout: selection, .. } { layout = selection }
     let flip = layout is .Flip || layout is .FlipJitter
     let jitter = layout is .Jitter || layout is .FlipJitter
-    let opt = deluge.Options {
-        transfer:.Apic,advection:.Midpoint,gravity,surface_tension:tension,
-        preconditioner:.Multigrid,ghost_surface:true,relative_tolerance:1.0e-5,
-        absolute_tolerance:1.0e-9,max_iterations:160
-    }
-    if flip {
-        opt.transfer = .Flip { fraction:settings.fraction }
-        opt.flip_filter = settings.filter
-    }
     let seed = if jitter { settings.seed } else { 0u64 }
-    if jitter { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    let opt = channel_options(gravity,tension,seed,flip,settings)
     let s = deluge.Solver.new(g,n*n*4*width,opt)
     // Start at the equilibrium crossing. The potential is proportional
     // to cos(ky) cosh(kz), with zero normal flow through all five walls.
@@ -132,7 +143,7 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
     let signal = WaveSignal {}
     let drift = TransferWindow {}
     while s.time < period*duration && r.crossings < 3 {
-        let dt = std.num.min((period/intervals.to_f64()).to_f32(),0.5*s.step_bound(s.speed(),0.75))
+        let dt = channel_step(s,period,intervals)
         s.step(dt)
         assert s.particles.len() == n0 && s.tick < 100000
         let value = (harmonic(s)-start)/amplitude.to_f64()
@@ -221,6 +232,9 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
     let args = std.os.args()
+    if !args.is_empty() && args[0] == "reference" { reference_run(args)?; return }
+    if !args.is_empty() && args[0] == "modes" { modes_run(args)?; return }
+    if !args.is_empty() && args[0] == "balance" { balance_run(args)?; return }
     if !args.is_empty() && args[0] == "transfer" { transfer_run(args)?; return }
     if !args.is_empty() && args[0] == "controls" {
         if args.len() != 1 { fail std.Malformed { at:1 } }

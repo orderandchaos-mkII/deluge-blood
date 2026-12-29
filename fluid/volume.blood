@@ -1,6 +1,6 @@
 // Marker volume control for the subcell free surface. A small MAC
 // divergence alone does not keep an advected marker distribution uniform.
-// See docs/STABILITY.md for the measured effects and limits.
+// See docs/STABILITY.md and docs/ACCURACY.md for the measured limits.
 namespace deluge
 
 // A full cell can briefly lack a marker centre when the distribution
@@ -43,12 +43,21 @@ priv fn supported_density(s: Solver,i: u64) -> f32 {
 @inline
 @overflow(wrap)
 priv fn volume_defect(c: [f32],solid: [u8],wet: [u8],g: Grid,i: u64) -> f32 {
-    if c[i] < 1.0 {
-        for j in [i-1,i+1,i-g.nx,i+g.nx,i-g.slab,i+g.slab] {
-            if solid[j] == 0 && wet[j] == 0 && c[j] < 0.25 { return 0.0 }
-        }
+    let residual = c[i]-1.0
+    if residual == 0.0 || residual >= 0.125 { return residual }
+    let support = 1.0f32
+    for j in [i-1,i+1,i-g.nx,i+g.nx,i-g.slab,i+g.slab] {
+        if solid[j] != 0 { continue }
+        if wet[j] == 0 && c[j] < 0.25 && residual < 0.0 { return 0.0 }
+        support = std.num.min(support,c[j])
     }
-    c[i]-1.0
+    // A small error beside the surface can be a change of the cut.
+    // Fade its correction below one nominal marker of volume. Recover
+    // the full correction as the weakest open neighbour goes from a
+    // half-volume crossing to the threshold for a supported interior.
+    let size = std.num.min(1.0f32,8.0*std.f32.abs(residual))
+    let fraction = cap(4.0*(support-0.5),0.0,1.0)
+    residual*(size+fraction*(1.0-size))
 }
 
 // Scale the local correction by dt*sqrt(a/h). Estimate a from pressure

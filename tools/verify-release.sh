@@ -45,25 +45,97 @@ awk -F, 'NR==1 && $24=="harmonic_amplitude" && $25=="phase_cycles" { header=1 }
     END { exit !(NR==2 && header && data) }' "$stage/transfer.csv"
 "$stage/waves" transfer 16 1 0 0 0 > "$stage/pic.csv"
 awk -F, 'NR==2 && $1=="PIC" && $19==0 && $20==0 { ok=1 } END { exit !(NR==2 && ok) }' "$stage/pic.csv"
-reject_transfer() {
+"$stage/waves" reference 12 4 192 0.02 > "$stage/reference.csv"
+awk -F, 'NR==1 && $8=="phase_cycles" && $10=="energy_ratio" { header=1 }
+    NR>1 && NF==10 && $1==12 && $2==192 && $3==0.02 && $4==NR-1 &&
+    $7>0.999 && $7<1.001 && $9>-1e-12 && $9<1e-12 && $10>0.9999999 && $10<1.0000001 { good++ }
+    END { exit !(NR==5 && header && good==4 && $8 > -0.0014 && $8 < -0.0013) }' "$stage/reference.csv"
+for method in apic filtered; do
+    "$stage/waves" balance 32 93871 "$method" > "$stage/balance.csv"
+    awk -F, -v kind="$method" 'NR==1 && $6=="head_rms_cells" && $9=="peak_speed" && $12=="peak_rms" { header=1 }
+        NR==2 && NF==14 && $1==kind && $2==32 && $3==93871 && $4==16384 && $5>=192 && $5<=193 &&
+        $6>0 && $6<0.011 && $7<$6*5 && $8>0 && $9>=$8 && $9<0.0026 &&
+        $10>0 && $10<=$5 && $12>0 && $12<0.0002 && $13>0 && $13<=$12 && $14<=$12 { data=1 }
+        END { exit !(NR==2 && header && data) }' "$stage/balance.csv"
+done
+# Keep the phase gain without accepting a vanishing wave. Compare each
+# Fourier window to the independent nonlinear solution at the same A/L.
+"$stage/waves" reference 16 8 384 0.02 > "$stage/target.csv"
+# In the 48-cell case the first height filter passed both error limits
+# yet produced fast markers in window five. Check the local speeds too.
+for method in apic filtered blend; do
+    cells=32
+    case "$method" in
+        apic) fraction=apic; fit=0 ;;
+        filtered) fraction=1; fit=1 ;;
+        blend) cells=48; fraction=0.98; fit=0 ;;
+    esac
+    "$stage/waves" transfer "$cells" 8 93871 "$fraction" "$fit" > "$stage/phase.csv"
+    awk -F, -v method="$method" -v cells="$cells" -v fraction="$fraction" -v fit="$fit" '
+        function number(v) { return v ~ /^-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ }
+        FNR==1 {
+            if (FNR==NR && (NF!=10 || $7!="harmonic_amplitude" || $8!="phase_cycles")) bad++
+            if (FNR!=NR && (NF!=25 || $14!="max_fast_count" || $24!="harmonic_amplitude" || $25!="phase_cycles")) bad++
+            next
+        }
+        FNR==NR {
+            if (NF==10 && $4==FNR-1 && number($7) && $7>0.99 && $7<1.01 &&
+                number($8) && $8<0 && $8>-0.005) { a[FNR]=$7; p[FNR]=$8 }
+            next
+        }
+        {
+            limit=(method=="blend" ? 2.0 : 1.5)
+            if (!(FNR in a) || NF!=25 || !number($2) || $2!=0.72 || $3!=93871 || $4!=cells/8 || $5!=192 || $6!=cells ||
+                $7!="gravity" || $8!=0.02 || $9!=FNR-1 || !number($13) || $13<0.9 || $13>=limit ||
+                $14!~/^0$/ || !number($19) || !number($20) || $20!=fit ||
+                !number($24) || !number($25) || $24-a[FNR]<=-0.05 || $24-a[FNR]>=0.05 ||
+                $25-p[FNR]<=-0.01 || $25-p[FNR]>=0.01 ||
+                (method=="apic" ? ($1!="APIC" || $19!=0) : ($1!="FLIP" || $19!=fraction))) {
+                print method, "wave regression at window", FNR-1, "amplitude", $24, "phase", $25, "peak", $13
+                bad++
+            }
+        }
+        END { exit !(NR==18 && FNR==9 && !bad) }' "$stage/target.csv" "$stage/phase.csv"
+done
+"$stage/waves" balance 32 0 apic > "$stage/level.csv"
+awk -F, 'NR==2 && $3==0 && $7<0.00001 && $9<0.000001 { data=1 }
+    END { exit !(NR==2 && data) }' "$stage/level.csv"
+"$stage/waves" modes 16 2 0 flip > "$stage/modes.csv"
+awk -F, 'NR==1 && $11=="period_ratio" && $14=="max_speed_ratio" { header=1 }
+    NR>1 && NF==14 && $1=="flip" && $2==16 && $3==2 && $4==0 && $7==16384 &&
+    $8>=384 && $8<=385 && $10==3 && $11>0.95 && $11<1.12 && $12>0.7 && $12<1.2 && $14>0.8 && $14<1.5 { good++ }
+    NR==4 && $5==2 && $6==1 { ratio=$11 }
+    END { exit !(NR==5 && header && good==4 && $5==1 && $6==2 && $11-ratio<0.0001 && $11-ratio>-0.0001) }' "$stage/modes.csv"
+reject_wave() {
     field=$1
     shift
-    if "$stage/waves" transfer "$@" > "$stage/invalid" 2>&1; then
-        echo "Unexpectedly accepted transfer $*" >&2
+    if "$stage/waves" "$@" > "$stage/invalid" 2>&1; then
+        echo "Unexpectedly accepted $*" >&2
         exit 1
     fi
     grep -Fq "blood failure: { at: $field }" "$stage/invalid" || { cat "$stage/invalid" >&2; exit 1; }
 }
-reject_transfer 1 24 1 0 1 1
-reject_transfer 2 16 17 0 1 1 192 0.02 capillary
-reject_transfer 4 16 1 0 -0.5 0
-reject_transfer 5 16 1 0 apic 1
-reject_transfer 5 16 1 0 0 1
-reject_transfer 5 16 1 0 1 1.1
-reject_transfer 5 16 1 0 1 nan
-reject_transfer 6 16 1 0 1 0 22
-reject_transfer 7 16 1 0 1 1 96 0.2
-reject_transfer 8 16 1 0 1 1 96 0.02 mixed
+reject_wave 1 transfer 24 1 0 1 1
+reject_wave 2 transfer 16 17 0 1 1 192 0.02 capillary
+reject_wave 4 transfer 16 1 0 -0.5 0
+reject_wave 5 transfer 16 1 0 apic 1
+reject_wave 5 transfer 16 1 0 0 1
+reject_wave 5 transfer 16 1 0 1 1.1
+reject_wave 5 transfer 16 1 0 1 nan
+reject_wave 6 transfer 16 1 0 1 0 22
+reject_wave 7 transfer 16 1 0 1 1 96 0.2
+reject_wave 8 transfer 16 1 0 1 1 96 0.02 mixed
+reject_wave 1 balance 24 1 apic
+reject_wave 3 balance 32 1 unknown
+reject_wave 1 modes 24 1 0 apic
+reject_wave 2 modes 16 4 0 apic
+reject_wave 4 modes 32 1 0 unknown
+reject_wave 1 reference 7 1 192 0.01
+reject_wave 1 reference 33 1 192 0.01
+reject_wave 2 reference 12 101 192 0.01
+reject_wave 3 reference 12 1 95 0.01
+reject_wave 4 reference 12 1 192 0.04
+reject_wave 4 reference 12 1 192 nan
 tools/blood --frozen build dam.main --opt 3 -o "$stage/dam"
 if [ "${FULL_DAM:-0}" = 1 ]; then "$stage/dam" verify full; else "$stage/dam" verify; fi
 if [ "${FULL_SPAN:-0}" = 1 ]; then "$stage/dam" span; else "$stage/dam" span 12; fi
@@ -103,6 +175,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
     test -s docs/FREE_SURFACE.md && test -s docs/gravity.svg || exit 1
     test -s docs/STABILITY.md && test -s docs/stability.svg || exit 1
     test -s docs/TRANSFER.md && test -s docs/transfer.svg || exit 1
+    test -s docs/ACCURACY.md && test -s docs/accuracy.svg || exit 1
     cp package.lock ../pinned
     tools/blood pkg fetch
     tools/blood check

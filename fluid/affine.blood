@@ -1,7 +1,8 @@
 // Affine particle-to-grid and grid-to-particle transfer, following Jiang
 // et al. (2015), using the trilinear basis of each of the three MAC lattices.
-// A support-adaptive APIC/PIC blend inspired by Yao & Zhao (2026) attenuates
-// affine gradients in depleted cells to prevent thin-sheet/droplet noise.
+// Deluge adapts the support switch from the compressible method of Yao
+// and Zhao (2026). Only the affine contribution is scaled here. The
+// local count saturates at four markers, independent of marker volume.
 namespace deluge
 
 @inline(always)

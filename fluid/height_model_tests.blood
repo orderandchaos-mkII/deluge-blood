@@ -1,0 +1,145 @@
+namespace deluge
+
+// Two neighbouring surface columns in every orientation. Switch one
+// profile or direction at a time, reusing the solver across each edge.
+// Profiles: wall, low, low with a solid or liquid roof, two raised cuts,
+// a shallow low cut and a mid-height cut. Only the top rows are assembled.
+@derive(Copy, Eq, Hash)
+priv struct Terrace {
+    profile: [u8;2] = [0;2]
+    face: u64 = 0
+    turn: u64 = 0
+    valid: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum TerraceAction {
+    Replace { side:u64, profile:u8 }
+    Rotate
+    Turn
+}
+
+@derive(Copy)
+priv struct TerraceModel {}
+
+@overflow(wrap)
+priv fn check_terrace(mut s: Solver,state: Terrace) -> bool {
+    let g = s.grid
+    let strides = [1u64,g.nx,g.slab]
+    let axis = state.face/2
+    let cross = (axis+1+state.turn/2)%3
+    let d = if state.face%2 == 0 { strides[axis] } else { 0u64-strides[axis] }
+    let t = if state.turn%2 == 0 { strides[cross] } else { 0u64-strides[cross] }
+    let high = [false,false,false,false,true,true,false,false]
+    let cut = [0.0f32,0.875,0.875,0.875,0.125,0.875,0.125,0.5]
+    let base = 4*(1+g.nx+g.slab)
+    let id = [0u64;2]
+    let level = [0.0f32;2]
+    std.slice.fill(mut s.solid,1u8)
+    std.slice.fill(mut s.occupied,0u8)
+    std.slice.fill(mut s.surface_pressure.color,0.0)
+    s.wet = 0
+    for j in 0..2u64 {
+        let p = state.profile[j].to_u64()
+        if p == 0 { continue }
+        let i = base+j*t+(if high[p] { d } else { 0u64 })
+        let h = cut[p]
+        level[j] = if high[p] { 1.0+h } else { h }
+        id[j] = s.wet
+        s.active[s.wet] = i.to_u32()
+        s.stencil[2*s.wet+1] = 6.0
+        s.wet += 1
+        for k in [i,i-d,i-2*d] {
+            s.solid[k] = 0u8
+            s.occupied[k] = 1u8
+            s.surface_pressure.color[k] = 1.0
+        }
+        if h == 0.125 { s.surface_pressure.color[i] = 0.625 }
+        if h == 0.5 { s.surface_pressure.color[i] = 0.875 }
+        s.solid[i+d] = 0u8
+        s.surface_pressure.color[i+d] = if h == 0.875 { 0.375f32 } else if h == 0.5 { 0.125f32 } else { 0.0f32 }
+        if p != 2 { s.solid[i+2*d] = 0u8 }
+        if p == 3 { s.occupied[i+2*d] = 1u8 }
+        // Wet backing for the side cut, with too little support for a
+        // second resolved normal.
+        let back = if j == 0 { i-t } else { i+t }
+        s.solid[back] = 0u8
+        s.occupied[back] = 1u8
+        s.surface_pressure.color[back] = 0.375
+    }
+    apply_surface_terms(mut s,0.01)
+    let h = s.surface_pressure.heights
+    if h.columns.len() != s.wet || s.surface_pressure.rows.len() != s.wet { return false }
+    for slot in s.pcg.map {
+        if slot != 0 { return false }
+    }
+    if s.wet == 0 { return true }
+    let a = state.profile[0].to_u64()
+    let b = state.profile[1].to_u64()
+    let step = high[a] != high[b]
+    let roof = a == 2 || a == 3 || b == 2 || b == 3
+    let connected = s.wet == 2 && !(step && roof) && std.f32.abs(level[0]-level[1]) <= 0.5
+    for j in 0..2u64 {
+        let p = state.profile[j].to_u64()
+        if p == 0 { continue }
+        let r = id[j]
+        let row = s.surface_pressure.rows[r]
+        for k in 0..4u64 {
+            // Negative then positive direction in each transverse axis.
+            let paired = connected && k == (state.turn^1^j)
+            let target = if paired { 1-r } else { r }
+            if h.adjacent[r][k].to_u64() != target { return false }
+        }
+        let theta = h.columns[r].height
+        if !connected && theta != cut[p] { return false }
+        if !(theta >= 0.001 && theta <= 1.0 && row.w[axis] == 1.0/theta) { return false }
+        let side = row.w[cross]
+        if connected && step && high[p] {
+            let gap = 1.0-h.columns[1-r].height
+            if !(std.f32.abs(side*theta-(theta+gap)) < 1.0e-5) { return false }
+        }
+        let sum = row.w[axis]+side
+        if row.total != sum || row.w[(6-axis-cross)%3] != 0.0 { return false }
+        let air = if side > 0.0 { 2.0f32 } else { 1.0f32 }
+        if !(std.f32.abs(s.stencil[2*r+1]-(6.0-air+sum)) < 0.00001) { return false }
+    }
+    true
+}
+
+impl verify.Model<Terrace, TerraceAction> for TerraceModel {
+    fn init(_m: TerraceModel, mut out: Vec<Terrace>) { out.push(Terrace {}) }
+    fn actions(_m: TerraceModel, s: Terrace, mut out: Vec<TerraceAction>) {
+        out.push(.Rotate)
+        out.push(.Turn)
+        for side in 0..2u64 {
+            for profile in 0..8u8 {
+                if s.profile[side] != profile { out.push(.Replace { side,profile }) }
+            }
+        }
+    }
+    fn step(_m: TerraceModel, s: Terrace, a: TerraceAction) -> Option<Terrace> {
+        let t = s
+        match a {
+            .Rotate => { t.face = (s.face+1)%6 },
+            .Turn => { t.turn = (s.turn+1)%4 },
+            .Replace { side,profile } => { t.profile[side] = profile },
+        }
+        let g = Grid.new(6.0,6.0,6.0,1.0)
+        let pool = Solver.new(g,0,Options { ghost_surface:true })
+        pool.surface_pressure.color = Vec.filled<f32>(g.size,0.0)
+        t.valid = check_terrace(mut pool,s) && check_terrace(mut pool,t)
+        .Some(t)
+    }
+    fn check(_m: TerraceModel, s: Terrace, mut broken: Vec<verify.FailureId>) {
+        if !s.valid {
+            broken.push(verify.FailureId.invariant("height",.Custom("wrong_link_or_pressure")))
+        }
+    }
+}
+
+test "verify model: both sides of a surface step agree through rotations, barriers and changes of level" {
+    let spec = verify.spec<TerraceModel, Terrace, TerraceAction>(TerraceModel {})
+    let space = spec.explore(verify.ExploreOptions { name:"height_steps" })
+    assert space.is_exhausted() && space.states_len() == 6*4*8*8
+    assert space.generated_edges() == 1536*16
+}

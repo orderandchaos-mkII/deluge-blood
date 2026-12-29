@@ -218,3 +218,96 @@ test "FLIP filter reuses its warmed buffers including in a diffusive midpoint st
     assert s.filter.order.len() >= s.particles.len() && s.filter.bands[0].plane.len() == s.grid.slab
     assert s.tick == 2
 }
+
+// Dense oracle for the two plane schedules. Allocate every grid corner,
+// visit all eight neighbours per marker and keep the previous loop order
+// and rounding points. No plane streaming and no split into worker bands.
+@overflow(wrap)
+priv fn dense_fit_deltas(s: Solver,order: [u32]) -> Vec<[f32;3]> {
+    let g = s.grid
+    let f = Vec.filled<VelocityFit>(g.size,VelocityFit {})
+    let p = s.particles.view_of()
+    let inv = 1.0/g.h
+    for slot in order {
+        let i = slot.to_u64()
+        let k = (p.z[i]*inv+2.0).to_u64()
+        let (cell,x,y,z) = fit_stencil(g,p,i,k,inv)
+        let mass = s.particle_weights[i].to_f64()*relative_density(s.phases,s.particle_phase,i).to_f64()
+        for t in 0..8u64 {
+            let a = t%2
+            let b = (t/2)%2
+            let c = t/4
+            let u = x-a.to_f64()
+            let v = y-b.to_f64()
+            let w = z-c.to_f64()
+            let j = cell+a+b*g.nx+(c+k)*g.slab
+            let weight = mass*(1.0-std.f64.abs(w))*(1.0-std.f64.abs(v))*(1.0-std.f64.abs(u))
+            fit_sample(mut f[j],weight,u,v,w,fit_velocity(p,i))
+        }
+    }
+    for i in 0..g.size { fit_solve(mut f[i]) }
+    let result = Vec.filled<[f32;3]>(order.len(),[0.0;3])
+    for r in 0..order.len() {
+        let i = order[r].to_u64()
+        let k = (p.z[i]*inv+2.0).to_u64()
+        let (cell,x,y,z) = fit_stencil(g,p,i,k,inv)
+        let velocity = fit_velocity(p,i)
+        for c in 0..2u64 {
+            let dz = z-c.to_f64()
+            let change = [0.0f64;3]
+            for b in 0..2u64 {
+                let dy = y-b.to_f64()
+                for a in 0..2u64 {
+                    let dx = x-a.to_f64()
+                    let j = cell+a+b*g.nx+(c+k)*g.slab
+                    let weight = (1.0-std.f64.abs(dz))*(1.0-std.f64.abs(dy))*(1.0-std.f64.abs(dx))
+                    for t in 0..3u64 {
+                        let v = f[j].row[0][t]+f[j].row[1][t]*dx+f[j].row[2][t]*dy+f[j].row[3][t]*dz
+                        change[t] += weight*(v-velocity[t])
+                    }
+                }
+            }
+            for t in 0..3u64 { result[r][t] += change[t].to_f32() }
+        }
+    }
+    result
+}
+
+test "FLIP fit schedules agree with all grid corners across gaps, halo layers and split changes" {
+    let g = Grid.new(0.5,0.5,2.0,0.125)
+    assert !roll_filter(44*g.slab-1,g.slab) && roll_filter(44*g.slab,g.slab)
+    let s = Solver.new(g,241,Options { flip_filter:1.0 })
+    let a = s.add_phase(Phase { density:125.0 })
+    let b = s.add_phase(Phase { density:4000.0 })
+    // Exact plane hits, consecutive occupied layers and a gap of three
+    // layers. A band can start in the middle of a layer or at a gap.
+    let zs = [0.0f32,0.059,0.125,0.245,0.347,0.77,0.875,0.94,1.985]
+    for i in 0..241u64 {
+        let x = (i%13).to_f32()*0.032-0.20
+        let y = (i%7).to_f32()*0.08
+        let z = zs[i%9]
+        let u = (i%19).to_f32()-8.0
+        s.add_phased(x,y,z,u,z*u-y,x*y+u*u,if i%3 == 1 { a } else { b })
+    }
+    let n = s.particles.len()
+    assert n == 241
+    for i in 0..n { s.particle_weights.push(0.125+(i%17).to_f32()*0.09) }
+    let w = FilterWorkspace {}
+    prepare_filter(mut w,s.particles.z,g,1)
+    let expected = dense_fit_deltas(s,w.order)
+    for bands in [1u64,2,7,9,37,241] {
+        for rolling in [false,true] {
+            for band in 0..bands {
+                let lo = n*band/bands
+                let hi = n*(band+1)/bands
+                fit_band(mut w.bands[0],g,s.particles.view_of(),w.order,w.starts,
+                         s.particle_weights,s.phases,s.particle_phase,lo,hi,rolling)
+                for j in lo..hi {
+                    for t in 0..3u64 {
+                        assert std.f32.to_bits(w.bands[0].delta[j-lo][t]) == std.f32.to_bits(expected[j][t])
+                    }
+                }
+            }
+        }
+    }
+}

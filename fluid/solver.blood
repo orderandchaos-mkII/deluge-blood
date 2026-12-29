@@ -55,7 +55,7 @@ pub struct Options {
     /// Fraction of the FLIP particle velocity replaced by a local affine
     /// fit before adding the grid impulse. Zero retains conventional FLIP.
     pub flip_filter: f32 = 0.0
-    /// Support-adaptive APIC/PIC soft-switch (Yao & Zhao, 2026) stabilizing thin sheets & droplets.
+    /// Scale the APIC affine contribution by min(1, markers in this cell / 4).
     pub adaptive_apic: bool = false
     pub advection: Advection = .Euler
     pub preconditioner: Preconditioner = .Mic

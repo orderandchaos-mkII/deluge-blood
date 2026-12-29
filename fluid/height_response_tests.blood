@@ -1,0 +1,164 @@
+namespace deluge
+
+// A linear gravity wave factors into a harmonic pressure extension, a
+// marker response and a height filter. Check those factors separately.
+priv fn wave_sinh(x: f64) -> f64 { 0.5*(std.f64.exp(x)-std.f64.exp(-x)) }
+
+priv fn shift_response(s: Solver,xi: f64,amount: f32) -> [f64;3] {
+    let g = s.grid
+    let markers = Particle.SoA.with_capacity(s.particles.len())
+    for r in 0..s.particles.len() {
+        let p = s.particles.at(r)
+        let x = p.x+0.5*g.nx.to_f32()
+        let y = p.y+2.0
+        let z = p.z+2.0
+        let v = sample_midpoint(s.velocity,s.air_faces,1,g.nx,g.slab,x-0.5,y,z-0.5,0.0)
+        let w = sample_midpoint(s.velocity,s.air_faces,2,g.nx,g.slab,x-0.5,y-0.5,z,0.0)
+        p.y += amount*v
+        p.z += amount*w
+        markers.push(p)
+    }
+    let c = Vec.filled<f32>(g.size,0.0)
+    deposit_indicator(mut c,markers,[],s.solid,g)
+    let sum = [0.0f64;3]
+    for row in s.surface_pressure.rows {
+        let i = row.cell.to_u64()
+        let (_,y,_) = g.center(i)
+        let mode = std.f64.cos(xi*y.to_f64())*2.0/s.surface_pressure.rows.len().to_f64()
+        let top = c[i].to_f64()
+        let air = c[i+g.slab].to_f64()
+        sum[0] += mode*(top+air-1.0)
+        sum[1] += mode*(0.75-top+air)
+        sum[2] += mode*(c[i-g.slab].to_f64()-1.0)
+    }
+    sum
+}
+
+// A pressure impulse sees a trilinear gather and
+// redeposition before the next solve. Freeze positions, then project
+// the redeposited velocity onto the original mode. A surface-normal
+// face represents half the volume of an interior face.
+priv fn remap_loss(s: Solver,affine: bool) -> f64 {
+    let g = s.grid
+    let markers = Particle.SoA.with_capacity(s.particles.len())
+    for r in 0..s.particles.len() {
+        let p = s.particles.at(r)
+        let x = p.x+0.5*g.nx.to_f32()
+        let y = p.y+2.0
+        let z = p.z+2.0
+        p.vy = sample_field(s.velocity,1,3*g.nx,3*g.slab,x-0.5,y,z-0.5)
+        p.vz = sample_field(s.velocity,2,3*g.nx,3*g.slab,x-0.5,y-0.5,z)
+        markers.push(p)
+    }
+    let kind = if affine { Transfer.Apic } else { Transfer.Pic }
+    let copy = Solver.new(g,0,Options { gravity:0.0,transfer:kind })
+    copy.particles = markers
+    if affine {
+        align_affine(mut copy)
+        affine_gradients(copy.particles,s.velocity,s.air_faces,mut copy.gradients,g)
+        deposit_weighted(mut copy)
+    } else {
+        deposit(copy.particles,mut copy.velocity,mut copy.mass,mut copy.occupied,g.nx,g.slab,1.0)
+    }
+    faces(mut copy.velocity,mut copy.original,copy.mass,copy.solid,g.nx,g.slab,0.01,copy.config)
+    let work = 0.0f64
+    let norm = 0.0f64
+    for slot in s.pressure_cells() {
+        let i = slot.to_u64()
+        for face in [3*i+1,3*(i+g.slab)+2] {
+            let weight = if face%3 == 2 && copy.occupied[face/3] == 0 { 0.5f64 } else { 1.0f64 }
+            let before = s.velocity[face].to_f64()
+            work += weight*before*(before-copy.velocity[face].to_f64())
+            norm += weight*before*before
+        }
+    }
+    work/norm
+}
+
+priv fn predicted_loss(alpha: f64,a: f64,derivative: f64,affine: bool) -> f64 {
+    // Positive amplitudes. Tangential velocity is proportional to -sin.
+    let w = [0.0f64;9]
+    let u = [0.0f64;8]
+    for j in 0..8u64 { w[j] = wave_sinh((8-j).to_f64()*alpha)/wave_sinh(8.0*alpha) }
+    for j in 0..8u64 { u[j] = (w[j]-w[j+1])/(2.0*a) }
+    let blur = 0.75*a*a
+    let horizontal = 1.0-blur
+    // The two end columns of w also have truncated support. The
+    // reflected value is gathered, but no wall markers redeposit it.
+    let wall = 3.0/112.0*a*a*(1.0-a*a)
+    if affine {
+        // The derivative terms restore either one-dimensional loss.
+        // Only their product survives for a separable mode.
+        let mixed = 0.5*(blur+wall)*0.375*(1.0-w[1])
+        mixed += u[0]*blur*3.0/28.0*(u[0]-u[1])
+        mixed += u[7]*blur*3.0/14.0*(u[7]-u[6])
+        for j in 1..8u64 { mixed -= (blur+wall)*blur*w[j]*w[j] }
+        for j in 1..7u64 { mixed -= blur*blur*u[j]*u[j] }
+        return mixed*derivative
+    }
+    let work = 0.5*(1.0-(horizontal-wall)*(1.0+0.375*(w[1]-1.0)))
+    work += u[0]*(u[0]-horizontal*(u[0]+3.0/28.0*(u[1]-u[0])))
+    work += u[7]*(u[7]-horizontal*(u[7]+3.0/14.0*(u[6]-u[7])))
+    // The interior factors (1-blur) and (1+blur) cancel to second order.
+    for j in 1..8u64 { work += (blur*blur+wall*(1.0+blur))*w[j]*w[j] }
+    for j in 1..7u64 { work += blur*blur*u[j]*u[j] }
+    // Summation by parts gives norm = surface pressure * surface speed.
+    work*derivative
+}
+
+test "the discrete pressure extension and infinitesimal marker response match their Fourier symbols" {
+    let g = Grid.new(4.0,16.0,12.0,1.0)
+    for m in [1u64,3,7,13] {
+        let s = Solver.new(g,0,Options { advection:.Midpoint,gravity:0.0,ghost_surface:true })
+        s.seed { _,_,z => if z < 8.0 { .Some([0.0,0.0,0.0]) } else { .None } }
+        solve_grid(mut s,0.01)
+        assert s.surface_pressure.rows.len() == 64
+        let xi = m.to_f64()*std.f64.PI/16.0
+        let a = std.f64.sin(0.5*xi)
+        let alpha = 2.0*std.f64.ln(a+std.f64.sqrt(1.0+a*a))
+        let e = std.f64.exp(-16.0*alpha)
+        let derivative = 2.0*a/std.f64.sqrt(1.0+a*a)*(1.0-e)/(1.0+e)
+        // Prescribe a varying boundary impulse. The analytic vertical
+        // velocity on the top MAC face then has amplitude one.
+        for row in mut s.surface_pressure.rows {
+            let (_,y,_) = g.center(row.cell.to_u64())
+            row.jump = (-std.f64.cos(xi*y.to_f64())/derivative).to_f32()
+            s.stencil[2*row.slot.to_u64()] = row.total*row.jump
+        }
+        let active = s.active[..s.wet]
+        s.stats = s.pcg.solve(mut s.pressure,s.stencil,active,g.nx,g.slab,160,1.0e-7,1.0e-9)
+        project(mut s.velocity,s.pressure,active,s.solid,g.nx,g.slab)
+        finish_grid(mut s,0.01)
+        for row in s.surface_pressure.rows {
+            let i = row.cell.to_u64()
+            let (_,y,_) = g.center(i)
+            let measured = s.velocity[3*(i+g.slab)+2].to_f64()
+            assert std.f64.abs(measured-std.f64.cos(xi*y.to_f64())) < 0.00001
+        }
+        for affine in [false,true] {
+            let expected = predicted_loss(alpha,a,derivative,affine)
+            assert std.f64.abs(remap_loss(s,affine)-expected) < 0.000002
+        }
+        // The two-cell volume sum includes vertical advection and the
+        // horizontal flux through three marker layers. Central differences
+        // cancel the product of their two displacements in the linear hat.
+        let w1 = wave_sinh(7.0*alpha)/wave_sinh(8.0*alpha)
+        let w2 = wave_sinh(6.0*alpha)/wave_sinh(8.0*alpha)
+        let vertical = (1.0-0.75*a*a)*(1.0+6.0*w1+w2)/8.0
+        let along = (1.0-0.5*a*a)*(15.0-14.0*w1-w2)/16.0
+        let w3 = wave_sinh(5.0*alpha)/wave_sinh(8.0*alpha)
+        let d0 = 1.0-w1
+        let d1 = w1-w2
+        let d2 = w2-w3
+        let imbalance = -0.25*a*a*(0.625*d0+0.125*d1)
+        let inward = (1.0-0.75*a*a)*(-1.0-5.0*w1+5.0*w2+w3)/8.0+
+                     (1.0-0.5*a*a)*(3.0*d0+10.0*d1+3.0*d2)/16.0
+        let target = [vertical+along,imbalance,inward]
+        let high = shift_response(s,xi,0.03125)
+        let low = shift_response(s,xi,-0.03125)
+        for j in 0..3u64 {
+            let response = 16.0*(high[j]-low[j])
+            assert std.f64.abs(response-target[j]) < 0.00002
+        }
+    }
+}

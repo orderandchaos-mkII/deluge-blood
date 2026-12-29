@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.2.1 (2026-12-29)
+
+This patch improves the timing of standing gravity waves and reduces peak speeds in the still-water tests. Public Blood entry points, option defaults, checkpoint and frame formats and the host ABI are unchanged. Rebuild simulation caches when changing versions within a shot.
+
+- Estimate subcell pressure heights from connected surface columns. Exchange corrections in pairs across steps and avoid smoothing through solids or thin air gaps. With `ghost_surface` enabled, the short-wave pressure response accounts for the fraction of FLIP velocity carried without a fit.
+- Ease small marker spacing corrections near a free surface. Preserve the full response to large errors and in supported interior cells.
+- Reuse adjacent grid planes in dense FLIP velocity fits. Sparse bands keep the single-plane calculation. Both schedules produce the same corrections in the [transfer tests](fluid/flip_tests.blood).
+- Add [Blood model checks](docs/ACCURACY.md#model-checking) for surface links, pressure cuts and scratch space as well as transitions between fit schedules. The measurement archive includes seven faulty variants with replayable counterexamples.
+- Compare [wave timing and height](docs/ACCURACY.md) with a nonlinear potential-flow solution. Across 28 held-out APIC and fully filtered FLIP waves the median phase error after 40 periods fell from 0.1332 to 0.0220 cycles. Median amplitude error rose from 5.59 to 7.96 percentage points. All 12 additional FLIP cases improved on both measures. Watch for high marker speeds with unfiltered FLIP, especially under surface tension.
+- Add still-water, square-tank and independent reference commands to [the wave demo](demos/README.md#still-water-a-nonlinear-reference-and-square-tanks). The [offline report](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Comparison.html) and [reproduction archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Measurements.zip) include alternative methods, negative results and 30 matched splash frames.
+
 ## v1.2.0 (2026-12-29)
 
 This minor release adds `Options.flip_filter`. It defaults to zero. The numerical fixes can change trajectories even with the filter off. Rebuild simulation caches when switching versions within a shot. Existing checkpoint and frame formats and the host ABI remain unchanged.

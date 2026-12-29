@@ -1,0 +1,256 @@
+// Independent gravity-wave reference for the smooth, nonbreaking regime.
+// Solve the two-dimensional potential problem with a free boundary. Length
+// unit L, time unit 1/omega_1, depth 1/2. No marker or grid code is used.
+namespace waves
+
+priv struct Basis {
+    n: u64
+    gravity: f64
+    cosine: [[f64;32];32] = [[0.0;32];32]
+    sine: [[f64;32];32] = [[0.0;32];32]
+}
+
+priv struct SurfaceState {
+    eta: [f64;32] = [0.0;32]
+    psi: [f64;32] = [0.0;32]
+}
+
+priv fn tank_basis(n: u64) -> Basis {
+    assert n >= 4 && n <= 32
+    let e = std.f64.exp(-std.f64.PI)
+    let basis = Basis { n,gravity:(1.0+e)/(std.f64.PI*(1.0-e)) }
+    for j in 0..n {
+        let angle = (j.to_f64()+0.5)*std.f64.PI/n.to_f64()
+        for m in 0..n {
+            let (si,co) = std.f64.sin_cos(angle*m.to_f64())
+            basis.cosine[j][m] = co
+            basis.sine[j][m] = si
+        }
+    }
+    basis
+}
+
+// Recover the potential from its trace at the current surface. Use partial
+// pivoting and scale mode k by 2 exp(-k/2) to remove the growth with depth.
+// This is the cosine version of the expansion in Wilkening & Vasan (2.5).
+// An ill-conditioned expansion on a steep wave can still give a poor
+// normal derivative. Restrict the range and check convergence separately.
+priv fn trace_modes(b: Basis,q: SurfaceState) -> [f64;32] {
+    let n = b.n
+    let a = [[0.0f64;32];32]
+    let rhs = q.psi
+    for j in 0..n {
+        let plus = std.f64.exp(std.f64.PI*q.eta[j])
+        let minus = std.f64.exp(-std.f64.PI*(1.0+q.eta[j]))
+        let p = 1.0f64
+        let r = 1.0f64
+        for m in 0..n {
+            a[j][m] = b.cosine[j][m]*(p+r)
+            p *= plus
+            r *= minus
+        }
+    }
+    for i in 0..n {
+        let pivot = i
+        for j in i+1..n {
+            if std.f64.abs(a[j][i]) > std.f64.abs(a[pivot][i]) { pivot = j }
+        }
+        if pivot != i {
+            let row = a[i]
+            a[i] = a[pivot]
+            a[pivot] = row
+            let v = rhs[i]
+            rhs[i] = rhs[pivot]
+            rhs[pivot] = v
+        }
+        assert std.f64.abs(a[i][i]) > 1.0e-12
+        for j in i+1..n {
+            let v = a[j][i]/a[i][i]
+            for m in i+1..n { a[j][m] -= v*a[i][m] }
+            rhs[j] -= v*rhs[i]
+        }
+    }
+    for j in 0..n {
+        let i = n-1-j
+        for m in i+1..n { rhs[i] -= a[i][m]*rhs[m] }
+        rhs[i] /= a[i][i]
+    }
+    rhs
+}
+
+// Orthogonal cosines at cell midpoints give the interface slopes. Evaluate
+// the two partial derivatives of the potential on the actual interface,
+// then use the kinematic boundary condition and Bernoulli's equation.
+priv fn surface_rate(b: Basis,q: SurfaceState) -> SurfaceState {
+    let modes = trace_modes(b,q)
+    let slope = [0.0f64;32]
+    for m in 1..b.n {
+        let sum = 0.0f64
+        for j in 0..b.n { sum += b.cosine[j][m]*q.eta[j] }
+        slope[m] = -2.0*std.f64.PI*m.to_f64()*sum/b.n.to_f64()
+    }
+    let rate = SurfaceState {}
+    for j in 0..b.n {
+        let plus = std.f64.exp(std.f64.PI*q.eta[j])
+        let minus = std.f64.exp(-std.f64.PI*(1.0+q.eta[j]))
+        let p = 1.0f64
+        let r = 1.0f64
+        let dy = 0.0f64
+        let u = 0.0f64
+        let w = 0.0f64
+        for m in 1..b.n {
+            p *= plus
+            r *= minus
+            let scale = modes[m]*std.f64.PI*m.to_f64()
+            dy += b.sine[j][m]*slope[m]
+            u -= b.sine[j][m]*scale*(p+r)
+            w += b.cosine[j][m]*scale*(p-r)
+        }
+        rate.eta[j] = w-u*dy
+        rate.psi[j] = -b.gravity*q.eta[j]-0.5*(u*u+w*w)+w*rate.eta[j]
+    }
+    rate
+}
+
+priv fn shifted(q: SurfaceState,d: SurfaceState,dt: f64,n: u64) -> SurfaceState {
+    let next = SurfaceState {}
+    for j in 0..n {
+        next.eta[j] = q.eta[j]+dt*d.eta[j]
+        next.psi[j] = q.psi[j]+dt*d.psi[j]
+    }
+    next
+}
+
+priv fn surface_step(b: Basis,q: SurfaceState,dt: f64) -> SurfaceState {
+    let a = surface_rate(b,q)
+    let mid = surface_rate(b,shifted(q,a,0.5*dt,b.n))
+    let late = surface_rate(b,shifted(q,mid,0.5*dt,b.n))
+    let last = surface_rate(b,shifted(q,late,dt,b.n))
+    let next = SurfaceState {}
+    for j in 0..b.n {
+        next.eta[j] = q.eta[j]+dt/6.0*(a.eta[j]+2.0*(mid.eta[j]+late.eta[j])+last.eta[j])
+        next.psi[j] = q.psi[j]+dt/6.0*(a.psi[j]+2.0*(mid.psi[j]+late.psi[j])+last.psi[j])
+    }
+    next
+}
+
+// Flat surface with the velocity potential used in standing(). This is
+// an initial value problem. No periodicity is imposed on the solution.
+priv fn start_surface(b: Basis,amplitude: f64) -> SurfaceState {
+    let q = SurfaceState {}
+    for j in 0..b.n { q.psi[j] = b.gravity*amplitude*b.cosine[j][1] }
+    q
+}
+
+@derive(Copy)
+priv struct ReferencePeriod {
+    low: f64
+    high: f64
+    strength: f64
+    angle: f64
+    level: f64
+    energy: f64
+}
+
+// Report the same Fourier probe as "transfer". The integral of psi G psi
+// gives twice the kinetic energy per unit density and transverse width.
+// Sample mass and energy at each window end without resetting either one.
+priv fn reference_period(b: Basis,mut q: SurfaceState,mut signal: WaveSignal,a: f64,steps: u64,r: u64) -> ReferencePeriod {
+    let n = b.n
+    let dt = 2.0*std.f64.PI/steps.to_f64()
+    let initial = 0.25*b.gravity*a*a
+    let low = 0.0f64
+    let high = 0.0f64
+    let strength = 0.0f64
+    let angle = 0.0f64
+    for i in 1..=steps {
+        q = surface_step(b,q,dt)
+        let sum = 0.0f64
+        for j in 0..n { sum += b.cosine[j][1]*q.eta[j] }
+        let value = 2.0*sum/(n.to_f64()*a)
+        assert std.f64.is_finite(value)
+        low = std.num.min(low,value)
+        high = std.num.max(high,value)
+        let t = (r*steps+i).to_f64()/steps.to_f64()
+        let (scale,lead) = track_signal(mut signal,t,value,(r+1).to_f64())
+        if i == steps { strength = scale; angle = lead }
+    }
+    let rate = surface_rate(b,q)
+    let level = 0.0f64
+    let energy = 0.0f64
+    for j in 0..n {
+        level += q.eta[j]
+        energy += b.gravity*q.eta[j]*q.eta[j]+q.psi[j]*rate.eta[j]
+    }
+    level /= n.to_f64()
+    energy /= 2.0*n.to_f64()*initial
+    assert std.f64.is_finite(level) && std.f64.is_finite(energy)
+    ReferencePeriod { low,high,strength,angle,level,energy }
+}
+
+priv fn reference_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if args.len() != 5 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[1])?
+    let periods = std.num.parse_u64(args[2])?
+    let steps = std.num.parse_u64(args[3])?
+    let a = std.num.parse_f64(args[4])?
+    if n < 8 || n > 32 { fail std.Malformed { at:1 } }
+    if periods == 0 || periods > 100 { fail std.Malformed { at:2 } }
+    if steps < 96 || steps > 1536 { fail std.Malformed { at:3 } }
+    if !(a >= 0.0001 && a <= 0.03) { fail std.Malformed { at:4 } }
+    let b = tank_basis(n)
+    let q = start_surface(b,a)
+    let signal = WaveSignal {}
+    std.sys.Stdio.write_out("nodes,intervals,A_over_L,period,trough,crest,harmonic_amplitude,phase_cycles,mean_level,energy_ratio\n")?
+    for r in 0..periods {
+        let p = reference_period(b,mut q,mut signal,a,steps,r)
+        std.sys.Stdio.write_out("$n,$steps,$a,${r+1},${p.low},${p.high},${p.strength},${p.angle},${p.level},${p.energy}\n")?
+    }
+}
+
+test "free boundary evaluation recovers one harmonic on a curved surface and its material rate" {
+    let b = tank_basis(12)
+    let q = SurfaceState {}
+    let k = 3.0*std.f64.PI
+    for j in 0..b.n {
+        let h = 0.01*b.cosine[j][1]+0.02*b.cosine[j][2]
+        q.eta[j] = h
+        q.psi[j] = 0.017+0.004*b.cosine[j][3]*(std.f64.exp(k*h)+std.f64.exp(-k*(1.0+h)))
+    }
+    let rate = surface_rate(b,q)
+    for j in 0..b.n {
+        let slope = -std.f64.PI*(0.01*b.sine[j][1]+0.04*b.sine[j][2])
+        let p = std.f64.exp(k*q.eta[j])
+        let m = std.f64.exp(-k*(1.0+q.eta[j]))
+        let u = -0.004*k*b.sine[j][3]*(p+m)
+        let w = 0.004*k*b.cosine[j][3]*(p-m)
+        let change = -b.gravity*q.eta[j]+0.5*(w*w-u*u)-u*w*slope
+        assert std.f64.abs(rate.eta[j]-(w-u*slope)) < 1.0e-12
+        assert std.f64.abs(rate.psi[j]-change) < 1.0e-12
+    }
+}
+
+test "standing gravity waves approach the finite depth frequency correction" {
+    // Tadjbakhsh & Keller, also Wilkening & Yu (4.3). The initial velocity
+    // matches a periodic wave only to first order. Compare mean drift over
+    // multiple periods and allow a higher order remainder.
+    let b = tank_basis(12)
+    let t = 1.0/(std.f64.PI*b.gravity)
+    let t2 = t*t
+    let coefficient = (9.0/(t2*t2)-12.0/t2-3.0-2.0*t2)/64.0
+    for a in [0.01f64,0.02] {
+        let q = start_surface(b,a)
+        let signal = WaveSignal {}
+        let first = reference_period(b,mut q,mut signal,a,192,0)
+        let last = first
+        for r in 1..12u64 {
+            last = reference_period(b,mut q,mut signal,a,192,r)
+            assert std.f64.abs(last.energy-1.0) < 1.0e-7
+            assert std.f64.abs(last.level) < 1.0e-12
+            assert std.f64.abs(last.strength-1.0) < 0.001
+        }
+        let measured = (last.angle-first.angle)/11.0
+        let prediction = coefficient*(a*std.f64.PI)*(a*std.f64.PI)
+        assert std.f64.abs(measured/prediction-1.0) < 0.015
+    }
+}

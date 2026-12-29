@@ -3,10 +3,12 @@
 # All simulations, statistics and plots are produced by the Blood programs.
 set -eu
 scope=${2-full}
-if [ "$#" -gt 2 ] || [ -z "${1-}" ] || { [ "$scope" != full ] && [ "$scope" != surface ] && [ "$scope" != stability ] && [ "$scope" != transfer ]; }; then
-    echo 'Usage: tools/measure.sh NEW_DIRECTORY [full|surface|stability|transfer]' >&2
+usage() {
+    echo 'Usage: tools/measure.sh NEW_DIRECTORY [full|surface|stability|transfer|accuracy]' >&2
     exit 2
-fi
+}
+if [ "$#" -gt 2 ] || [ -z "${1-}" ]; then usage; fi
+case "$scope" in full|surface|stability|transfer|accuracy) ;; *) usage ;; esac
 case "$1" in /*) out=$1 ;; *) out=$PWD/$1 ;; esac
 mkdir -p "$(dirname "$out")"
 # Never mix two builds or overwrite measurements from another run.
@@ -18,6 +20,7 @@ trap 'rm -rf "$bin"' EXIT
 
 tools/blood check
 set -- drops waves
+if [ "$scope" = accuracy ]; then set -- waves; fi
 if [ "$scope" = transfer ]; then set -- waves dam; fi
 if [ "$scope" = full ]; then set -- "$@" dam showcase; fi
 for entry do
@@ -46,6 +49,65 @@ wave_group() {
     wave_run "$1-flip-$4" "$2" "$3" "$4" 0.98 0 "$5" "$6" "$7"
     wave_run "$1-filtered-$4" "$2" "$3" "$4" 1 1 "$5" "$6" "$7"
 }
+
+# Match the channel, reference and square-tank files in the v1.2.1
+# measurement archive. The reference reuses only the measurement code.
+if [ "$scope" = accuracy ] || [ "$scope" = full ]; then
+    base=$out
+    if [ "$scope" = full ]; then base=$out/accuracy; mkdir "$base"; fi
+    dest=$base/updated
+    mkdir "$dest" "$base/reference"
+    echo 'Nonlinear standing waves, spatial and temporal refinement'
+    for amp in 0.0001 0.005 0.01 0.015 0.02 0.025 0.03; do
+        for nodes in 8 12 16 24 32; do
+            intervals=384
+            if [ "$nodes" -eq 24 ]; then intervals='96 192 384 768'; fi
+            for steps in $intervals; do
+                file=$base/reference/r-$nodes-$steps-$amp.csv
+                "$bin/waves" reference "$nodes" 100 "$steps" "$amp" > "$file"
+                rows "$file" 101
+            done
+        done
+    done
+    for method in apic filtered; do
+        if [ "$method" = apic ]; then set -- apic 0; else set -- 1 1; fi
+        echo "Still water and small waves, $method"
+        for seed in 0 93871 519 3307 27331 88807 424081; do
+            file=$dest/q-32-$seed-$method.csv
+            "$bin/waves" balance 32 "$seed" "$method" > "$file"
+            rows "$file" 2
+            wave_run "small-$method-$seed" 32 40 "$seed" "$@" 192 0.005 gravity
+        done
+        echo "Reserved layouts, $method"
+        for n in 32 48; do
+            seeds='271828 314159 57721 141421 161803 173205'
+            amplitudes='0.015 0.025'
+            if [ "$n" -eq 48 ]; then seeds='223607 244949'; amplitudes=0.015; fi
+            for seed in $seeds; do
+                file=$dest/q-$n-$seed-$method.csv
+                "$bin/waves" balance "$n" "$seed" "$method" > "$file"
+                rows "$file" 2
+                for amp in $amplitudes; do
+                    wave_run "w-$n-40-$seed-$method-192-$amp-gravity" "$n" 40 "$seed" "$@" 192 "$amp" gravity
+                done
+            done
+        done
+        echo "Square tanks, $method"
+        for n in 16 32; do
+            for depth in 1 2 3; do
+                for seed in 0 6791; do
+                    file=$dest/mode-$n-$depth-$seed-$method.csv
+                    "$bin/waves" modes "$n" "$depth" "$seed" "$method" > "$file"
+                    rows "$file" 5
+                done
+            done
+        done
+    done
+    if [ "$scope" = accuracy ]; then
+        echo "Accuracy measurements complete in $out"
+        exit 0
+    fi
+fi
 
 if [ "$scope" = transfer ] || [ "$scope" = full ]; then
     dest="$out"
