@@ -3,7 +3,7 @@
 namespace deluge
 
 /// Current package version and stable 1.x wire formats.
-pub const VERSION: str = "1.2.2"
+pub const VERSION: str = "1.2.3"
 pub const FRAME_FORMAT: str = "DLG2"
 pub const WET_FORMAT: str = "WET2"
 pub const CHECKPOINT_FORMAT: str = "CKP2"

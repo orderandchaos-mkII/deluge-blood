@@ -175,7 +175,7 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 
 ## Elevator
 
-The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.2.2 so you can keep both sets.
+The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.2.3 so you can keep both sets.
 
 [*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
@@ -265,8 +265,8 @@ Both edits start with four seconds of silence. To add sound, pass a local WAV as
 
 | Edit | Default file under `output/showcase/` | Frames | Chapters | Description cues |
 | --- | --- | ---: | ---: | ---: |
-| `elevator` | `Deluge-v1.2.2-Elevator.mp4` | 672 | 2 | 7 |
-| `studies` | `Deluge-v1.2.2-Showreel.mp4` | 960 | 10 | 10 |
+| `elevator` | `Deluge-v1.2.3-Elevator.mp4` | 672 | 2 | 7 |
+| `studies` | `Deluge-v1.2.3-Showreel.mp4` | 960 | 10 | 10 |
 
 Set `OUTPUT` to change the destination. Blood streams the edit to FFmpeg. Set `KEEP_CACHE=1` to keep a second set of PNGs with the graphics baked in. Before installing the film, the encoder checks the frame sequence, decodes the visual descriptions and verifies the audio timing when present.
 
@@ -292,7 +292,7 @@ tools/blood build preview.main --opt 3 -o .work/preview-export
 .work/preview-export .work/preview
 ```
 
-Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
+Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
 
 ## Interactive terminal viewer
 

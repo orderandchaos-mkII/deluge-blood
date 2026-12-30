@@ -230,7 +230,7 @@ priv fn standing(n: u64, kind: u64, amplitude: f32, report: Report) needs { std.
     std.sys.Stdio.write_out("$n,$mode,$amplitude,$period,${s.tick},${ts[0]},${ts[1]},${ts[2]},$ratio,${peaks[0]},${peaks[1]},${peaks[2]},$maxvel,$rms\n")?
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
+priv fn wave_main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
     let args = std.os.args()
     if !args.is_empty() && args[0] == "reference" { reference_run(args)?; return }
     if !args.is_empty() && args[0] == "modes" { modes_run(args)?; return }

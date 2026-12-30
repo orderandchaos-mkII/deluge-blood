@@ -1,0 +1,141 @@
+// Compare the (2,1) wave with (1,2) on the same layout and with
+// the entire experiment, including each particle, rotated clockwise.
+namespace waves
+
+priv const TURN_HEADER: str = "n\tdepth_quarters\tmethod\tlayout\tseed\tmarkers\tsteps\tperiod\ta_period\ta_amplitude\ta_phase\ta_peak\tb_period\tb_amplitude\tb_phase\tb_peak\tr_period\tr_amplitude\tr_phase\tr_peak\tinitial_rms_cells\tfinal_rms_cells\tfinal_max_cells\tfinal_rms_speed\tfinal_max_speed\n"
+
+priv fn clockwise(p: deluge.Particle) -> deluge.Particle {
+    deluge.Particle { x:p.y-0.5*L,y:0.5*L-p.x,z:p.z,vx:p.vy,vy:-p.vx,vz:p.vz }
+}
+
+priv fn square_input(g: deluge.Grid,depth: u64,method: str,m: TankMode,layout: Placement,rotate: bool) -> deluge.Solver fails { std.Malformed } {
+    let depth8 = (g.nz-4)*depth*2
+    let settings = channel_method(method,3)?
+    let s = deluge.Solver.new(g,marker_count(g,depth8,2),channel_options(9.81,0.0,0,method != "apic",settings))
+    fill_box(mut s,depth8,layout)
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        let v = tank_velocity(m,p.x.to_f64(),p.y.to_f64(),p.z.to_f64())
+        p.vx = v[0]
+        p.vy = v[1]
+        p.vz = v[2]
+        if rotate { p = clockwise(p) }
+        s.particles.put(i,p)
+    }
+    s
+}
+
+@derive(Copy)
+priv struct PairDistance {
+    rms: f64 = 0.0
+    peak: f64 = 0.0
+    rms_v: f64 = 0.0
+    peak_v: f64 = 0.0
+}
+
+priv fn pair_distance(a: deluge.Solver,r: deluge.Solver,unit: f64) -> PairDistance {
+    assert a.particles.len() == r.particles.len() && a.time == r.time && a.tick == r.tick
+    let n = a.particles.len()
+    let diff = PairDistance {}
+    let half = L.to_f64()*0.5
+    for i in 0..n {
+        let p = a.particles.at(i)
+        let q = r.particles.at(i)
+        let x = p.y.to_f64()-half-q.x.to_f64()
+        let y = half-p.x.to_f64()-q.y.to_f64()
+        let z = p.z.to_f64()-q.z.to_f64()
+        let dx = p.vy.to_f64()-q.vx.to_f64()
+        let dy = -p.vx.to_f64()-q.vy.to_f64()
+        let dz = p.vz.to_f64()-q.vz.to_f64()
+        let qx = x*x+y*y+z*z
+        let qv = dx*dx+dy*dy+dz*dz
+        diff.rms += qx
+        diff.rms_v += qv
+        diff.peak = std.num.max(diff.peak,qx)
+        diff.peak_v = std.num.max(diff.peak_v,qv)
+    }
+    diff.rms = std.f64.sqrt(diff.rms/n.to_f64())/a.grid.h.to_f64()
+    diff.peak = std.f64.sqrt(diff.peak)/a.grid.h.to_f64()
+    diff.rms_v = std.f64.sqrt(diff.rms_v/n.to_f64())/unit
+    diff.peak_v = std.f64.sqrt(diff.peak_v)/unit
+    assert std.f64.is_finite(diff.rms) && std.f64.is_finite(diff.rms_v)
+    diff
+}
+
+// Same timestep and Fourier probe as the published square controls.
+priv fn follow_mode(mut s: deluge.Solver,m: TankMode) -> str {
+    let period = 2.0*std.f64.PI/m.omega
+    let start = tank_moment(s,m)
+    let wave = Trace {}
+    let signal = WaveSignal {}
+    let peak = s.speed()
+    let strength = 0.0f64
+    let lead = 0.0f64
+    let end = 1.0f64
+    let count = s.particles.len()
+    while s.time < 2.0*period {
+        let dt = channel_step(s,period,192)
+        s.step(dt)
+        assert s.particles.len() == count && s.tick < 10000
+        let t = s.time/period
+        let value = tank_moment(s,m)-start
+        if wave.crossings < 3 { record(mut wave,t,value) }
+        let (a,b) = track_signal(mut signal,t,value,end)
+        if t >= end { strength = a; lead = b; end += 1.0 }
+        peak = std.num.max(peak,s.speed())
+    }
+    assert end == 3.0 && wave.crossings == 3 && std.f64.is_finite(strength)
+    assert std.f64.is_finite(lead) && std.f32.is_finite(peak)
+    let ratio = wave.times[2]-wave.times[0]
+    let speed = peak.to_f64()/m.fastest
+    "$ratio\t$strength\t$lead\t$speed"
+}
+
+priv fn turn_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if args.len() != 6 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[1])?
+    let depth = std.num.parse_u64(args[2])?
+    let method = args[3]
+    let layout = moving_layout(args[4],args[5])?
+    if n != 16 && n != 32 { fail std.Malformed { at:1 } }
+    if depth < 1 || depth > 3 { fail std.Malformed { at:2 } }
+    if method != "apic" && method != "filtered" { fail std.Malformed { at:3 } }
+    let g = deluge.Grid.new(L,L,L,L/n.to_f32())
+    let m = tank_mode(2,1,depth)
+    let other = tank_mode(1,2,depth)
+    assert m.omega == other.omega && m.fastest == other.fastest
+    let period = 2.0*std.f64.PI/m.omega
+    let a = square_input(g,depth,method,m,layout,false)?
+    let b = square_input(g,depth,method,other,layout,false)?
+    let r = square_input(g,depth,method,m,layout,true)?
+    let initial = pair_distance(a,r,m.fastest)
+    assert initial.peak_v == 0.0 && initial.peak < 3.0e-6
+    let original = follow_mode(mut a,m)
+    let same = follow_mode(mut b,other)
+    let rotated = follow_mode(mut r,other)
+    assert a.tick == b.tick && a.time == b.time
+    let q = pair_distance(a,r,m.fastest)
+    let id = "$n\t$depth\t$method\t${layout.kind}\t${layout.seed}\t${a.particles.len()}\t${a.tick}\t$period"
+    let norms = "${initial.rms}\t${q.rms}\t${q.peak}\t${q.rms_v}\t${q.peak_v}"
+    std.sys.Stdio.write_out(TURN_HEADER)?
+    std.sys.Stdio.write_out("$id\t$original\t$same\t$rotated\t$norms\n")?
+}
+
+test "balance study rotating the entire square maps the even mode to its partner" {
+    for d in 1..4u64 {
+        let m = tank_mode(2,1,d)
+        let other = tank_mode(1,2,d)
+        for i in 1..30u64 {
+            let x = L*(i.to_f32()/32.0-0.5)
+            let y = L*((i*17)%32).to_f32()/32.0
+            let z = m.depth*i.to_f64()/32.0
+            let p = deluge.Particle { x,y,z:z.to_f32() }
+            let v = tank_velocity(m,x.to_f64(),y.to_f64(),p.z.to_f64())
+            let rotated = clockwise(deluge.Particle { x,y,z:p.z,vx:v[0],vy:v[1],vz:v[2] })
+            let projected = tank_velocity(other,rotated.x.to_f64(),rotated.y.to_f64(),rotated.z.to_f64())
+            assert std.f32.abs(projected[0]-rotated.vx).to_f64() < 1.0e-6*m.fastest
+            assert std.f32.abs(projected[1]-rotated.vy).to_f64() < 1.0e-6*m.fastest
+            assert std.f32.abs(projected[2]-rotated.vz).to_f64() < 1.0e-6*m.fastest
+        }
+    }
+}

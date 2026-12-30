@@ -1,0 +1,121 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='1160' height='640' viewBox='0 0 1160 640' role='img' aria-labelledby='t d'>
+<title id='t'>Mirrored placement improves height at a cost in timing</title><desc id='d'>All eight groups have lower median amplitude error but higher median phase error after eight fundamental periods.</desc><rect width='1160' height='640' fill='#ffffff'/>
+<g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'><text x='38.00' y='53.00' font-size='34' font-weight='700' fill='#182e39' text-anchor='start'>Mirrored placement improves height at a cost in timing</text>
+<text x='39.00' y='88.00' font-size='20' font-weight='400' fill='#45616a' text-anchor='start'>Change in absolute error after eight periods   ·   mirrored minus ordinary placement   ·   12 paired results per row</text>
+<text x='38.00' y='135.00' font-size='17' font-weight='600' fill='#45616a' text-anchor='start'>Pair</text>
+<text x='105.00' y='135.00' font-size='17' font-weight='600' fill='#45616a' text-anchor='start'>Transfer</text>
+<text x='214.00' y='135.00' font-size='17' font-weight='600' fill='#45616a' text-anchor='middle'>Mode</text>
+<text x='465.00' y='128.00' font-size='20' font-weight='650' fill='#182e39' text-anchor='middle'>Amplitude error (percentage points)</text>
+<text x='940.00' y='128.00' font-size='20' font-weight='650' fill='#182e39' text-anchor='middle'>Phase error (cycles)</text>
+<rect x='25' y='170.00' width='1115' height='48' fill='#f2f6f6'/><rect x='25' y='266.00' width='1115' height='48' fill='#f2f6f6'/><rect x='25' y='362.00' width='1115' height='48' fill='#f2f6f6'/><rect x='25' y='458.00' width='1115' height='48' fill='#f2f6f6'/><path d='M268.00 170.00 L268.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='268.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>−12</text>
+<path d='M343.00 170.00 L343.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='343.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>−8</text>
+<path d='M418.00 170.00 L418.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='418.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>−4</text>
+<path d='M493.00 170.00 L493.00 558.00' fill='none' stroke='#45616a' stroke-width='1.70'/>
+<text x='493.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>0</text>
+<path d='M568.00 170.00 L568.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='568.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>+4</text>
+<path d='M753.00 170.00 L753.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='753.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>−.08</text>
+<path d='M823.00 170.00 L823.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='823.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>−.04</text>
+<path d='M893.00 170.00 L893.00 558.00' fill='none' stroke='#45616a' stroke-width='1.70'/>
+<text x='893.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>0</text>
+<path d='M963.00 170.00 L963.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='963.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>+.04</text>
+<path d='M1033.00 170.00 L1033.00 558.00' fill='none' stroke='#d8e3e3' stroke-width='1.10'/>
+<text x='1033.00' y='157.00' font-size='17' font-weight='500' fill='#45616a' text-anchor='middle'>+.08</text>
+<path d='M25.00 362.00 L1140.00 362.00' fill='none' stroke='#b7c9cb' stroke-width='1.40'/>
+<text x='38.00' y='201.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>1 + 2</text>
+<text x='105.00' y='201.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>APIC</text>
+<text x='214.00' y='201.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>1</text>
+<path d='M377.60 194.00 L484.99 194.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M377.60 189.00 L377.60 199.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M484.99 189.00 L484.99 199.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='453.52' cy='194.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='200.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−2.11</text>
+<path d='M898.78 194.00 L915.36 194.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M898.78 189.00 L898.78 199.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M915.36 189.00 L915.36 199.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='907.85' cy='194.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='200.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.008</text>
+<text x='38.00' y='249.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>1 + 2</text>
+<text x='105.00' y='249.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>APIC</text>
+<text x='214.00' y='249.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>2</text>
+<path d='M368.09 242.00 L471.28 242.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M368.09 237.00 L368.09 247.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M471.28 237.00 L471.28 247.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='448.42' cy='242.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='248.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−2.38</text>
+<path d='M922.95 242.00 L1001.96 242.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M922.95 237.00 L922.95 247.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M1001.96 237.00 L1001.96 247.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='944.12' cy='242.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='248.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.029</text>
+<text x='38.00' y='297.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>1 + 2</text>
+<text x='105.00' y='297.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>FLIP¹</text>
+<text x='214.00' y='297.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>1</text>
+<path d='M382.20 290.00 L473.81 290.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M382.20 285.00 L382.20 295.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M473.81 285.00 L473.81 295.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='453.03' cy='290.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='296.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−2.13</text>
+<path d='M910.28 290.00 L941.91 290.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M910.28 285.00 L910.28 295.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M941.91 285.00 L941.91 295.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='919.58' cy='290.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='296.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.015</text>
+<text x='38.00' y='345.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>1 + 2</text>
+<text x='105.00' y='345.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>FLIP¹</text>
+<text x='214.00' y='345.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>2</text>
+<path d='M344.76 338.00 L500.20 338.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M344.76 333.00 L344.76 343.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M500.20 333.00 L500.20 343.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='429.05' cy='338.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='344.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−3.41</text>
+<path d='M928.84 338.00 L976.54 338.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M928.84 333.00 L928.84 343.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M976.54 333.00 L976.54 343.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='943.50' cy='338.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='344.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.029</text>
+<text x='38.00' y='393.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>2 + 3</text>
+<text x='105.00' y='393.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>APIC</text>
+<text x='214.00' y='393.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>2</text>
+<path d='M321.71 386.00 L532.49 386.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M321.71 381.00 L321.71 391.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M532.49 381.00 L532.49 391.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='455.96' cy='386.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='392.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−1.98</text>
+<path d='M898.45 386.00 L937.77 386.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M898.45 381.00 L898.45 391.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M937.77 381.00 L937.77 391.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='909.82' cy='386.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='392.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.010</text>
+<text x='38.00' y='441.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>2 + 3</text>
+<text x='105.00' y='441.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>APIC</text>
+<text x='214.00' y='441.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>3</text>
+<path d='M261.54 434.00 L574.23 434.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M261.54 429.00 L261.54 439.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M574.23 429.00 L574.23 439.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='399.20' cy='434.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='440.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−5.00</text>
+<path d='M849.76 434.00 L1032.42 434.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M849.76 429.00 L849.76 439.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M1032.42 429.00 L1032.42 439.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='972.70' cy='434.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='440.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.046</text>
+<text x='38.00' y='489.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>2 + 3</text>
+<text x='105.00' y='489.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>FLIP¹</text>
+<text x='214.00' y='489.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>2</text>
+<path d='M342.57 482.00 L525.79 482.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M342.57 477.00 L342.57 487.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M525.79 477.00 L525.79 487.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='418.41' cy='482.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='488.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−3.98</text>
+<path d='M861.49 482.00 L947.36 482.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M861.49 477.00 L861.49 487.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M947.36 477.00 L947.36 487.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='917.71' cy='482.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='488.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.014</text>
+<text x='38.00' y='537.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>2 + 3</text>
+<text x='105.00' y='537.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>FLIP¹</text>
+<text x='214.00' y='537.00' font-size='19' font-weight='700' fill='#182e39' text-anchor='middle'>3</text>
+<path d='M287.01 530.00 L497.48 530.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M287.01 525.00 L287.01 535.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<path d='M497.48 525.00 L497.48 535.00' fill='none' stroke='#007367' stroke-width='2.50'/>
+<circle cx='416.83' cy='530.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#007367'/><text x='667.00' y='536.00' font-size='19' font-weight='700' fill='#007367' text-anchor='end'>−4.06</text>
+<path d='M756.90 530.00 L1019.49 530.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M756.90 525.00 L756.90 535.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<path d='M1019.49 525.00 L1019.49 535.00' fill='none' stroke='#ba4526' stroke-width='2.50'/>
+<circle cx='975.72' cy='530.00' r='7.3' stroke='#fff' stroke-width='1.7' fill='#ba4526'/><text x='1124.00' y='536.00' font-size='19' font-weight='700' fill='#ba4526' text-anchor='end'>+0.047</text>
+<text x='38.00' y='591.00' font-size='19' font-weight='500' fill='#182e39' text-anchor='start'>Dots mark medians. Bars span the smallest to the largest paired change. Negative values indicate improvement.</text>
+<text x='38.00' y='620.00' font-size='17' font-weight='400' fill='#45616a' text-anchor='start'>¹ Fully filtered FLIP. Each row follows one mode of the pair over its own final cycle.</text>
+</g></svg>

@@ -1,6 +1,6 @@
 # Deluge and Optics 1.2 API
 
-`deluge.VERSION` and `optics.VERSION` are both `"1.2.2"`. The two libraries depend only on the Blood standard library at runtime. The [examples](README.md#use-the-solver-independently) cover a complete application. The [transfer study](docs/TRANSFER.md), [stability study](docs/STABILITY.md), [free-surface study](docs/FREE_SURFACE.md) and [1.1.0 audit](docs/AUDIT.md) cover numerical assumptions and measured limits.
+`deluge.VERSION` and `optics.VERSION` are both `"1.2.3"`. The two libraries depend only on the Blood standard library at runtime. The [examples](README.md#use-the-solver-independently) cover a complete application. The [transfer study](docs/TRANSFER.md), [stability study](docs/STABILITY.md), [free-surface study](docs/FREE_SURFACE.md) and [1.1.0 audit](docs/AUDIT.md) cover numerical assumptions and measured limits.
 
 ## Compatibility
 
@@ -21,8 +21,8 @@ Recreate the same grid, options, static geometry, boundaries and external body s
 Install from the tagged Git repository with Blood 0.0.22. `optics` depends on `deluge`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.2 --name=deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.2 --name=optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.3 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.3 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -38,7 +38,7 @@ Package {
             name: "deluge"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.2.2"
+                tag: "v1.2.3"
                 path: "fluid"
             }
             caps: [.Scheduler]
@@ -47,7 +47,7 @@ Package {
             name: "optics"
             source: .Git {
                 url: "https://github.com/orderandchaos-mkII/deluge-blood.git"
-                tag: "v1.2.2"
+                tag: "v1.2.3"
                 path: "render"
             }
             caps: [.Scheduler]
@@ -55,6 +55,23 @@ Package {
     ]
 }
 ```
+
+### Blood 0.0.26
+
+The release and its numerical tables use 0.0.22. We also test the source on [0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) with matching dependencies. The repository lock pins packages from 0.0.22. For a compatibility run, use a separate checkout of the full repository with 0.0.26 selected. Update that copy’s lock before running the preview. Use the version you are upgrading from. For a 0.0.25 project, replace `--from 0.0.22` below with `--from 0.0.25`.
+
+```sh
+tools/blood --version
+tools/blood pkg update
+tools/blood rewrite --to 0.0.26 --from 0.0.22
+tools/blood check
+tools/blood --frozen lint
+tools/blood --frozen test --engine native --guard --release
+```
+
+**Review field patterns by hand.** In a struct or enum variant pattern, `{ ACTIVE }` now binds a local value even if `ACTIVE` names a constant or unit variant. To compare against that name, write `{ ACTIVE: ACTIVE }`. This rule applies to patterns, including those inside `is` and `match`. Object construction keeps its original meaning. The [compiler comparison](research/balance/RECORD.md#compiler-comparison) shows a case where the preview proposes no edits and the program changes behaviour.
+
+Keep a single compiler version for a reproducible shot. The standing-wave demo uses `std.f32.sin_cos` to launch the liquid. Its output changed between 0.0.22 and 0.0.26. The [same-state tests](research/balance/RECORD.md#same-starting-state) quantify the effect. The demo now reports malformed input positions itself because the 0.0.26 runtime prints only the error type in this case.
 
 ---
 
@@ -83,7 +100,9 @@ All distances are in metres and time is in seconds. Use checked constructors for
 
 Read `sim.pressure[i]` for `i` in `sim.pressure_cells()`, converting each index to `u64`. The cells describe the liquid **before** marker advection. The pressure unit is $\rho_{ref} h / \Delta t$ in pascals for that substep. A checkpoint can hold pressure for a warm start without a current list of pressure cells. With `ghost_surface`, a lightly filled cell at the exposed edge of a pool may have markers and no pressure unknown. It still contributes mass to the velocity grid. Pressure increments can extend to marker-supported faces outside that domain. Those faces do not acquire pressure unknowns.
 
-With `ghost_surface` enabled, an interior cell without a marker centre can carry pressure if its deposited volume is at least 75% of a cell and each open face neighbour has at least 50%. A single well-supported crossing uses [neighbouring pressure heights](docs/ACCURACY.md#estimating-a-level-from-moving-markers). Thin layers and ambiguous corners keep the local rule. The extra working storage is about 64 bytes per resolved row before vector capacity and metadata. The solver reuses the pressure map for lookup.
+With `ghost_surface` enabled, an interior cell without a marker centre can carry pressure if its deposited volume is at least 75% of a cell and each open face neighbour has at least 50%. A single well-supported crossing uses [neighbouring pressure heights](docs/ACCURACY.md#estimating-a-level-from-moving-markers). The [lower bound on the distance to air](docs/BALANCE.md#pressure-at-the-waterline) is normally 0.001 cell. Near a well-supported, level crossing it can fall to 0.000001 cell along the normal. Thin layers and ambiguous corners keep the local rule. If a shortened cut carries a capillary jump, the [projection](docs/BALANCE.md#surface-tension) retains the small pressure difference for air faces. `sim.pressure` still returns full scaled pressure.
+
+On the measured arm64 build each liquid cell touching air takes 36 bytes for the surface row when the pressure boundary is active. A resolved height needs another 72 bytes for its column, links and work arrays. These counts exclude vector capacity, metadata and the separate curvature workspace. The solver reuses the pressure map for lookup.
 
 Under a pressure gradient the solver also adjusts marker positions by at most 1/32 cell per axis before travel and contact limits. [Small volume residuals near air](docs/ACCURACY.md#volume-correction-near-air) receive a weaker correction. With surface tension, the local capillary speed further limits the response to weak gradients. The correction leaves the transfer velocity alone. `ghost_surface` defaults to `false` and is enabled in `Options.water()`. Even in a filled tank the pressure mask comes from samples and can develop gaps. The [rotating tank](docs/ACCURACY.md#rotating-tank) illustrates the sensitivity to placement.
 
@@ -160,7 +179,7 @@ Create one `history = optics.SvgfHistory.new()` per camera. The call `history.re
 
 [`deluge.cabi`](extras/cabi/) implements the fixed 1.x host ABI in Blood. `deluge_abi_version()` returns `0x0100_0000`. The generated header preserves `SimConfigC`, `BoxC`, `RenderConfigC`, `LiquidC` and six exports. State is passed as checkpoint bytes owned by the caller. On `deluge_checkpoint_step` success the return value is the marker count and `out_ckp_len[0]` is the checkpoint byte count. On `-6` that slot reports the required **number of markers**, so allocate three floats per marker. On `-4` it reports the required **checkpoint bytes**. Retry with the original checkpoint. Each of those failures leaves both output buffers intact.
 
-The release includes the [generated host header](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/deluge.h) and a [WebAssembly module](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.2/deluge.wasm) for runtimes with SIMD128. The module needs no imports. A WebAssembly host should allocate in linear memory and refresh typed array views after any call that can grow it. See the [executable host example](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.2.2/.github/workflows/ci.yml) for buffer lengths, checkpoint retry and rendering.
+The release includes the [generated host header](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/deluge.h) and a [WebAssembly module](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/deluge.wasm) for runtimes with SIMD128. The module needs no imports. A WebAssembly host should allocate in linear memory and refresh typed array views after any call that can grow it. See the [executable host example](https://github.com/orderandchaos-mkII/deluge-blood/blob/v1.2.3/.github/workflows/ci.yml) for buffer lengths, checkpoint retry and rendering.
 
 [`deluge.gpu`](extras/gpu/) provides shared buffer layouts, Metal and WGSL preview kernels, active-block classification and a fixed-point WGSL transfer example. [The demo](demos/README.md#interactive-webgpu-preview) captures a field in Blood and renders it in a browser. The full solver and reference renderer run on the CPU.
 

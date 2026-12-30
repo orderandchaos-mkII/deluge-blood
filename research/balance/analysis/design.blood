@@ -1,0 +1,195 @@
+// Expand the Cartesian products independently of the shell run manifests.
+// These keys also prevent an accidental mismatch of the two members of a pair.
+namespace balance
+
+priv const METHODS: [str;2] = ["apic","filtered"]
+priv const LAYOUTS: [str;4] = ["lattice","ordinary","mirrored","fixed"]
+priv const SIGNS: [str;2] = ["plus","minus"]
+priv const TENSIONS: [str;2] = ["0.0","7.28e-5"]
+
+priv fn rest_design() -> Design {
+    let d = Design { header:REST }
+    for q in [2u64,4] {
+        for depth in 32..104u64 {
+            if (depth/8)%4 != 0 { continue }
+            for method in METHODS {
+                let id = "$q\t$depth\t$method"
+                d.keys.push("$id\tlattice\t0.0\t0")
+                for shift in ["0.36","0.72"] {
+                    for seed in [45007u64,90731,1046527,1453009] {
+                        for layout in ["ordinary","fixed","mirrored"] { d.keys.push("$id\t$layout\t$shift\t$seed") }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn square_design() -> Design {
+    let d = Design { header:SQUARE }
+    for method in METHODS {
+        for n in [16u64,32] {
+            for depth in 1..=3u64 {
+                for seed in [0u64,6791] {
+                    for mode in ["0\t1","1\t1","2\t1","1\t2"] {
+                        d.keys.push("$method\t$n\t$depth\t$seed\t$mode")
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn turn_design() -> Design {
+    let d = Design { header:TURN }
+    for n in [16u64,32] {
+        for depth in 1..=3u64 {
+            for method in METHODS {
+                let id = "$n\t$depth\t$method"
+                d.keys.push("$id\tlattice\t0")
+                for seed in [6791u64,45007,90731] {
+                    for kind in ["ordinary","mirrored"] { d.keys.push("$id\t$kind\t$seed") }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn reference_design() -> Design {
+    let d = Design { header:REFERENCE }
+    for first in [1u64,2] {
+        for sign in SIGNS {
+            for n in [24u64,32] {
+                for steps in [768u64,1536] {
+                    for w in 1..=8u64 {
+                        for m in [first,first+1] { d.keys.push("$first\t$sign\t$n\t$steps\t$w\t$m") }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn mix_design(name: str) -> Design {
+    assert name == "mix" || name == "double" || name == "held"
+    let d = Design { header:MIXED,repeat:16 }
+    let steps = if name == "double" { 384u64 } else { 192u64 }
+    for n in [16u64,24,32,48] {
+        if (name == "held") != (n == 24 || n == 48) { continue }
+        for first in [1u64,2] {
+            for sign in SIGNS {
+                for method in METHODS {
+                    let id = "$first\t$sign\t$n\t$method"
+                    if name == "held" {
+                        for seed in [2449003u64,3661019] { d.keys.push("$id\tordinary\t$seed\t$steps") }
+                        continue
+                    }
+                    d.keys.push("$id\tlattice\t0\t$steps")
+                    for seed in [45007u64,90731,1046527] {
+                        if steps == 384 && seed != 45007 { continue }
+                        for kind in ["ordinary","mirrored"] { d.keys.push("$id\t$kind\t$seed\t$steps") }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn sweep_design() -> Design {
+    let d = Design { header:EDGE }
+    for k in [4u64,8,12] {
+        for mm in [10u64,1000] {
+            for q in [2u64,4] {
+                for method in METHODS {
+                    for order in ["forward","reverse"] {
+                        let id = "16\t$mm\t$k\t$q\t$method\t$order"
+                        d.keys.push("$id\t0.0")
+                        for step in [1u64,2,8,16,24,28,30,31,32,33,34,36,40,48,64,128,512,1024,2048,4096,8192] {
+                            let offset = step.to_f32()/2097152.0
+                            d.keys.push("$id\t$offset")
+                            d.keys.push("$id\t-$offset")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn scale_design() -> Design {
+    let d = Design { header:EDGE }
+    for n in [8u64,16,32,64,128,256] {
+        for mm in [10u64,73,1000] {
+            for q in [2u64,4] {
+                for method in METHODS {
+                    for order in ["forward","reverse"] {
+                        for k in [n/4,n/2,3*n/4] { d.keys.push("$n\t$mm\t$k\t$q\t$method\t$order\t0.0") }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn limit_design() -> Design {
+    let d = Design { header:LIMIT }
+    for depth in [36u64,68,100] {
+        for method in METHODS {
+            for pc in ["mic","mg"] {
+                for sigma in TENSIONS {
+                    let id = "$depth\t$method\t$pc\t$sigma"
+                    d.keys.push("$id\twarm\t0.0")
+                    for a in ["0.0","1e-5","0.002","0.01"] { d.keys.push("$id\tcold\t$a") }
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn partial_design() -> Design {
+    let d = Design { header:LIMIT }
+    for layer in [32u64,64] {
+        for depth in layer..layer+8 {
+            for method in METHODS {
+                for a in ["0.0","1e-5","0.0001","0.0003","0.001","0.002","0.01"] {
+                    d.keys.push("$depth\t$method\tmg\t0.0\tcold\t$a")
+                }
+            }
+        }
+    }
+    d
+}
+
+priv fn shelf_design() -> Design {
+    let d = Design { header:SHELF }
+    for n in [16u64,32] {
+        for mm in [10u64,25,100] {
+            for method in METHODS {
+                for pc in ["mic","mg"] {
+                    for sigma in TENSIONS {
+                        for rise in [-4.0f32,-2.0,-1.0,0.0,1.0,2.0,4.0] {
+                            d.keys.push("$n\t$mm\t$method\t$pc\t$sigma\t$rise")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+test "the planned grids include each lattice once per condition" {
+    assert rest_design().keys.len() == 2400 && turn_design().keys.len() == 84 && square_design().keys.len() == 96
+    assert reference_design().keys.len() == 256 && mix_design("mix").keys.len() == 112
+    assert mix_design("double").keys.len() == 48 && mix_design("held").keys.len() == 32
+    assert sweep_design().keys.len() == 2064 && scale_design().keys.len() == 432
+    assert limit_design().keys.len() == 120 && partial_design().keys.len() == 224 && shelf_design().keys.len() == 336
+}

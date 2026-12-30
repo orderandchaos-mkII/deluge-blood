@@ -1,0 +1,72 @@
+namespace balance
+
+priv fn offset_design() -> Design {
+    let d = Design { header:"h\tk\tprojection\tstart\tratio\twet\tshifted\titerations\thead_max\tface_max\tmarker\tmeasured\treported" }
+    for h in ["0.00048828125","0.000625"] {
+        for k in [4u64,8,12] {
+            for projection in ["mic","mg","density"] {
+                for start in ["cold","warm"] {
+                    for ratio in ["0.0","0.25","1.0","4.0","16.0"] {
+                        d.keys.push("$h\t$k\t$projection\t$start\t$ratio")
+                    }
+                }
+            }
+        }
+    }
+    d
+}
+
+test "uniform pressure design distinguishes both preconditioners and the density solve" {
+    let d = offset_design()
+    assert d.keys.len() == 180
+    assert d.keys[0] == "0.00048828125\t4\tmic\tcold\t0.0"
+    assert d.keys[179] == "0.000625\t12\tdensity\twarm\t16.0"
+}
+
+// Rejecting a constant pressure difference is a regression even if
+// subtracting the jump leaves an accurate head. Check velocities too.
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    assert args.len() == 2
+    let d = offset_design()
+    let a = load(args[0],"absolute",d)?
+    let b = load(args[0],"current",d)?
+    let fields = ["iterations","head_max","face_max","marker","measured","reported"]
+    let out = HEADER.clone()
+    let positive = Vec.new<u64>()
+    let active = Vec.new<u64>()
+    for i in 0..b.rows.len() {
+        let wet = index(b,i,"wet")
+        let full = 64*index(b,i,"k")
+        assert wet >= full && wet <= full+64
+        assert index(a,i,"wet") == wet && index(a,i,"shifted") == 0
+        assert index(a,i,"iterations") < 200 && index(b,i,"iterations") < 200
+        // Only wet samples at the half layer can acquire a short cut.
+        // With a nonzero imposed jump each of those rows must shift,
+        // even when roundoff keeps only part of the layer.
+        let shifted = index(b,i,"shifted")
+        if get(b,i,"ratio") > 0.0 {
+            assert shifted == wet-full
+            positive.push(i)
+        } else { assert shifted == 0 }
+        if shifted > 0 { active.push(i) }
+        for field in fields {
+            let x = get(a,i,field)
+            let y = get(b,i,field)
+            assert x >= 0.0 && y >= 0.0
+            if shifted == 0 { assert x == y }
+        }
+        assert get(b,i,"face_max") < 0.0001 && get(b,i,"marker") < 0.0001
+        assert get(b,i,"measured") < 0.0001 && get(b,i,"head_max") < 0.0002
+    }
+    assert active.len() > 0 && positive.len() == 144
+    rows(mut out,"offset\tpositive",a,b,positive,fields)
+    rows(mut out,"offset\tshifted",a,b,active,fields)
+    for amount in [0.0f64,0.25,1.0,4.0,16.0] {
+        let take = Vec.new<u64>()
+        for i in 0..b.rows.len() { if get(b,i,"ratio") == amount { take.push(i) } }
+        assert take.len() == 36
+        rows(mut out,"offset\t$amount",a,b,take,fields)
+    }
+    write(args[1],"summary.tsv",out)?
+}

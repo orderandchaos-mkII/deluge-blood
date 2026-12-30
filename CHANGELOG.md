@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.3 (2026-12-30)
+
+This patch fixes false sideways motion in level pools with `ghost_surface` enabled. The public APIs, options, renderer, file formats and host ABI are unchanged.
+
+- [Adapt the minimum pressure distance](docs/BALANCE.md#pressure-at-the-waterline) to well-supported level surfaces crossing a pressure centre. Avoid a spurious sideways gradient when two nearly half-full samples round in opposite directions.
+- Solve for [pressure relative to the capillary jump](docs/BALANCE.md#surface-tension) on shortened cuts, preserve the small air-side difference and restore scaled pressure for callers.
+- Exercise pressure assembly with [240 model states](fluid/centre_model_tests.blood) and [regressions](fluid/centre_tests.blood) for stale guesses, phase inertia and parallel stepping.
+- Publish [still-water, rotation and mixed-wave comparisons](docs/BALANCE.md) and [Blood reproduction tools](research/balance/README.md). Mirrored seeding remains experimental. The release checks run 2,064 surface crossings and 336 level and stepped pools and [180 paired boundary-pressure tests](research/balance/README.md#impose-a-uniform-boundary-pressure), then rebuild both figures and the paired summaries.
+- Declare the viewer’s direct `terminal` and `ui.tokens` dependencies and test [Blood 0.0.26](API.md#blood-0026) alongside the pinned 0.0.22 release toolchain. Preserve the rejected input position in the wave demo across both runtimes. A [checkpoint comparison](research/balance/RECORD.md#same-starting-state) separates changes in the initial velocities from changes during simulation.
+
 ## v1.2.2 (2026-12-29)
 
 This patch publishes the [standing-wave study](docs/DAMPING.md) and checks its results during release verification. The study measures v1.2.1. The solver, renderer, defaults, file formats and host ABI are unchanged.

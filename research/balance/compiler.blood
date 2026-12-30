@@ -1,0 +1,73 @@
+// In a temporary build, save the initial state, the two trigonometric
+// values used per marker, and the uncompressed final checkpoint.
+namespace waves
+
+priv fn payload(bytes: [u8]) -> Vec<u8> {
+    assert bytes.len() >= 12
+    let size = std.bytes.load_u32_le(bytes,8).to_u64()
+    assert size <= 536_870_912
+    let raw: Option<Vec<u8>> = try std.compress.zstd.decompress(bytes[12..],size)
+    let .Some(data) = raw else { assert false; return Vec.new<u8>() }
+    assert data.len() == size && std.hash.crc32(data) == std.bytes.load_u32_le(bytes,4)
+    data
+}
+
+priv fn read_sample(b: [u8],i: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(b,i))
+}
+
+priv fn freeze_inputs(mut s: deluge.Solver,k: f32,base: f32) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let checkpoint = s.save_checkpoint()
+    let n = s.particles.len()
+    let raw = payload(checkpoint)
+    assert checkpoint[3] == 49 && std.bytes.load_u64_le(raw,44) == n
+    let trig = Vec.with_capacity<u8>(8*n)
+    for i in 0..n {
+        let (si,co) = std.f32.sin_cos(k*read_sample(raw,68+24*i+4))
+        trig.push_u32_le(std.f32.to_bits(si))
+        trig.push_u32_le(std.f32.to_bits(co))
+    }
+    // An empty source selects the unmodified, native initial condition.
+    let saved = std.sys.Fs.read("source.ckp")?
+    if saved.is_empty() {
+        std.sys.Fs.write_atomic("initial.ckp",checkpoint)?
+        std.sys.Fs.write_atomic("trig.bin",trig)?
+        return
+    }
+    // External checkpoints are generated locally by the paired driver.
+    let old = payload(saved)
+    let table = std.sys.Fs.read("source.bin")?
+    assert table.len() == trig.len() && old.len() == raw.len()
+    // CKP1 has a 68-byte header and six f32 values per marker.
+    // Recompute both sets of velocities with this compiler. Only the
+    // two supplied trigonometric values may differ in the formula.
+    let functions = 0u64
+    let changed = 0u64
+    let maximum = 0.0f32
+    for i in 0..n {
+        let p = 68+24*i
+        let hi = std.f32.exp(k*read_sample(raw,p+8))
+        let lo = 1.0/hi
+        let v0 = -base*read_sample(table,8*i)*(hi+lo)
+        let w0 = base*read_sample(table,8*i+4)*(hi-lo)
+        let v1 = -base*read_sample(trig,8*i)*(hi+lo)
+        let w1 = base*read_sample(trig,8*i+4)*(hi-lo)
+        assert v0 == read_sample(old,p+16) && w0 == read_sample(old,p+20)
+        assert v1 == read_sample(raw,p+16) && w1 == read_sample(raw,p+20)
+        if std.bytes.load_u64_le(table,8*i) != std.bytes.load_u64_le(trig,8*i) { functions += 1 }
+        let dv = std.f32.abs(v0-v1)
+        let dw = std.f32.abs(w0-w1)
+        maximum = std.num.max(maximum,std.num.max(dv,dw))
+        if dv > 0.0 || dw > 0.0 { changed += 1 }
+        for j in 16..24u64 { raw[p+j] = old[p+j] }
+    }
+    // Require bitwise equality in every other field, including positions.
+    assert raw == old
+    let loaded = try { s.load_checkpoint(saved)?; true } catch { deluge.Error { .. } => false }
+    assert loaded && payload(s.save_checkpoint()) == old
+    std.sys.Stdio.eprintln("markers $n, different trig pairs $functions, different velocities $changed, peak change $maximum")
+}
+
+priv fn save_final(s: deluge.Solver) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("final.bin",payload(s.save_checkpoint()))?
+}

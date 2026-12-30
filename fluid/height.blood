@@ -3,6 +3,8 @@
 // See docs/ACCURACY.md for the sampling model and filter response.
 namespace deluge
 
+priv const DEFAULT_MIN_CUT: f32 = 0.001
+
 @derive(Copy)
 priv struct HeightColumn {
     cell: u32
@@ -13,6 +15,7 @@ priv struct HeightColumn {
     taper: f32
     air_diagonal: f32
     correction: f32 = 0.0
+    min_cut: f32 = DEFAULT_MIN_CUT
 }
 
 priv struct HeightWorkspace {
@@ -51,6 +54,27 @@ priv fn tangent_cells(col: HeightColumn,g: Grid) -> [u64;4] {
     let a = strides[(col.normal+1)%3]
     let b = strides[(col.normal+2)%3]
     [i-a,i+a,i-b,i+b]
+}
+
+// A level interface through a pressure centre deposits (1, 1/2, 0)
+// along the normal. Roundoff can split this level across two rows.
+// A 0.001-cell floor on only the upper row would manufacture a step.
+// Relax it continuously with the largest departure from this profile
+// over the column and its open transverse neighbours. The difference
+// between the middle samples also bounds the slope of a missing link.
+@overflow(wrap)
+priv fn centre_cut_floor(c: [f32],solid: [u8],col: HeightColumn,g: Grid) -> f32 {
+    let i = col.cell.to_u64()
+    let d = col.step
+    let scale = std.num.max(std.f32.abs(c[i-d]-1.0),c[i+d])
+    scale = std.num.max(scale,std.f32.abs(c[i]-0.5))
+    for j in tangent_cells(col,g) {
+        if solid[j] != 0 { continue }
+        if solid[j-d] != 0 || solid[j+d] != 0 { return DEFAULT_MIN_CUT }
+        scale = std.num.max(scale,std.f32.abs(c[j]-c[i]))
+        scale = std.num.max(scale,std.num.max(std.f32.abs(c[j-d]-1.0),c[j+d]))
+    }
+    cap(scale,0.000001,DEFAULT_MIN_CUT)
 }
 
 // The next column can end one cell higher or lower. Require a continuous
@@ -147,7 +171,7 @@ priv fn filter_heights(mut h: HeightWorkspace,affine: bool,carry: f32,g: Grid) {
     }
     for r in 0..h.columns.len() {
         let height = h.columns[r].height+0.875*h.delta[r]
-        h.columns[r].height = cap(height,0.001,1.0)
+        h.columns[r].height = cap(height,h.columns[r].min_cut,1.0)
     }
 }
 
@@ -172,10 +196,19 @@ priv fn resolve_heights(mut surf: SurfacePressure,mut ids: [u32],solid: [u8],wet
         let cells = tangent_cells(col,g)
         for k in 0..4u64 {
             let other = surf.heights.adjacent[r][k].to_u64()
-            if other == r || wet[cells[k]] != 0 || wet[cells[k^1]] == 0 { continue }
-            let gap = 1.0-surf.heights.columns[other].height
+            if wet[cells[k]] != 0 || wet[cells[k^1]] == 0 || solid[cells[k]] != 0 { continue }
+            // A lower neighbour just below half volume can miss the
+            // link test by one rounding error. Estimate its distance
+            // from the same half-volume plane. Never divide the two
+            // raw near-zero deficits to obtain the sideways cut.
+            let gap = 0.0f32
+            if other != r {
+                gap = 1.0-surf.heights.columns[other].height
+            } else if col.height < DEFAULT_MIN_CUT {
+                gap = std.num.max(0.0f32,0.5-surf.color[cells[k]])
+            } else { continue }
             let cut = col.height/(col.height+gap)
-            w[(col.normal+1+k/2)%3] = base/cap(cut,0.001,1.0)
+            w[(col.normal+1+k/2)%3] = base/cap(cut,DEFAULT_MIN_CUT,1.0)
         }
         // The row already holds the second contribution of any double
         // face. Form the diagonal once, after every conductance is known.

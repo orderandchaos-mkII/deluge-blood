@@ -1,0 +1,81 @@
+namespace balance
+
+priv const TIME_HEADER: str = "block\tround\tposition\tcommand\tarm\tcells\treal_s\tuser_s\tsys_s"
+
+priv const COUNT_HEADER: str = "block\tround\tposition\tcommand\tarm\tcells\tinstructions\tcycles\tpeak_bytes"
+
+priv fn job(block: u64,id: u64) -> str {
+    let half = if block == 32 { "half-apic" } else { "half-filtered" }
+    ["apic","flip","filtered",half][id%4].clone()
+}
+
+priv fn schedule(round: u64,pos: u64) -> u64 {
+    let k = if pos%2 == 0 { (8-pos/2)%8 } else { (pos+1)/2 }
+    (k+round)%8
+}
+
+test "balanced command order covers positions and directed neighbours" {
+    let at = [[0u64;8];8]
+    let adjacent = [[0u64;8];8]
+    for round in 0..8u64 {
+        for pos in 0..8u64 {
+            let id = schedule(round,pos)
+            at[id][pos] += 1
+            if pos > 0 { adjacent[schedule(round,pos-1)][id] += 1 }
+        }
+    }
+    for i in 0..8u64 {
+        for j in 0..8u64 {
+            assert at[i][j] == 1
+            assert adjacent[i][j] == (if i == j { 0u64 } else { 1u64 })
+        }
+    }
+}
+
+test "second hardware counter pass swaps solvers at every position" {
+    for pos in 0..8u64 { assert schedule(4,pos) == (schedule(0,pos)+4)%8 }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    assert args.len() == 2
+    let lines = std.text.lines(std.sys.Fs.read_text(args[0])?)
+    assert !lines.is_empty()
+    let hardware = lines[0] == COUNT_HEADER
+    assert hardware || lines[0] == TIME_HEADER
+    let rounds = if hardware { 2u64 } else { 8u64 }
+    let columns = if hardware { 3u64 } else { 2u64 }
+    let stride = if hardware { 4u64 } else { 1u64 }
+    assert lines.len() == 1+2*rounds*8
+    let columns_by_name = std.text.split(lines[0],"\t")
+    let out = HEADER.clone()
+    for b in 0..2u64 {
+        let n = 32+16*b
+        let times = [[[0.0f64;3];8];8]
+        for round in 0..rounds {
+            for pos in 0..8u64 {
+                let id = schedule(stride*round,pos)
+                let row = std.text.split(lines[1+(b*rounds+round)*8+pos],"\t")
+                assert row.len() == 9 && row[0] == "$n" && row[1] == "${round+1}" && row[2] == "${pos+1}"
+                assert row[3] == job(n,id) && row[4] == (if id < 4 { "baseline" } else { "current" })
+                assert row[5] == (if id%4 == 3 { "16" } else { "$n" })
+                for field in 0..columns {
+                    let v = number(row[6+field])?
+                    assert v > 0.0
+                    if hardware { assert v < 9.0e15 && v.to_u64().to_f64() == v }
+                    times[id][round][field] = v
+                }
+                if !hardware { assert number(row[8])? >= 0.0 }
+            }
+        }
+        for id in 0..4u64 {
+            for field in 0..columns {
+                let p = Pairs { relative:true }
+                let metric = columns_by_name[6+field]
+                for round in 0..rounds { record(mut p,times[id][round][field],times[id+4][round][field]) }
+                report(mut out,"block$n\t${job(n,id)}",metric,mut p)
+            }
+        }
+    }
+    write(args[1],"cost.tsv",out)?
+}

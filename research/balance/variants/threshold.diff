@@ -1,0 +1,46 @@
+--- a/fluid/capillary.blood
++++ b/fluid/capillary.blood
+@@ -127,0 +128,29 @@
++// A level interface through a pressure sample deposits 1, 1/2, 0
++// along the normal. Float32 scatter may put neighbouring copies of
++// 1/2 on different sides of the comparison. Use the full cut from the
++// inside in this narrow case. The indicator itself remains unmodified.
++priv const CENTRE_TOLERANCE: f32 = 1.0/65536.0
++
++@inline
++@overflow(wrap)
++priv fn centre_plane(c: [f32],solid: [u8],wet: [u8],mid: u64,inner: u64,outer: u64,a: u64,b: u64) -> bool {
++    if solid[inner] != 0 || wet[inner] == 0 || solid[outer] != 0 || wet[outer] != 0 ||
++       std.f32.abs(c[inner]-1.0) > CENTRE_TOLERANCE || c[outer] > CENTRE_TOLERANCE { return false }
++    for j in [mid-a,mid+a,mid-b,mid+b] {
++        if solid[j] == 0 && std.f32.abs(c[j]-0.5) > CENTRE_TOLERANCE { return false }
++    }
++    true
++}
++
++@overflow(wrap)
++priv fn at_centre_plane(c: [f32],solid: [u8],wet: [u8],g: Grid,i: u64) -> bool {
++    let stride = [1u64,g.nx,g.slab]
++    for axis in 0..3u64 {
++        let d = stride[axis]
++        let a = stride[(axis+1)%3]
++        let b = stride[(axis+2)%3]
++        if centre_plane(c,solid,wet,i,i-d,i+d,a,b) || centre_plane(c,solid,wet,i,i+d,i-d,a,b) { return true }
++    }
++    false
++}
++
+@@ -158 +187,7 @@
+-        if c[i] >= 0.5 { continue }
++        if c[i] >= 0.5 {
++            if c[i] <= 0.5+CENTRE_TOLERANCE && at_centre_plane(c,s.solid,s.occupied,g,i) {
++                s.active[count] = i.to_u32()
++                count += 1
++            }
++            continue
++        }
+@@ -345,0 +381,4 @@
++    // Recover the full one-cell cut when the centre on the outside
++    // was removed at the half-volume tie. Use the same plane test.
++    if c[outer] >= 0.5 && c[outer] <= 0.5+CENTRE_TOLERANCE &&
++       centre_plane(c,solid,wet,outer,i,outer+outer-i,a,b) { return 1.0 }

@@ -1,0 +1,127 @@
+// Access the original assembly after the solve, before a second step
+// can change it. The experiment uses no surface tension or curvature.
+namespace deluge
+
+// Integral of a unit-width tent from minus infinity up to t.
+// At the floor the missing tail folds into the first sample.
+priv fn wet_hat(t: f64) -> f64 {
+    if t <= -1.0 { return 0.0 }
+    if t < 0.0 { return 0.5*(t+1.0)*(t+1.0) }
+    if t < 1.0 { return 1.0-0.5*(1.0-t)*(1.0-t) }
+    1.0
+}
+
+pub struct FirstHead {
+    pub color_max: f64 = 0.0
+    pub color_rms: f64 = 0.0
+    pub top_min: u64
+    pub top_max: u64 = 0
+    pub outside: u64 = 0
+    pub bias: f64 = 0.0
+    pub centred: f64 = 0.0
+    pub rms: f64 = 0.0
+    pub maximum: f64 = 0.0
+    pub residual: f64
+}
+
+pub fn Solver.inspect_rest(s: Solver,depth: f64,dt: f32) -> FirstHead {
+    assert s.tick == 1 && s.config.surface_tension == 0.0 && s.config.ghost_surface
+    let g = s.grid
+    let cols = (g.nx-4)*(g.ny-4)
+    let scale = (s.config.gravity*dt).to_f64()
+    let q = FirstHead { top_min:g.nz,residual:s.stats.final_rms.to_f64()/scale }
+    let mean = 0.0f64
+    let m2 = 0.0f64
+    let visited = 0u64
+    let total = 0u64
+    for j in 2..g.ny-2 {
+        for i in 2..g.nx-2 {
+            let top = 0u64
+            for k in 2..g.nz-2 {
+                let cell = i+g.nx*j+g.slab*k
+                let value = s.surface_pressure.color[cell].to_f64()
+                let target = wet_hat(depth-(k.to_f64()-1.5))
+                let diff = value-target
+                q.color_max = std.num.max(q.color_max,std.f64.abs(diff))
+                q.color_rms += diff*diff
+                if s.occupied[cell] != 0 {
+                    assert k == 2 || top+1 == k
+                    top = k
+                    total += 1
+                }
+            }
+            assert top >= 2
+            q.top_min = std.num.min(q.top_min,top-2)
+            q.top_max = std.num.max(q.top_max,top-2)
+            let cut = depth-(top.to_f64()-1.5)
+            if cut < 0.0 || cut > 1.0 { q.outside += 1 }
+            let error = s.pressure[i+g.nx*j+g.slab*top].to_f64()/scale-cut
+            q.maximum = std.num.max(q.maximum,std.f64.abs(error))
+            q.rms += error*error
+            visited += 1
+            let delta = error-mean
+            mean += delta/visited.to_f64()
+            m2 += delta*(error-mean)
+        }
+    }
+    assert total == s.wet && visited == cols
+    q.bias = mean
+    q.centred = std.f64.sqrt(std.num.max(0.0f64,m2)/cols.to_f64())
+    q.rms = std.f64.sqrt(q.rms/cols.to_f64())
+    q.color_rms = std.f64.sqrt(q.color_rms/(cols*(g.nz-4)).to_f64())
+    assert std.f64.is_finite(q.color_rms) && std.f64.is_finite(q.rms) && std.f64.is_finite(q.residual)
+    q
+}
+
+test "balance study exact volume integrals telescope at fractional fill heights" {
+    for k in 8..96u64 {
+        let height = k.to_f64()/8.0
+        let sum = 0.0f64
+        for i in 0..16u64 { sum += wet_hat(height-i.to_f64()-0.5) }
+        assert sum == height
+    }
+}
+
+// Inspect the layer that contains the surface. Its horizontal velocity
+// should vanish in a pool at rest. Include only mobile faces with mass.
+@derive(Copy)
+pub struct InterfaceCheck {
+    pub upper: u64 = 0
+    pub low: f32 = 2.0
+    pub high: f32 = 0.0
+    pub sideways: f32 = 0.0
+    pub vertical: f32 = 0.0
+    pub lateral_weight: f32 = 0.0
+}
+
+pub fn Solver.inspect_layer(s: Solver,layer: u64,dt: f32) -> InterfaceCheck {
+    let g = s.grid
+    assert s.tick == 1 && layer > 0 && layer < g.nz-5 && s.config.surface_tension == 0.0
+    let q = InterfaceCheck {}
+    let scale = s.config.gravity*dt
+    for y in 2..g.ny-2 {
+        for x in 2..g.nx-2 {
+            let i = x+g.nx*y+g.slab*(layer+2)
+            let c = s.surface_pressure.color[i]
+            q.low = std.num.min(q.low,c)
+            q.high = std.num.max(q.high,c)
+            if s.occupied[i] != 0 { q.upper += 1 }
+            for d in 0..2u64 {
+                if (d == 0 && x == 2) || (d == 1 && y == 2) || s.mass[3*i+d] <= FACE_EPSILON { continue }
+                q.sideways = std.num.max(q.sideways,std.f32.abs(s.velocity[3*i+d])/scale)
+            }
+            for face in [3*i+2,3*(i+g.slab)+2] {
+                if s.mass[face] > FACE_EPSILON {
+                    q.vertical = std.num.max(q.vertical,std.f32.abs(s.velocity[face])/scale)
+                }
+            }
+        }
+    }
+    for row in s.surface_pressure.rows {
+        if row.cell.to_u64()/g.slab == layer+2 {
+            q.lateral_weight = std.num.max(q.lateral_weight,std.num.max(row.w[0],row.w[1]))
+        }
+    }
+    assert q.low <= q.high && std.f32.is_finite(q.sideways) && std.f32.is_finite(q.vertical)
+    q
+}

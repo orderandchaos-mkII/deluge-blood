@@ -1,0 +1,141 @@
+namespace balance
+
+priv fn check_rest(t: Table) {
+    let followed = 0u64
+    for i in 0..t.rows.len() {
+        let q = index(t,i,"q")
+        let depth = index(t,i,"depth8")
+        let seed = index(t,i,"seed")
+        let follow = (q == 2 || depth/8 == 8) && (seed == 0 ||
+            (seed <= 90731 && get(t,i,"jitter") == 0.72))
+        let steps = index(t,i,"steps")
+        assert steps == (if follow { 192u64 } else { 1u64 })
+        if follow { followed += 1 }
+        assert index(t,i,"markers") == 64*q*q*((depth*q+7)/8)
+        assert get(t,i,"dt") > 0.0 && index(t,i,"outside") <= 64
+        assert index(t,i,"top_min") <= index(t,i,"top_max") && index(t,i,"top_max") < 16
+        let bias = get(t,i,"bias")
+        let centred = get(t,i,"centred")
+        let rms = get(t,i,"head_rms")
+        assert abs(bias*bias+centred*centred-rms*rms) < 1.0e-12
+        assert rms <= get(t,i,"head_max")+1.0e-12 && get(t,i,"color_rms") <= get(t,i,"color_max")
+        let peak = get(t,i,"peak")
+        assert peak >= get(t,i,"first") && peak >= get(t,i,"last")
+        if !follow { assert peak == get(t,i,"first") && peak == get(t,i,"last") }
+    }
+    assert followed == 448
+}
+
+priv fn placements(mut out: str,t: Table,version: str) {
+    for q in [2u64,4] {
+        for side in [1u64,2] {
+            let layout = if side == 1 { "fixed" } else { "mirrored" }
+            let label = "$version-$layout\tq$q"
+            for field in ["color_max","centred","head_rms","head_max","first","peak","last","centre_drift"] {
+                let all = Pairs {}
+                let follow = Pairs {}
+                let col = column(t,field)
+                for i in 0..t.rows.len() {
+                    if index(t,i,"q") != q || index(t,i,"layout") != 1 { continue }
+                    let j = i+side
+                    assert index(t,i,"seed") == index(t,j,"seed") && index(t,j,"layout") == 4-side
+                    if field != "peak" && field != "last" && field != "centre_drift" {
+                        record(mut all,t.rows[i][col],t.rows[j][col])
+                    }
+                    if index(t,i,"steps") == 192 { record(mut follow,t.rows[i][col],t.rows[j][col]) }
+                }
+                if !all.a.is_empty() {
+                    assert all.a.len() == 384
+                    report(mut out,"$label-all",field,mut all)
+                }
+                assert follow.a.len() == (if q == 2 { 96u64 } else { 32u64 })
+                report(mut out,"$label-period",field,mut follow)
+            }
+        }
+    }
+}
+
+priv fn equilibrium(mut out: str,a: Table,b: Table) {
+    check_rest(a)
+    check_rest(b)
+    placements(mut out,a,"base")
+    placements(mut out,b,"patch")
+    for layout in 0..4u64 {
+        let name = LAYOUTS[layout]
+        let sample = Vec.new<u64>()
+        let period = Vec.new<u64>()
+        let half = Vec.new<u64>()
+        for i in 0..a.rows.len() {
+            if index(a,i,"layout") != layout { continue }
+            sample.push(i)
+            if index(a,i,"steps") == 192 { period.push(i) }
+            if index(a,i,"depth8")%8 == 4 { half.push(i) }
+        }
+        let fields = ["color_max","outside","bias","centred","head_rms","head_max","residual","first"]
+        rows(mut out,"rest\t$name",a,b,sample,fields)
+        rows(mut out,"half\t$name",a,b,half,fields)
+        rows(mut out,"period\t$name",a,b,period,["first","peak","last","last_rms","centre_drift"])
+    }
+}
+
+// The prior study calls the tagged implementation 'base' in square.tsv.
+// Compare both unrotated directions before looking at the rotated result.
+priv fn previous(mut out: str,t: Table,square: Table) {
+    let amplitude = Pairs {}
+    let phase = Pairs {}
+    let speed = Pairs {}
+    for i in 0..t.rows.len() {
+        let layout = index(t,i,"layout")
+        let seed = index(t,i,"seed")
+        if layout == 2 || (seed != 0 && seed != 6791) { continue }
+        for j in 0..square.rows.len() {
+            if seed != index(square,j,"seed") || index(t,i,"n") != index(square,j,"cells") ||
+               index(t,i,"method") != index(square,j,"transfer") ||
+               index(t,i,"depth_quarters") != index(square,j,"depth_quarters") { continue }
+            let x = index(square,j,"mx")
+            if x+index(square,j,"my") != 3 { continue }
+            let dir = if x == 2 { "a" } else { "b" }
+            assert index(t,i,"markers") == index(square,j,"markers")
+            assert index(t,i,"steps") == index(square,j,"base-steps")
+            assert abs(get(t,i,"period")-get(square,j,"base-period_seconds")) < 1.0e-12
+            assert abs(get(t,i,"${dir}_period")-get(square,j,"base-period_ratio")) < 1.0e-4
+            record(mut amplitude,get(square,j,"base-harmonic_amplitude"),get(t,i,"${dir}_amplitude"))
+            record(mut phase,get(square,j,"base-phase_cycles"),get(t,i,"${dir}_phase"))
+            record(mut speed,get(square,j,"base-max_speed_ratio"),get(t,i,"${dir}_peak"))
+        }
+    }
+    assert amplitude.a.len() == 48
+    report(mut out,"published\tsquare","amplitude",mut amplitude)
+    report(mut out,"published\tsquare","phase",mut phase)
+    report(mut out,"published\tsquare","peak",mut speed)
+}
+
+priv fn rotation(mut out: str,a: Table,b: Table,square: Table) {
+    previous(mut out,a,square)
+    for layout in 0..3u64 {
+        let name = LAYOUTS[layout]
+        let select = Vec.new<u64>()
+        let amplitude = Pairs {}
+        let phase = Pairs {}
+        let speed = Pairs {}
+        for i in 0..a.rows.len() {
+            if index(a,i,"layout") != layout { continue }
+            select.push(i)
+            let n = index(a,i,"n")
+            assert index(a,i,"markers") == 2*n*n*n*index(a,i,"depth_quarters")
+            assert (index(a,i,"steps") == 384 || index(a,i,"steps") == 385)
+            assert index(a,i,"steps") == index(b,i,"steps") && index(a,i,"markers") == index(b,i,"markers")
+            let x = get(a,i,"a_amplitude")
+            let y = get(a,i,"a_phase")
+            let z = get(a,i,"a_peak")
+            record(mut amplitude,abs(x-get(a,i,"b_amplitude")),abs(x-get(a,i,"r_amplitude")))
+            record(mut phase,distance(y,get(a,i,"b_phase")),distance(y,get(a,i,"r_phase")))
+            record(mut speed,abs(z-get(a,i,"b_peak")),abs(z-get(a,i,"r_peak")))
+        }
+        report(mut out,"rotation\t$name","amplitude_gap",mut amplitude)
+        report(mut out,"rotation\t$name","phase_gap",mut phase)
+        report(mut out,"rotation\t$name","peak_gap",mut speed)
+        rows(mut out,"turn\t$name",a,b,select,["a_amplitude","b_amplitude","r_amplitude","a_phase","b_phase","r_phase",
+            "initial_rms_cells","final_rms_cells","final_max_cells","final_rms_speed","final_max_speed"])
+    }
+}

@@ -1,0 +1,146 @@
+// One full cell has q³ markers. The top stratum may be only partly
+// filled. Represent exactly that volume in every arm of a comparison.
+namespace waves
+
+priv struct Placement {
+    kind: str
+    seed: u64
+    jitter: f32 = 0.72
+    q: u64 = 2
+}
+
+priv fn lattice() -> Placement { Placement { kind:"lattice",seed:0,jitter:0.0 } }
+
+priv fn moving_layout(kind: str,id: str) -> Placement fails { std.Malformed,std.Overflow } {
+    let seed = std.num.parse_u64(id)?
+    if kind == "lattice" && seed == 0 { return lattice() }
+    if (kind != "ordinary" && kind != "mirrored") || seed == 0 || seed >= 2147483646 {
+        fail std.Malformed { at:4 }
+    }
+    Placement { kind:kind.clone(),seed }
+}
+
+priv fn marker_count(g: deluge.Grid,depth8: u64,q: u64) -> u64 {
+    (g.nx-4)*(g.ny-4)*q*q*((depth8*q+7)/8)
+}
+
+@inline
+priv fn radius_id(t: u64,q: u64) -> u64 { std.num.min(t,q-1-t) }
+
+// Adjacent cells share one random distance per vertex, radial stratum
+// and axis. A reflection crosses the grid face and reverses the offset.
+priv fn fill_box(mut s: deluge.Solver,depth8: u64,layout: Placement) {
+    let g = s.grid
+    let q = layout.q
+    let half = q/2
+    let mirrored = layout.kind == "mirrored"
+    let regular = layout.kind == "lattice"
+    assert mirrored || regular || layout.kind == "ordinary" || layout.kind == "fixed"
+    assert s.tick == 0 && s.particles.is_empty() && (q == 2 || q == 4)
+    assert depth8 >= 8 && depth8 <= 8*(g.nz-5)
+    assert regular == (layout.seed == 0) && regular == (layout.jitter == 0.0)
+    assert layout.jitter >= 0.0 && layout.jitter <= 1.0
+    let width = g.nx-4
+    let length = g.ny-4
+    let layers = (depth8+7)/8
+    let stride = width+1
+    let plane = stride*(length+1)
+    let radial = half*half*half
+    let span = (0.98*g.h/q.to_f32())*layout.jitter
+    let stream = 1+layout.seed%2147483646
+    let offsets = Vec.with_capacity<[f32;3]>(if mirrored { plane*(layers+1)*radial } else { 0 })
+    if mirrored {
+        for _ in 0..plane*(layers+1)*radial {
+            let v = [0.0f32;3]
+            for a in 0..3u64 {
+                stream = deluge.advance(stream)
+                v[a] = span*(deluge.uniform(stream)-0.5)
+            }
+            offsets.push(v)
+        }
+    }
+
+    let n = marker_count(g,depth8,q)
+    let weighted = q != 2 || (depth8*q)%8 != 0
+    let weights = Vec.with_capacity<f32>(if weighted { n } else { 0 })
+    let dz = g.h/q.to_f32()
+    let mid = 0.5*(q-1).to_f32()
+    for z in 0..layers {
+        for y in 0..length {
+            for x in 0..width {
+                let cell = x+2+(y+2)*g.nx+(z+2)*g.slab
+                let (cx,cy,cz) = g.center(cell)
+                for r in 0..q*q*q {
+                    let a = r%q
+                    let b = (r/q)%q
+                    let c = r/(q*q)
+                    let floor8 = 8*(z*q+c)
+                    if floor8 >= depth8*q { continue }
+                    let fraction = std.num.min(8u64,depth8*q-floor8).to_f32()/8.0
+                    let vz = if c < half { z } else { z+1 }
+                    let dv = [0.0f32;3]
+                    if mirrored {
+                        let vx = if a < half { x } else { x+1 }
+                        let vy = if b < half { y } else { y+1 }
+                        let id = radius_id(a,q)+half*(radius_id(b,q)+half*radius_id(c,q))
+                        dv = offsets[(vx+stride*vy+plane*vz)*radial+id]
+                        if a >= half { dv[0] = -dv[0] }
+                        if b >= half { dv[1] = -dv[1] }
+                        if c >= half { dv[2] = -dv[2] }
+                    } else if !regular {
+                        for axis in 0..3u64 {
+                            stream = deluge.advance(stream)
+                            dv[axis] = span*(deluge.uniform(stream)-0.5)
+                        }
+                    }
+                    // At a liquid-air boundary there may be no partner.
+                    // Freeze normal offsets in the unpaired half of the
+                    // highest full cell and throughout any partial layer.
+                    if (mirrored || layout.kind == "fixed") && vz >= depth8/8 { dv[2] = 0.0 }
+                    let px = cx+(a.to_f32()-mid)*dz+dv[0]
+                    let py = cy+(b.to_f32()-mid)*dz+dv[1]
+                    let pz = cz+(c.to_f32()-mid+0.5*(fraction-1.0))*dz+dv[2]*fraction
+                    assert g.cell(px,py,pz) == cell
+                    s.add(px,py,pz,0.0,0.0,0.0)
+                    if weighted { weights.push(8.0*fraction/(q*q*q).to_f32()) }
+                }
+            }
+        }
+    }
+    assert s.particles.len() == n && (!weighted || weights.len() == n)
+    s.particle_weights = weights
+    let expected = (width*length*depth8).to_f64()/8.0
+    let units = s.volume().to_f64()/std.f64.pow(g.h.to_f64(),3.0)
+    assert std.f64.abs(units/expected-1.0) < 1.0e-6
+}
+
+test "balance study ordinary markers reproduce public placement on full layers" {
+    let g = deluge.Grid.new(0.25*L,L,L,L/16.0)
+    for seed in [0u64,6791,1046527] {
+        let a = deluge.Solver.new(g,4096,channel_options(9.81,0.0,seed,false,WaveSettings {}))
+        let b = deluge.Solver.new(g,4096,deluge.Options {})
+        a.seed { _,_,z => if z < 0.5*L { .Some([0.0,0.0,0.0]) } else { .None } }
+        fill_box(mut b,64,if seed == 0 { lattice() } else { Placement { kind:"ordinary",seed } })
+        assert a.particles.len() == b.particles.len() && b.particle_weights.is_empty()
+        for i in 0..a.particles.len() {
+            assert a.particles.at(i).x == b.particles.at(i).x && a.particles.at(i).y == b.particles.at(i).y
+            assert a.particles.at(i).z == b.particles.at(i).z
+        }
+    }
+}
+
+test "balance study fixed control preserves independent horizontal positions and clipped volume" {
+    let g = deluge.Grid.new(0.25,1.0,1.0,0.125)
+    for q in [2u64,4] {
+        let a = deluge.Solver.new(g,8192,deluge.Options {})
+        let b = deluge.Solver.new(g,8192,deluge.Options {})
+        fill_box(mut a,35,Placement { kind:"ordinary",seed:87,q })
+        fill_box(mut b,35,Placement { kind:"fixed",seed:87,q })
+        assert a.volume() == b.volume() && a.volume() == 35.0/256.0
+        for i in 0..a.particles.len() {
+            assert a.particles.at(i).x == b.particles.at(i).x && a.particles.at(i).y == b.particles.at(i).y
+            assert a.particle_weight(i) == b.particle_weight(i)
+            assert a.particles.at(i).z < 35.0/64.0 && b.particles.at(i).z < 35.0/64.0
+        }
+    }
+}

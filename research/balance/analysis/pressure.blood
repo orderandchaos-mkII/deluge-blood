@@ -1,0 +1,144 @@
+namespace balance
+
+priv fn cuts(mut out: str,name: str,a: Table,b: Table) {
+    let exact = Vec.new<u64>()
+    let edge = Vec.new<u64>()
+    for i in 0..a.rows.len() {
+        let k = index(a,i,"k")
+        let q = index(a,i,"q")
+        let markers = 64*q*q*(q*k+q/2)
+        assert index(a,i,"markers") == markers && index(b,i,"markers") == markers
+        for field in ["dt","low","high"] { assert get(a,i,field) == get(b,i,field) }
+        assert get(a,i,"low") <= get(a,i,"high") && index(a,i,"upper") <= 64 && index(b,i,"upper") <= 64
+        if name != "threshold" { assert index(a,i,"upper") == index(b,i,"upper") }
+        let d = get(a,i,"offset")
+        if d == 0.0 { exact.push(i) }
+        if abs(d-1.0/65536.0) < 1.0e-11 { edge.push(i) }
+    }
+    let fields = ["upper","lateral_weight","sideways","vertical","marker","head_rms","head_max","residual"]
+    rows(mut out,"$name\tall",a,b,indices(a),fields)
+    if name != "scale" {
+        assert exact.len() == 48 && edge.len() == 48
+        rows(mut out,"$name\ttie",a,b,exact,fields)
+        rows(mut out,"$name\tguard",a,b,edge,fields)
+    }
+}
+
+priv fn layers(mut out: str,name: str,a: Table,b: Table) {
+    let partial = name != "limit"
+    for label in ["warm","rest","tiny","0.0001","0.0003","0.001","0.002","0.01"] {
+        if partial && label == "warm" { continue }
+        if !partial && (label == "0.0001" || label == "0.0003" || label == "0.001") { continue }
+        let input = if label == "tiny" { 1.0e-5f64 } else if label == "0.0001" { 0.0001 }
+                    else if label == "0.0003" { 0.0003 } else if label == "0.001" { 0.001 }
+                    else if label == "0.002" { 0.002 } else if label == "0.01" { 0.01 } else { 0.0 }
+        let take = Vec.new<u64>()
+        let amplitude = Pairs { flag:0.01 }
+        let phase = Pairs { flag:0.005 }
+        let speed = Pairs { relative:true,flag:0.05 }
+        for i in 0..a.rows.len() {
+            let warm = index(a,i,"start") == 1
+            if warm != (label == "warm") || get(a,i,"input") != input { continue }
+            assert index(a,i,"steps") == (if warm { 1u64 } else { 384u64 })
+            assert get(a,i,"period") == get(b,i,"period") && index(a,i,"steps") == index(b,i,"steps")
+            // For the more general partial-layer diagnosis, remove the
+            // half fills. Those are explicitly tested in the limit group.
+            if partial && index(a,i,"depth8")%8 == 4 { continue }
+            take.push(i)
+            if input == 0.0 { continue }
+            record(mut amplitude,abs(get(a,i,"amplitude")-1.0),abs(get(b,i,"amplitude")-1.0))
+            record(mut phase,distance(get(a,i,"phase"),0.0),distance(get(b,i,"phase"),0.0))
+            record(mut speed,get(a,i,"peak"),get(b,i,"peak"))
+        }
+        assert take.len() == (if partial { 28u64 } else { 24u64 })
+        let key = "$name\t$label"
+        rows(mut out,key,a,b,take,["first","peak","last","drift","max_iterations","max_initial","max_final"])
+        if input > 0.0 {
+            report(mut out,key,"amplitude_error",mut amplitude)
+            report(mut out,key,"phase_error",mut phase)
+            report(mut out,key,"peak_change",mut speed)
+        }
+    }
+}
+
+priv fn shelf(mut out: str,name: str,a: Table,b: Table) {
+    for capillary in [false,true] {
+        let force = if capillary { "tension" } else { "gravity" }
+        for level in [false,true] {
+            let shape = if level { "flat" } else { "step" }
+            let key = "$name\t$force-$shape"
+            let take = Vec.new<u64>()
+            let ratio = Pairs {}
+            let speed = Pairs { relative:true,flag:0.05 }
+            for i in 0..a.rows.len() {
+                if (get(a,i,"tension") > 0.0) != capillary || (get(a,i,"rise2") == 0.0) != level { continue }
+                assert index(a,i,"wet") == index(b,i,"wet") && get(a,i,"dt") == get(b,i,"dt")
+                assert get(a,i,"reported") > 0.0 && get(b,i,"reported") > 0.0
+                assert get(a,i,"maximum") >= get(a,i,"measured") && get(b,i,"maximum") >= get(b,i,"measured")
+                take.push(i)
+                record(mut ratio,get(a,i,"measured")/get(a,i,"reported"),get(b,i,"measured")/get(b,i,"reported"))
+                if !level { record(mut speed,get(a,i,"peak"),get(b,i,"peak")) }
+            }
+            assert take.len() == (if level { 24u64 } else { 144u64 })
+            rows(mut out,key,a,b,take,["iterations","reported","measured","maximum","peak"])
+            report(mut out,key,"flux_ratio",mut ratio)
+            if !level { report(mut out,key,"peak_change",mut speed) }
+        }
+    }
+}
+
+priv fn pressure(mut out: str,root: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let sweep = sweep_design()
+    let scale = scale_design()
+    let step = shelf_design()
+    let limit = limit_design()
+    let partial = partial_design()
+    let base = load(root,"baseline-sweep",sweep)?
+    cuts(mut out,"sweep",base,load(root,"current-sweep",sweep)?)
+    cuts(mut out,"threshold",base,load(root,"threshold-sweep",sweep)?)
+    cuts(mut out,"scale",load(root,"baseline-scale",scale)?,load(root,"current-scale",scale)?)
+    let ledge = load(root,"baseline-shelf",step)?
+    shelf(mut out,"shelf",ledge,load(root,"current-shelf",step)?)
+    shelf(mut out,"absolute",ledge,load(root,"absolute-shelf",step)?)
+    layers(mut out,"limit",load(root,"baseline-limit",limit)?,load(root,"current-limit",limit)?)
+    let levels = load(root,"baseline-partial",partial)?
+    layers(mut out,"partial",levels,load(root,"current-partial",partial)?)
+    layers(mut out,"volume",levels,load(root,"volume-partial",partial)?)
+}
+
+// Release regression limits apply to new simulations. Read the full
+// ordered designs first. Never rely on byte equality across architectures
+// or on the pressure recurrence alone.
+priv fn require_range(group: str,line: u64,metric: str,value: f64,limit: f64)
+        needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    if value >= 0.0 && value < limit { return }
+    std.sys.Stdio.write_err_bytes("$group.tsv line $line, $metric = $value, expected 0 <= value < $limit\n")?
+    fail std.Malformed { at:line }
+}
+
+priv fn check_live(root: str) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let sweep = load(root,"sweep",sweep_design())?
+    for i in 0..sweep.rows.len() {
+        let q = index(sweep,i,"q")
+        let k = index(sweep,i,"k")
+        assert index(sweep,i,"markers") == 64*q*q*(q*k+q/2) && index(sweep,i,"upper") <= 64
+        assert get(sweep,i,"dt") > 0.0
+        for field in ["sideways","vertical","marker","residual"] {
+            require_range("sweep",i+2,field,get(sweep,i,field),5.0e-5)?
+        }
+        let rms = get(sweep,i,"head_rms")
+        let maximum = get(sweep,i,"head_max")
+        require_range("sweep",i+2,"head_max",maximum,1.0e-4)?
+        assert rms >= 0.0 && maximum >= rms
+    }
+    let steps = load(root,"shelf",shelf_design())?
+    for i in 0..steps.rows.len() {
+        assert index(steps,i,"wet") > 0 && get(steps,i,"dt") > 0.0
+        let rms = get(steps,i,"measured")
+        let maximum = get(steps,i,"maximum")
+        require_range("shelf",i+2,"measured",rms,1.0e-6)?
+        require_range("shelf",i+2,"maximum",maximum,1.0e-5)?
+        assert maximum >= rms
+    }
+    std.sys.Stdio.write_out("Passed ${sweep.rows.len()} live surface crossings and ${steps.rows.len()} stepped and level pools.\n")?
+}

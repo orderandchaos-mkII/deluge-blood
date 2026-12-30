@@ -4,6 +4,8 @@
 
 [Reproduction and tables](../research/damping/README.md) · [Primary sources, equations and limits](../research/damping/METHODS.md) · [Published accuracy study](ACCURACY.md#separating-height-and-position-corrections)
 
+The [follow-up study](BALANCE.md) rotates the particles with the wave, tests two simultaneous modes and explains a pressure correction in v1.2.3.
+
 **Small position corrections change what the pressure solver sees.** At a nominal amplitude of 0.48 grid cells, the immediate effect of switching to the current position rule favoured a stronger wave. After 40 periods, the wave was weaker. Replacing one component of the surface estimate [cut the median amplitude gap from 13.35 to 0.76 points](#changing-the-surface-that-pressure-sees). That test required knowing the wavelength. A more general estimate using whole columns of liquid worsened amplitude in all 96 square-tank trials.
 
 **Recommendation.** Keep the solver settings. Pairing the initial marker offsets reduced unwanted motion in all 16 jittered still-water tests with the released pressure method. None of the 12 moving waves improved in both amplitude and phase. [See the placement tests](#pairing-the-initial-offsets).

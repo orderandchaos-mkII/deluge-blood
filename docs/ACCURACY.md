@@ -2,6 +2,8 @@
 
 [Interactive comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Comparison.html) · [Measurements, code and checks](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Measurements.zip) · [Run the tests](#reproduction) · [Previous release](TRANSFER.md)
 
+The measurements below describe v1.2.1. See the [surface balance study](BALANCE.md) for the v1.2.3 change to very short distances at the waterline.
+
 Deluge 1.2.1 changes how the solver estimates the liquid level for pressure and how it responds to small local volume errors near air. Both changes use the existing `ghost_surface` option, enabled by `Options.water()`. Separately, the optional FLIP velocity fit now reuses data across adjacent planes. The public options and their defaults are unchanged.
 
 [![Phase and amplitude of a gravity wave with regular APIC at 32 cells over 100 periods](accuracy.svg)](#gravity-waves)

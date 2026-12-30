@@ -1,0 +1,164 @@
+// Two simultaneous velocity potentials in one channel. No mode, phase,
+// amplitude or pressure target enters Solver.step.
+namespace waves
+
+priv const MIX_HEAD: str = "first\tsign\tn\tmethod\tlayout\tseed\tintervals\tmarkers\tperiod\tspeed_bound\tinitial_peak\tend\tsteps\tpeak\tclock_error\tmode\tamplitude\tphase\tref_amplitude\tref_phase\tamplitude_error\tphase_error\trms_sample\tmax_sample\n"
+
+priv fn channel_band(m: Band) -> TankMode {
+    let t = tank_mode(0,m.index,2)
+    let factor = m.scale*L.to_f64()/t.amplitude
+    t.scale *= factor
+    t.amplitude *= factor
+    t.fastest *= std.f64.abs(factor)
+    t
+}
+
+// Add in double precision, round once when assigning the marker speed.
+priv fn launch(modes: [TankMode;2],y: f64,z: f64) -> [f64;2] {
+    let u = 0.0f64
+    let w = 0.0f64
+    for m in modes {
+        let (si,co) = std.f64.sin_cos(m.k*y)
+        let e = std.f64.exp(m.k*z)
+        u -= m.scale*si*(e+1.0/e)
+        w += m.scale*co*(e-1.0/e)
+    }
+    [u,w]
+}
+
+priv fn mixed_moment(s: deluge.Solver,modes: [TankMode;2]) -> [f64;2] {
+    let p = s.particles.view_of()
+    let v = [0.0f64;2]
+    for i in 0..p.y.len() {
+        let y = p.y[i].to_f64()
+        v[0] += std.f64.cos(modes[0].k*y)
+        v[1] += std.f64.cos(modes[1].k*y)
+    }
+    for j in 0..2u64 {
+        v[j] *= 2.0*modes[j].depth/(modes[j].amplitude*p.y.len().to_f64())
+    }
+    v
+}
+
+priv struct ParticleTrace {
+    data: History
+    count: u64
+    period: f64
+    speed_bound: f64
+    initial: f64
+    peak: [f64;8] = [0.0;8]
+    clock: [f64;8] = [0.0;8]
+}
+
+priv fn mixed_particles(n: u64,pair: [Band;2],layout: Placement,method: str,intervals: u64) -> ParticleTrace fails { std.Malformed } {
+    let g = deluge.Grid.new(L/8.0,L,L,L/n.to_f32())
+    let opt = channel_options(9.81,0.0,0,method != "apic",channel_method(method,4)?)
+    let count = marker_count(g,4*n,2)
+    let s = deluge.Solver.new(g,count,opt)
+    // Grid.new rounds the centred axis up to an even cell count.
+    // The 24-cell validation channel is four cells across, not three.
+    let width = if n == 24 { 4u64 } else { n/8 }
+    assert g.nx == width+4 && g.ny == n+4 && g.nz == n+4
+    assert count == width*n*n*4 && layout.q == 2
+    fill_box(mut s,4*n,layout)
+    let modes = [channel_band(pair[0]),channel_band(pair[1])]
+    let bound = modes[0].fastest+modes[1].fastest
+    for i in 0..count {
+        let p = s.particles.at(i)
+        let v = launch(modes,p.y.to_f64(),p.z.to_f64())
+        p.vy = v[0].to_f32()
+        p.vz = v[1].to_f32()
+        s.particles.put(i,p)
+    }
+    let period = 2.0*std.f64.PI/tank_mode(0,1,2).omega
+    let volume = s.volume()
+    let start = mixed_moment(s,modes)
+    let peak = s.speed()
+    assert peak > 0.0 && peak.to_f64() <= bound*(1.0+1.0e-6)
+    let trace = ParticleTrace { data:empty_history(intervals,8),count,period,speed_bound:bound,initial:peak.to_f64() }
+    let clock = 0.0f64
+    for j in 1..=8*intervals {
+        // Target the same times in both histories. Compensate only the
+        // rounding of the preceding f32 step. Refuse an unsafe step.
+        let target = period*(j.to_f64()/intervals.to_f64())
+        let dt = (target-s.time).to_f32()
+        assert dt > 0.0 && dt <= 0.5*s.step_bound(peak,0.75)
+        s.step(dt)
+        assert s.tick == j && s.particles.len() == count
+        peak = std.num.max(peak,s.speed())
+        clock = std.num.max(clock,std.f64.abs(target-s.time)/period)
+        let v = mixed_moment(s,modes)
+        v[0] -= start[0]
+        v[1] -= start[1]
+        assert std.f64.is_finite(v[0]) && std.f64.is_finite(v[1])
+        trace.data.series.push(v)
+        if j%intervals == 0 {
+            assert s.volume() == volume && std.f32.is_finite(peak) && clock < 1.0e-9
+            trace.peak[j/intervals-1] = peak.to_f64()
+            trace.clock[j/intervals-1] = clock
+        }
+    }
+    trace
+}
+
+priv fn mixed_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if args.len() != 8 { fail std.Malformed { at:args.len() } }
+    let pair = spectrum(args[1],args[2])?
+    let n = std.num.parse_u64(args[3])?
+    let method = args[4]
+    let layout = moving_layout(args[5],args[6])?
+    let steps = std.num.parse_u64(args[7])?
+    if n != 16 && n != 24 && n != 32 && n != 48 { fail std.Malformed { at:3 } }
+    if method != "apic" && method != "filtered" { fail std.Malformed { at:4 } }
+    if steps != 192 && steps != 384 { fail std.Malformed { at:7 } }
+    let q = mixed_particles(n,pair,layout,method,steps)?
+    // Compute the separate reference after the particle trajectory ends.
+    // Use identical sample times when comparing the Fourier coefficients.
+    let base = potential_run(pair,32,1536,8,true)
+    std.sys.Stdio.write_out(MIX_HEAD)?
+    let id = "${args[1]}\t${args[2]}\t$n\t$method\t${layout.kind}\t${layout.seed}\t$steps"
+    let tank = "${q.count}\t${q.period}\t${q.speed_bound}\t${q.initial}"
+    for w in 1..=8u64 {
+        let times = "$w\t${w*steps}\t${q.peak[w-1]}\t${q.clock[w-1]}"
+        for i in 0..2u64 {
+            let m = pair[i]
+            let seen = project_band(q.data,w,i,m.ratio,steps)
+            let expected = project_band(base.data,w,i,m.ratio,steps)
+            let error = compare_series(q.data,base.data,i,w)
+            let da = std.f64.abs(seen.amplitude-expected.amplitude)
+            let dp = phase_gap(seen.phase,expected.phase)
+            let values = "${m.index}\t${seen.amplitude}\t${seen.phase}\t${expected.amplitude}\t${expected.phase}"
+            std.sys.Stdio.write_out("$id\t$tank\t$times\t$values\t$da\t$dp\t${error.rms}\t${error.maximum}\n")?
+        }
+    }
+}
+
+test "balance study modal speeds obey the walls and the independent surface trace" {
+    let base = tank_mode(0,1,2)
+    for first in [1u64,2] {
+        let p = [band(first,0.01),band(first+1,-0.005)]
+        let modes = [channel_band(p[0]),channel_band(p[1])]
+        let b = tank_basis(16)
+        let rate = surface_rate(b,mixed_surface(b,p,true))
+        let length = L.to_f64()
+        for i in 0..b.n {
+            let y = (i.to_f64()+0.5)*length/b.n.to_f64()
+            let speed = launch(modes,y,0.5*length)
+            assert std.f64.abs(speed[1]/(length*base.omega)-rate.eta[i]) < 1.0e-13
+            assert launch(modes,y,0.0)[1] == 0.0
+            assert launch(modes,0.0,0.5*y)[0] == 0.0
+            assert std.f64.abs(launch(modes,length,0.5*y)[0]) < 1.0e-14
+        }
+    }
+}
+
+test "balance study modal particle moment matches separate single-mode probes" {
+    let g = deluge.Grid.new(L/8.0,L,L,L/16.0)
+    let s = deluge.Solver.new(g,2048,channel_options(9.81,0.0,0,false,WaveSettings {}))
+    fill_box(mut s,64,Placement { kind:"ordinary",seed:45007 })
+    let modes = [channel_band(band(1,0.015)),channel_band(band(2,-0.006))]
+    let v = mixed_moment(s,modes)
+    for i in 0..2u64 {
+        assert std.f64.abs(v[i]-tank_moment(s,modes[i])) < 1.0e-12
+    }
+}

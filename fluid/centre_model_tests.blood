@@ -1,0 +1,99 @@
+// A through-centre crossing next to a dropped pressure sample. Vary the
+// signed normal and transverse neighbour, and change one condition at a
+// time. Assemble twice on the same solver across each model transition.
+namespace deluge
+
+@derive(Copy, Eq, Hash)
+priv struct CentreCase {
+    face: u64 = 0
+    side: u64 = 0
+    profile: u64 = 0
+    valid: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum CentreAction { Rotate, Turn, Change }
+@derive(Copy)
+priv struct CentreModel {}
+
+@overflow(wrap)
+priv fn check_centre(mut s: Solver,input: CentreCase) -> bool {
+    let g = s.grid
+    let axis = input.face/2
+    let across = (axis+1+input.side/2)%3
+    let strides = [1u64,g.nx,g.slab]
+    let d = if input.face%2 == 0 { strides[axis] } else { 0u64-strides[axis] }
+    let t = if input.side%2 == 0 { strides[across] } else { 0u64-strides[across] }
+    let i = 4*(1+g.nx+g.slab)
+    let p = input.profile
+    let extra = if p == 2 { 1.0f32/8192.0 } else { 0.0f32 }
+    let gap = if p == 1 || p == 2 { 1.0f32/4096.0 } else { 1.0f32/8388608.0 }
+    std.slice.fill(mut s.solid,1u8)
+    std.slice.fill(mut s.occupied,0u8)
+    std.slice.fill(mut s.surface_pressure.color,0.0)
+    for j in [i-t,i,i+t] {
+        for k in [j-d,j,j+d] { s.solid[k] = 0u8 }
+        s.occupied[j-d] = 1u8
+        s.surface_pressure.color[j-d] = 1.0
+        s.surface_pressure.color[j] = 0.5
+        if j != i+t { s.occupied[j] = 1u8 }
+    }
+    s.surface_pressure.color[i] += extra
+    s.surface_pressure.color[i+t] -= gap
+    // Reject lack of backing, a ledge, a slope and a second layer of
+    // fluid above the neighbouring pressure sample.
+    if p == 3 { s.surface_pressure.color[i-d] = 0.98 }
+    if p == 4 { s.solid[i+t+d] = 1u8 }
+    if p == 5 { s.surface_pressure.color[i+t-d] = 0.95 }
+    if p == 6 { s.surface_pressure.color[i+t] = 0.45 }
+    if p == 7 { s.surface_pressure.color[i-t] = 0.52 }
+    if p == 8 { s.surface_pressure.color[i+t+d] = 0.01 }
+    if p == 9 { s.surface_pressure.color[i+d] = 0.01 }
+    s.wet = 1
+    s.active[0] = i.to_u32()
+    s.stencil[1] = 4.0
+    s.pressure[i] = 0.125
+    apply_surface_terms(mut s,0.01)
+    if s.surface_pressure.heights.columns.len() != 1 || s.surface_pressure.rows.len() != 1 { return false }
+    let col = s.surface_pressure.heights.columns[0]
+    let row = s.surface_pressure.rows[0]
+    let theta = if p == 0 { 0.000001f32 } else if p < 3 { gap+extra } else { 0.001f32 }
+    if col.step != d || col.normal != axis || col.height != theta || row.w[axis] != 1.0/theta { return false }
+    if p < 3 {
+        let side = 1.0+gap/theta
+        if std.f32.abs(row.w[across]-side) > 0.000001 || s.pressure[i] != 0.0 { return false }
+    } else if s.pressure[i] != 0.125 { return false }
+    for slot in s.pcg.map { if slot != 0 { return false } }
+    row.total == row.w[axis]+row.w[across] && s.stencil[1] == 2.0+row.total
+}
+
+impl verify.Model<CentreCase, CentreAction> for CentreModel {
+    fn init(_m: CentreModel,mut out: Vec<CentreCase>) { out.push(CentreCase {}) }
+    fn actions(_m: CentreModel,_s: CentreCase,mut out: Vec<CentreAction>) {
+        out.push(.Rotate)
+        out.push(.Turn)
+        out.push(.Change)
+    }
+    fn step(_m: CentreModel,state: CentreCase,a: CentreAction) -> Option<CentreCase> {
+        let next = state
+        match a {
+            .Rotate => { next.face = (state.face+1)%6 },
+            .Turn => { next.side = (state.side+1)%4 },
+            .Change => { next.profile = (state.profile+1)%10 },
+        }
+        let g = Grid.new(5.0,5.0,5.0,1.0)
+        let s = Solver.new(g,0,Options { ghost_surface:true })
+        s.surface_pressure.color = Vec.filled<f32>(g.size,0.0)
+        next.valid = check_centre(mut s,state) && check_centre(mut s,next)
+        .Some(next)
+    }
+    fn check(_m: CentreModel,state: CentreCase,mut broken: Vec<verify.FailureId>) {
+        if !state.valid { broken.push(verify.FailureId.invariant("centre",.Custom("invalid_pressure_cut"))) }
+    }
+}
+
+test "verify model: centre cut pressure follows the orientation, support and wall profile" {
+    let spec = verify.spec<CentreModel, CentreCase, CentreAction>(CentreModel {})
+    let space = spec.explore(verify.ExploreOptions { name:"centre_cuts" })
+    assert space.is_exhausted() && space.states_len() == 6*4*10 && space.generated_edges() == 6*4*10*3
+}

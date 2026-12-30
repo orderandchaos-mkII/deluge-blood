@@ -1,0 +1,123 @@
+// Stress the through-centre case separately from the primary wave study.
+// Test both preconditioners, surface tension and a stale surface pressure.
+// The small waves start at a half-layer cut and are compared with linear
+// theory. These are sensitivity checks, not a nonlinear validation.
+namespace waves
+
+priv const LIMIT_HEADER: str = "depth8\tmethod\tsolver\ttension\tstart\tinput\tperiod\tsteps\tfirst\tpeak\tlast\trms_last\tdrift\tamplitude\tphase\tmax_initial\tmax_final\tmax_iterations\n"
+
+priv fn depth_wave(d: u64,sigma: f32,a: f64) -> TankMode {
+    let length = L.to_f64()
+    let depth = length*(d.to_f64()/128.0)
+    let wave = std.f64.PI/length
+    let e = std.f64.exp(depth*wave)
+    let ratio = (e-1.0/e)/(e+1.0/e)
+    let omega = std.f64.sqrt((9.81+sigma.to_f64()*wave*wave)*wave*ratio)
+    let amp = a*length
+    TankMode { kx:0.0,ky:wave,k:wave,depth,omega,scale:amp*omega/(e-1.0/e),amplitude:amp,fastest:amp*omega/ratio }
+}
+
+priv fn weighted_moment(s: deluge.Solver,m: TankMode) -> f64 {
+    if s.particle_weights.is_empty() { return tank_moment(s,m) }
+    let p = s.particles.view_of()
+    let sum = 0.0f64
+    let weight = 0.0f64
+    for i in 0..p.y.len() {
+        let w = s.particle_weight(i).to_f64()
+        sum += w*std.f64.cos(m.ky*p.y[i].to_f64())
+        weight += w
+    }
+    2.0*m.depth/m.amplitude*sum/weight
+}
+
+priv fn limit_case(d: u64,method: str,solver: str,sigma: f32,start: str,a: f64) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let g = deluge.Grid.new(L/4.0,L,L,L/16.0)
+    let m = depth_wave(d,sigma,a)
+    let opt = channel_options(9.81,sigma,0,method != "apic",channel_method(method,2)?)
+    if solver == "mic" { opt.preconditioner = .Mic }
+    let count = marker_count(g,d,2)
+    let s = deluge.Solver.new(g,count,opt)
+    if d%8 == 4 {
+        s.seed { x,y,z =>
+            if z.to_f64() < m.depth { .Some(tank_velocity(m,x.to_f64(),y.to_f64(),z.to_f64())) } else { .None }
+        }
+    } else {
+        fill_box(mut s,d,lattice())
+        for i in 0..count {
+            let p = s.particles.at(i)
+            let v = tank_velocity(m,p.x.to_f64(),p.y.to_f64(),p.z.to_f64())
+            p.vy = v[1]
+            p.vz = v[2]
+            s.particles.put(i,p)
+        }
+    }
+    assert s.particles.len() == count
+    let period = 2.0*std.f64.PI/m.omega
+    let dt = (period/384.0).to_f32()
+    if start == "warm" {
+        // Artificial prior guess. Perturb just the highest row by one
+        // quarter of a cell of hydrostatic head, keeping all inputs fixed.
+        for y in 2..g.ny-2 {
+            for x in 2..g.nx-2 { s.pressure[x+g.nx*y+g.slab*(d/8+2)] = 0.25*s.config.gravity*dt }
+        }
+    }
+    let peak = s.speed()
+    let first = 0.0f32
+    let initial = 0.0f32
+    let residual = 0.0f32
+    let iterations = 0u64
+    let drift = 0.0f64
+    let rms = 0.0f64
+    let (z0,_) = rest_sample(s)
+    let series = empty_history(384,1)
+    let offset = if a == 0.0 { 0.0f64 } else { weighted_moment(s,m) }
+    let steps = if start == "warm" { 1u64 } else { 384u64 }
+    for i in 1..=steps {
+        assert dt <= 0.5*s.step_bound(peak,0.75)
+        s.step(dt)
+        assert s.particles.len() == count && s.tick == i
+        if i == 1 { first = s.speed() }
+        peak = std.num.max(peak,s.speed())
+        let (z,v) = rest_sample(s)
+        rms = v
+        drift = std.num.max(drift,std.f64.abs(z-z0))
+        iterations = std.num.max(iterations,s.stats.iterations)
+        initial = std.num.max(initial,s.stats.initial/(dt*s.config.gravity))
+        residual = std.num.max(residual,s.stats.final_rms/(dt*s.config.gravity))
+        assert std.f32.is_finite(peak) && std.f32.is_finite(residual) && std.f64.is_finite(v)
+        if a != 0.0 { series.series.push([weighted_moment(s,m)-offset,0.0]) }
+    }
+    let wave = if a == 0.0 { Harmonic { amplitude:0.0,phase:0.0 } } else { project_band(series,1,0,1.0,384) }
+    let id = "$d\t$method\t$solver\t$sigma\t$start\t$a\t$period\t$steps"
+    let values = "$first\t$peak\t${s.speed()}\t$rms\t$drift\t${wave.amplitude}\t${wave.phase}"
+    std.sys.Stdio.write_out("$id\t$values\t$initial\t$residual\t$iterations\n")?
+}
+
+priv fn limit_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if args.len() != 4 { fail std.Malformed { at:args.len() } }
+    let k = std.num.parse_u64(args[1])?
+    let method = args[2]
+    let solver = args[3]
+    if k != 4 && k != 8 && k != 12 { fail std.Malformed { at:1 } }
+    if method != "apic" && method != "filtered" { fail std.Malformed { at:2 } }
+    if solver != "mic" && solver != "mg" { fail std.Malformed { at:3 } }
+    std.sys.Stdio.write_out(LIMIT_HEADER)?
+    for sigma in [0.0f32,SIGMA] {
+        limit_case(8*k+4,method,solver,sigma,"warm",0.0)?
+        for amplitude in [0.0f64,0.00001,0.002,0.01] {
+            limit_case(8*k+4,method,solver,sigma,"cold",amplitude)?
+        }
+    }
+}
+
+priv fn partial_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if args.len() != 3 { fail std.Malformed { at:args.len() } }
+    let d = std.num.parse_u64(args[1])?
+    let method = args[2]
+    if d/8 != 4 && d/8 != 8 { fail std.Malformed { at:1 } }
+    if method != "apic" && method != "filtered" { fail std.Malformed { at:2 } }
+    std.sys.Stdio.write_out(LIMIT_HEADER)?
+    for a in [0.0f64,0.00001,0.0001,0.0003,0.001,0.002,0.01] {
+        limit_case(d,method,"mg",0.0,"cold",a)?
+    }
+}

@@ -1,0 +1,102 @@
+// Keep every observation paired until after taking the difference.
+// A typical change is the median paired difference, not a difference of medians.
+namespace balance
+
+priv fn abs(x: f64) -> f64 { std.f64.abs(x) }
+
+priv fn distance(x: f64,y: f64) -> f64 {
+    assert abs(x) <= 0.5 && abs(y) <= 0.5
+    let d = abs(x-y)
+    std.num.min(d,1.0-d)
+}
+
+@derive(Copy)
+priv struct Spread { lo: f64, mid: f64, hi: f64 }
+
+priv fn spread(mut v: [f64]) -> Spread {
+    let n = v.len()
+    assert n != 0
+    for i in 1..n {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j-1] > x {
+            v[j] = v[j-1]
+            j -= 1
+        }
+        v[j] = x
+    }
+    Spread { lo:v[0],mid:0.5*(v[n/2]+v[(n-1)/2]),hi:v[n-1] }
+}
+
+priv struct Pairs {
+    a: Vec<f64> = []
+    b: Vec<f64> = []
+    change: Vec<f64> = []
+    lower: u64 = 0
+    higher: u64 = 0
+    relative: bool = false
+    flag: f64 = -1.0
+    flagged: u64 = 0
+}
+
+priv fn record(mut p: Pairs,a: f64,b: f64) {
+    assert std.f64.is_finite(a) && std.f64.is_finite(b)
+    if p.relative { assert a > 0.0 }
+    let d = if p.relative { b/a-1.0 } else { b-a }
+    assert std.f64.is_finite(d)
+    if b < a { p.lower += 1 }
+    if b > a { p.higher += 1 }
+    if p.flag >= 0.0 && d > p.flag { p.flagged += 1 }
+    p.a.push(a)
+    p.b.push(b)
+    p.change.push(d)
+}
+
+priv const HEADER: str = "comparison\tgroup\tmetric\tpairs\ta_min\ta_median\ta_max\tb_min\tb_median\tb_max\tchange\td_min\td_median\td_max\tlower\tsame\thigher\tthreshold\tabove\n"
+
+priv fn report(mut out: str,label: str,metric: str,mut p: Pairs) {
+    let n = p.change.len()
+    let x = spread(mut p.a)
+    let y = spread(mut p.b)
+    let z = spread(mut p.change)
+    let change = if p.relative { "ratio-1" } else { "b-a" }
+    let flag = if p.flag >= 0.0 { "${p.flag}\t${p.flagged}" } else { "-\t-" }
+    let same = n-p.higher-p.lower
+    out.push("$label\t$metric\t$n\t${x.lo}\t${x.mid}\t${x.hi}\t${y.lo}\t${y.mid}\t${y.hi}\t")
+    out.push("$change\t${z.lo}\t${z.mid}\t${z.hi}\t${p.lower}\t$same\t${p.higher}\t$flag\n")
+}
+
+priv fn indices(t: Table) -> Vec<u64> {
+    let all = Vec.with_capacity<u64>(t.rows.len())
+    for i in 0..t.rows.len() { all.push(i) }
+    all
+}
+
+// The caller supplies the same design for both tables. Use a full set of
+// indices for the solver comparison, or a conditional subset for a control.
+priv fn rows(mut out: str,label: str,a: Table,b: Table,take: [u64],fields: [str]) {
+    for field in fields {
+        let p = Pairs {}
+        let col = column(a,field)
+        assert column(b,field) == col
+        for i in take { record(mut p,a.rows[i][col],b.rows[i][col]) }
+        report(mut out,label,field,mut p)
+    }
+}
+
+test "changes retain matched order and treat ties and thresholds exactly" {
+    let p = Pairs { flag:1.0 }
+    for i in 0..4u64 { record(mut p,[1.0f64,2.0,3.0,9.0][i],[10.0f64,2.0,4.0,8.0][i]) }
+    let x = spread(mut p.change)
+    assert x.lo == -1.0 && x.mid == 0.5 && x.hi == 9.0
+    assert p.flagged == 1 && p.lower == 1 && p.higher == 2
+    let fraction = Pairs { relative:true,flag:0.125 }
+    record(mut fraction,8.0,9.0)
+    record(mut fraction,4.0,6.0)
+    assert fraction.flagged == 1 && fraction.change[0] == 0.125
+}
+
+test "phase distance wraps through either end of the cycle" {
+    assert distance(-0.48,0.47) < 0.0500000001
+    assert distance(-0.5,0.5) == 0.0 && distance(0.125,-0.375) == 0.5
+}

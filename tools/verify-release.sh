@@ -18,7 +18,7 @@ if ! tools/blood --frozen lint > "$stage/lint" 2>&1; then
 fi
 # These advisories come from the pinned Blood packages. Compiler failures
 # and diagnostics from the repository must still fail the check.
-sed -E '/^(\.blood\/pkgs\/|terminal\.|verify\.|abi\.|fuzzy\.).*: advice lint\[/d' "$stage/lint" > "$stage/findings"
+sed -E '/^(\.blood\/pkgs\/|terminal\.|verify\.|abi\.|fuzzy\.).*: advice lint\[/d; /^ok: 0 lint findings$/d' "$stage/lint" > "$stage/findings"
 if [ -s "$stage/findings" ]; then
     cat "$stage/findings" >&2
     exit 1
@@ -106,36 +106,7 @@ awk -F, 'NR==1 && $11=="period_ratio" && $14=="max_speed_ratio" { header=1 }
     $8>=384 && $8<=385 && $10==3 && $11>0.95 && $11<1.12 && $12>0.7 && $12<1.2 && $14>0.8 && $14<1.5 { good++ }
     NR==4 && $5==2 && $6==1 { ratio=$11 }
     END { exit !(NR==5 && header && good==4 && $5==1 && $6==2 && $11-ratio<0.0001 && $11-ratio>-0.0001) }' "$stage/modes.csv"
-reject_wave() {
-    field=$1
-    shift
-    if "$stage/waves" "$@" > "$stage/invalid" 2>&1; then
-        echo "Unexpectedly accepted $*" >&2
-        exit 1
-    fi
-    grep -Fq "blood failure: { at: $field }" "$stage/invalid" || { cat "$stage/invalid" >&2; exit 1; }
-}
-reject_wave 1 transfer 24 1 0 1 1
-reject_wave 2 transfer 16 17 0 1 1 192 0.02 capillary
-reject_wave 4 transfer 16 1 0 -0.5 0
-reject_wave 5 transfer 16 1 0 apic 1
-reject_wave 5 transfer 16 1 0 0 1
-reject_wave 5 transfer 16 1 0 1 1.1
-reject_wave 5 transfer 16 1 0 1 nan
-reject_wave 6 transfer 16 1 0 1 0 22
-reject_wave 7 transfer 16 1 0 1 1 96 0.2
-reject_wave 8 transfer 16 1 0 1 1 96 0.02 mixed
-reject_wave 1 balance 24 1 apic
-reject_wave 3 balance 32 1 unknown
-reject_wave 1 modes 24 1 0 apic
-reject_wave 2 modes 16 4 0 apic
-reject_wave 4 modes 32 1 0 unknown
-reject_wave 1 reference 7 1 192 0.01
-reject_wave 1 reference 33 1 192 0.01
-reject_wave 2 reference 12 101 192 0.01
-reject_wave 3 reference 12 1 95 0.01
-reject_wave 4 reference 12 1 192 0.04
-reject_wave 4 reference 12 1 192 nan
+sh tools/verify-wave-inputs.sh "$stage/waves"
 tools/blood --frozen build dam.main --opt 3 -o "$stage/dam"
 if [ "${FULL_DAM:-0}" = 1 ]; then "$stage/dam" verify full; else "$stage/dam" verify; fi
 if [ "${FULL_SPAN:-0}" = 1 ]; then "$stage/dam" span; else "$stage/dam" span 12; fi
@@ -188,7 +159,28 @@ fi
 grep -Fxq 'Expected the full study or the sample manifest' "$stage/rejection"
 test ! -e "$stage/partial"
 
-echo "=== 4. Unpacked Blood libraries and README examples ==="
+echo "=== 4. Surface pressure, rotation and mixed waves ==="
+study=research/balance
+# Exercise the checkout's solver on both sides of the crossing, then
+# regenerate the historical summaries and figures from the fixed tables.
+sh "$study/report.sh" release "$stage/balance"
+cmp "$study/results/summary.tsv" "$stage/balance/summary.tsv"
+for plot in balance mixed-waves; do
+    cmp "docs/$plot.svg" "$stage/balance/$plot.svg"
+done
+sh "$study/offsets.sh" tables "$stage/offset-summary"
+cmp "$study/results/offsets/summary.tsv" "$stage/offset-summary/summary.tsv"
+sh "$study/offsets.sh" run "$stage/offsets"
+# Validate the order and paired reduction of the timing data without
+# imposing a machine-dependent limit on the CI runners.
+sh "$study/cost.sh" "$study/results/times.tsv" "$stage/cost"
+cmp "$study/results/cost.tsv" "$stage/cost/cost.tsv"
+sh "$study/cost.sh" "$study/results/times-repeat.tsv" "$stage/repeat"
+cmp "$study/results/cost-repeat.tsv" "$stage/repeat/cost.tsv"
+sh "$study/cost.sh" "$study/results/counters.tsv" "$stage/instructions"
+cmp "$study/results/counter-cost.tsv" "$stage/instructions/cost.tsv"
+
+echo "=== 5. Unpacked Blood libraries and README examples ==="
 tools/package.sh "$stage"
 unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
 (
@@ -199,6 +191,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
     test -s docs/TRANSFER.md && test -s docs/transfer.svg || exit 1
     test -s docs/ACCURACY.md && test -s docs/accuracy.svg || exit 1
     test -s docs/DAMPING.md && test -s docs/damping.svg && test -s docs/depth-noise.svg || exit 1
+    test -s docs/BALANCE.md && test -s docs/balance.svg && test -s docs/mixed-waves.svg || exit 1
     cp package.lock ../pinned
     tools/blood pkg fetch
     tools/blood check
@@ -230,7 +223,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
     test -s tank.png
 )
 
-echo "=== 5. Optional Blood exports and Python SDK ==="
+echo "=== 6. Optional Blood exports and Python SDK ==="
 case "$(uname -s)" in
     Darwin) lib_ext=dylib ;;
     *) lib_ext=so ;;

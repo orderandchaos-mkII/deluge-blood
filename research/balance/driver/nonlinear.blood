@@ -1,0 +1,122 @@
+// Independent reference. The tagged wave demo supplies the free-surface
+// potential solver. It has no particle placement, transfer or projection.
+namespace waves
+
+priv struct PotentialTrace {
+    data: History
+    energy_drift: [f64;8] = [0.0;8]
+    mean_height: [f64;8] = [0.0;8]
+}
+
+priv fn mixed_surface(b: Basis,pair: [Band;2],both: bool) -> SurfaceState {
+    let q = SurfaceState {}
+    // At a flat surface, psi_m = g a_m / omega_m. The time unit
+    // is 1/omega_1 and the length unit is the channel length.
+    for j in 0..b.n {
+        for i in 0..2u64 {
+            if i == 1 && !both { continue }
+            let m = pair[i]
+            q.psi[j] += b.gravity*m.scale*b.cosine[j][m.index]/m.ratio
+        }
+    }
+    q
+}
+
+priv fn potential_run(pair: [Band;2],nodes: u64,steps: u64,periods: u64,both: bool) -> PotentialTrace {
+    assert steps >= 96 && periods >= 1 && periods <= 8
+    let b = tank_basis(nodes)
+    let q = mixed_surface(b,pair,both)
+    let a = pair[0].scale
+    let c = if both { pair[1].scale } else { 0.0f64 }
+    let initial = 0.25*b.gravity*(a*a+c*c)
+    let dt = 2.0*std.f64.PI/steps.to_f64()
+    let trace = PotentialTrace { data:empty_history(steps,periods) }
+    for w in 0..periods {
+        for _ in 0..steps {
+            q = surface_step(b,q,dt)
+            let v = [0.0f64;2]
+            for i in 0..2u64 {
+                let m = pair[i]
+                let sum = 0.0f64
+                for j in 0..nodes { sum += b.cosine[j][m.index]*q.eta[j] }
+                v[i] = 2.0*sum/(nodes.to_f64()*m.scale)
+                assert std.f64.is_finite(v[i])
+            }
+            trace.data.series.push(v)
+        }
+        let d = surface_rate(b,q)
+        let level = 0.0f64
+        let energy = 0.0f64
+        for j in 0..nodes {
+            level += q.eta[j]
+            energy += b.gravity*q.eta[j]*q.eta[j]+q.psi[j]*d.eta[j]
+        }
+        trace.energy_drift[w] = energy/(2.0*nodes.to_f64()*initial)-1.0
+        trace.mean_height[w] = level/nodes.to_f64()
+        assert std.f64.is_finite(trace.mean_height[w]) && std.f64.is_finite(trace.energy_drift[w])
+    }
+    trace
+}
+
+priv const REFERENCE_HEAD: str = "first\tsign\tnodes\tintervals\tend\tmode\tamplitude\tphase\tamplitude192\tphase192\tamplitude384\tphase384\tenergy_drift\tmean_height\trms_sample\tmax_sample\n"
+
+priv fn reference_rows(pair: [Band;2],sign: str,nodes: u64,q: PotentialTrace,finest: PotentialTrace) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let steps = q.data.intervals
+    for w in 1..=8u64 {
+        for i in 0..2u64 {
+            let m = pair[i]
+            let full = project_band(q.data,w,i,m.ratio,steps)
+            let coarse = project_band(q.data,w,i,m.ratio,192)
+            let medium = project_band(q.data,w,i,m.ratio,384)
+            let err = compare_series(q.data,finest.data,i,w)
+            let id = "${pair[0].index}\t$sign\t$nodes\t$steps\t$w\t${m.index}"
+            let values = "${full.amplitude}\t${full.phase}\t${coarse.amplitude}\t${coarse.phase}\t${medium.amplitude}\t${medium.phase}"
+            let checks = "${q.energy_drift[w-1]}\t${q.mean_height[w-1]}\t${err.rms}\t${err.maximum}"
+            std.sys.Stdio.write_out("$id\t$values\t$checks\n")?
+        }
+    }
+}
+
+priv fn mixed_reference(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    if args.len() != 3 { fail std.Malformed { at:args.len() } }
+    let pair = spectrum(args[1],args[2])?
+    let fine = potential_run(pair,32,1536,8,true)
+    std.sys.Stdio.write_out(REFERENCE_HEAD)?
+    for nodes in [24u64,32] {
+        for k in [768u64,1536] {
+            if nodes == 32 && k == 1536 {
+                reference_rows(pair,args[2],nodes,fine,fine)?
+            } else {
+                let q = potential_run(pair,nodes,k,8,true)
+                reference_rows(pair,args[2],nodes,q,fine)?
+            }
+        }
+    }
+}
+
+test "balance study signed two-mode input reproduces the linear limit" {
+    for low in [1u64,2] {
+        let p = [band(low,1.0e-9),band(low+1,-5.0e-10)]
+        let r = potential_run(p,12,384,1,true)
+        for j in 0..=384u64 {
+            for i in 0..2u64 {
+                let linear = std.f64.sin(2.0*std.f64.PI*p[i].ratio*j.to_f64()/384.0)
+                assert std.f64.abs(r.data.series[j][i]-linear) < 2.0e-7
+            }
+        }
+    }
+}
+
+test "balance study one active band recovers the tagged nonlinear reference" {
+    let b = tank_basis(12)
+    let pair = [band(1,0.015),band(2,-0.006)]
+    let q = start_surface(b,0.015)
+    let signal = WaveSignal {}
+    let check = reference_period(b,mut q,mut signal,0.015,192,0)
+    let single = potential_run(pair,12,192,1,false)
+    let first = project_band(single.data,1,0,1.0,192)
+    assert std.f64.abs(first.amplitude-check.strength) < 1.0e-11
+    assert phase_gap(first.phase,check.angle) < 1.0e-11
+    assert std.f64.abs(single.mean_height[0]-check.level) < 1.0e-13
+    assert std.f64.abs(single.energy_drift[0]+1.0-check.energy) < 1.0e-12
+}

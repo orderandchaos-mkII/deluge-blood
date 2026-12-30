@@ -1,0 +1,120 @@
+// A uniform time series in fundamental periods. Both histories use the
+// same signed displacement units and the same projection, even when the
+// component's period does not divide the fundamental period.
+namespace waves
+
+@derive(Copy)
+priv struct Band {
+    index: u64
+    scale: f64
+    ratio: f64
+}
+
+priv fn band(m: u64,a: f64) -> Band {
+    assert m >= 1 && m <= 3 && a != 0.0
+    let u = std.f64.exp(-std.f64.PI)
+    let p = std.f64.exp(-m.to_f64()*std.f64.PI)
+    let r = m.to_f64()*((1.0-p)/(1.0+p))/((1.0-u)/(1.0+u))
+    Band { index:m,scale:a,ratio:if m == 1 { 1.0 } else { std.f64.sqrt(r) } }
+}
+
+priv fn spectrum(first: str,sign: str) -> [Band;2] fails { std.Malformed } {
+    if sign != "plus" && sign != "minus" { fail std.Malformed { at:2 } }
+    let d = if sign == "plus" { 1.0f64 } else { -1.0f64 }
+    if first == "1" { return [band(1,0.015),band(2,d*0.006)] }
+    if first == "2" { return [band(2,0.010),band(3,d*0.005)] }
+    fail std.Malformed { at:1 }
+}
+
+priv struct History {
+    intervals: u64
+    series: Vec<[f64;2]> = []
+}
+
+priv fn empty_history(intervals: u64,periods: u64) -> History {
+    let h = History { intervals,series:Vec.with_capacity<[f64;2]>(periods*intervals+1) }
+    h.series.push([0.0,0.0])
+    h
+}
+
+@derive(Copy)
+priv struct Harmonic {
+    amplitude: f64
+    phase: f64
+}
+
+// Project the last linear period ending at t = end. In component cycles
+// this is [end*r-1,end*r]. Integrate the actual piecewise-linear trace,
+// clipping its first segment and preserving the phase relative to t=0.
+priv fn project_band(h: History,end: u64,slot: u64,r: f64,samples: u64) -> Harmonic {
+    assert samples >= 16 && h.intervals%samples == 0 && end >= 1 && slot < 2
+    assert r >= 1.0 && r <= 2.0 && end*h.intervals < h.series.len()
+    let stride = h.intervals/samples
+    let last = end*samples
+    let start = end.to_f64()*r-1.0
+    let step = r/samples.to_f64()
+    let j = last
+    while j > 0 && j.to_f64()*step > start { j -= 1 }
+    assert j < last
+    let f = (start-j.to_f64()*step)/step
+    assert f >= 0.0 && f <= 1.0+1.0e-12
+    let a = h.series[j*stride][slot]
+    let b = h.series[(j+1)*stride][slot]
+    let q = WaveSignal { time:start,value:a+f*(b-a) }
+    for k in j+1..=last {
+        let t = if k == last { end.to_f64()*r } else { k.to_f64()*step }
+        if t > q.time { integrate_signal(mut q,t,h.series[k*stride][slot]) }
+    }
+    let strength = std.f64.sqrt(q.sine*q.sine+q.cosine*q.cosine)
+    let phase = std.f64.atan2(q.cosine,q.sine)/(2.0*std.f64.PI)
+    assert strength > 0.0 && std.f64.is_finite(strength) && std.f64.is_finite(phase)
+    Harmonic { amplitude:strength,phase }
+}
+
+priv fn phase_gap(x: f64,y: f64) -> f64 {
+    let d = std.f64.abs(x-y)
+    assert d <= 1.0
+    std.num.min(d,1.0-d)
+}
+
+@derive(Copy)
+priv struct Difference {
+    rms: f64
+    maximum: f64
+}
+
+// Cumulative trapezoid-weighted sampled RMS at the shared time stamps.
+// Also retain the largest sample difference through the end of this window.
+priv fn compare_series(a: History,b: History,slot: u64,end: u64) -> Difference {
+    let n = std.num.min(a.intervals,b.intervals)
+    assert a.intervals%n == 0 && b.intervals%n == 0 && end > 0 && slot < 2
+    let square = 0.0f64
+    let peak = 0.0f64
+    for j in 0..=n*end {
+        let d = a.series[j*(a.intervals/n)][slot]-b.series[j*(b.intervals/n)][slot]
+        peak = std.num.max(peak,std.f64.abs(d))
+        square += d*d*(if j == 0 || j == n*end { 0.5 } else { 1.0 })
+    }
+    assert std.f64.is_finite(square) && std.f64.is_finite(peak)
+    Difference { rms:std.f64.sqrt(square/(n*end).to_f64()),maximum:peak }
+}
+
+test "balance study projects clipped nonintegral periods, signed phases and offsets" {
+    let h = empty_history(1536,3)
+    let r = band(3,1.0).ratio
+    for i in 0..=4608u64 {
+        let t = i.to_f64()/1536.0
+        let y = 5.0+0.8*std.f64.sin(2.0*std.f64.PI*(r*t-0.31))
+        let x = 2.0+std.f64.cos(2.0*std.f64.PI*t)
+        if i == 0 { h.series[0] = [x,y] } else { h.series.push([x,y]) }
+    }
+    for end in 1..=3u64 {
+        let x = project_band(h,end,0,1.0,192)
+        let y = project_band(h,end,1,r,1536)
+        assert std.f64.abs(x.amplitude-1.0) < 1.0e-4 && phase_gap(x.phase,0.25) < 1.0e-10
+        assert std.f64.abs(y.amplitude-0.8) < 5.0e-6 && phase_gap(y.phase,-0.31) < 1.0e-8
+    }
+    assert std.f64.abs(phase_gap(0.48,-0.49)-0.03) < 1.0e-14
+    let err = compare_series(h,h,1,3)
+    assert err.rms == 0.0 && err.maximum == 0.0
+}

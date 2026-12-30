@@ -345,7 +345,7 @@ test "a translated thin film partitions volume at the shared face" {
 }
 
 // Translate a slab through a full cell on a regular lattice, including
-// both changes of hat support and the minimum allowed ghost distance.
+// both changes of hat support and a cut below the ordinary 0.001 floor.
 // Both surfaces are separated from the walls and from each other.
 test "a translated slab recovers the free surface between pressure centres on all axes" {
     let g = Grid.new(1.0,1.0,1.0,0.125)
@@ -371,7 +371,9 @@ test "a translated slab recovers the free surface between pressure centres on al
                 let (x,y,z) = g.center(row.cell.to_u64())
                 let p = [x+0.5,y,z]
                 let distance = if p[axis] < 0.5 { 1.0-height } else { height }
-                assert std.f32.abs(1.0/row.w[axis]-std.num.max(distance,0.001f32)) < 0.000001
+                // At 1/1024 the entire transverse patch agrees, so the
+                // resolved geometry must reproduce even this short cut.
+                assert std.f32.abs(1.0/row.w[axis]-distance) < 0.000001
             }
         }
     }

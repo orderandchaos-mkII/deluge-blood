@@ -1,0 +1,81 @@
+// Impose a uniform boundary pressure on a still pool in gravity. The
+// pressure must shift everywhere without a corresponding change in speed.
+// The isolated build sets the jump input to one before normal scaling.
+namespace deluge
+
+priv fn offset_pool(h: f32,k: u64,mode: str,start: str,ratio: f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let g = Grid.new(4.0*h,16.0*h,16.0*h,h)
+    let mg = mode == "mg"
+    let pc = if mg { Preconditioner.Multigrid } else { Preconditioner.Mic }
+    let heavy = mode == "density"
+    let r = if heavy { 2.0f32 } else { 1.0f32 }
+    let level = k.to_f32()+0.5
+    let sigma = ratio*9.81*h*h
+    let s = Solver.new(g,0,Options { ghost_surface:true,transfer:.Apic,preconditioner:pc,gravity:9.81,
+        surface_tension:sigma,relative_tolerance:1.0e-6,absolute_tolerance:1.0e-9,max_iterations:200 })
+    if heavy {
+        assert s.add_phase(Phase { density:1000.0 }) == 0
+        let phase = s.add_phase(Phase { density:2000.0 })
+        s.seed_phase(phase) { _,_,z => if z < h*level { .Some([0.0,0.0,0.0]) } else { .None } }
+    } else {
+        s.seed { _,_,z => if z < h*level { .Some([0.0,0.0,0.0]) } else { .None } }
+    }
+    let dt = 0.03125f32*std.f32.sqrt(h/9.81)
+    assert dt < 0.5*s.step_bound(0.0,0.75)
+    let unit = 9.81*dt
+    let jump = sigma*dt/(h*h)
+    if start == "warm" {
+        for z in 2..=k+2 {
+            let prior = unit*(r*(level+1.75-z.to_f32())+0.5*ratio)
+            for y in 2..g.ny-2 {
+                for x in 2..g.nx-2 { s.pressure[x+g.nx*y+g.slab*z] = prior }
+            }
+        }
+    }
+    s.step(dt)
+    let head = 0.0f64
+    let max_v = 0.0f64
+    let flux = 0.0f64
+    let shifted = 0u64
+    for row in s.surface_pressure.rows {
+        assert row.jump == jump
+        if row.relative { shifted += 1 }
+    }
+    let v = s.velocity.view_of()
+    for id in s.pressure_cells() {
+        let i = id.to_u64()
+        let depth = level.to_f64()+1.5-(i/g.slab).to_f64()
+        let p = (s.pressure[i].to_f64()-jump.to_f64())/(r.to_f64()*unit.to_f64())
+        head = std.num.max(head,std.f64.abs(p-depth))
+        let sum = 0.0f64
+        for axis in 0..3u64 {
+            let j = i+[1u64,g.nx,g.slab][axis]
+            let a = v[3*i+axis].to_f64()
+            let b = v[3*j+axis].to_f64()
+            max_v = std.num.max(max_v,std.num.max(std.f64.abs(a),std.f64.abs(b)))
+            sum += b-a
+        }
+        flux += sum*sum
+    }
+    assert s.wet >= 64*k && s.wet <= 64*(k+1) && s.stats.iterations < 200
+    let rms = std.f64.sqrt(flux/s.wet.to_f64())/unit.to_f64()
+    let face = max_v/unit.to_f64()
+    let marker = s.speed()/unit
+    let residual = s.stats.final_rms/unit
+    assert std.f64.is_finite(face+head+rms) && std.f32.is_finite(marker+residual)
+    let a = "$h\t$k\t$mode\t$start\t$ratio\t${s.wet}\t$shifted\t${s.stats.iterations}"
+    std.sys.Stdio.write_out("$a\t$head\t$face\t$marker\t$rms\t$residual\n")?
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("h\tk\tprojection\tstart\tratio\twet\tshifted\titerations\thead_max\tface_max\tmarker\tmeasured\treported\n")?
+    for h in [1.0f32/2048.0,0.01/16.0] {
+        for k in [4u64,8,12] {
+            for mode in ["mic","mg","density"] {
+                for start in ["cold","warm"] {
+                    for ratio in [0.0f32,0.25,1.0,4.0,16.0] { offset_pool(h,k,mode,start,ratio)? }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,68 @@
+--- a/fluid/height.blood
++++ b/fluid/height.blood
+@@ -15,0 +16 @@
++    floor: f32 = 0.001
+@@ -150 +151 @@
+-        h.columns[r].height = cap(height,0.001,1.0)
++        h.columns[r].height = cap(height,h.columns[r].floor,1.0)
+@@ -175,2 +176,7 @@
+-            if other == r || wet[cells[k]] != 0 || wet[cells[k^1]] == 0 { continue }
+-            let gap = 1.0-surf.heights.columns[other].height
++            if wet[cells[k]] != 0 || wet[cells[k^1]] == 0 || solid[cells[k]] != 0 { continue }
++            let gap = 0.0f32
++            if other != r {
++                gap = 1.0-surf.heights.columns[other].height
++            } else if col.height < 0.001 {
++                gap = std.num.max(0.0f32,0.5-surf.color[cells[k]])
++            } else { continue }
+--- a/fluid/capillary.blood
++++ b/fluid/capillary.blood
+@@ -368,0 +369,16 @@
++}
++
++// The two hats next to a level interface at distance t from the
++// inside centre integrate to 1-(1-t)^2/2 and t^2/2. Use their sum to
++// recover t, and the disagreement as a bound on corrections. Include
++// transverse variation and the inward residual in the bound.
++@overflow(wrap)
++priv fn level_error(c: [f32],solid: [u8],i: u64,d: u64,a: u64,b: u64,t: f32) -> f32 {
++    let uncertainty = std.num.max(std.f32.abs(c[i-d]-1.0),std.f32.abs(c[i+d]-0.5*t*t))
++    for j in [i-a,i+a,i-b,i+b] {
++        if solid[j] != solid[j+d] { return 1.0 }
++        if solid[j] != 0 { continue }
++        uncertainty = std.num.max(uncertainty,std.f32.abs(c[j]-c[i]))
++        uncertainty = std.num.max(uncertainty,std.f32.abs(c[j+d]-c[i+d]))
++    }
++    uncertainty
+@@ -370,0 +387,12 @@
++// Test whether a small cut comes from a locally uniform level passing
++// through the samples. Vary the lower bound continuously with departure
++// from the profile (1, 1/2, 0) and with transverse variations.
++@overflow(wrap)
++priv fn cut_floor(c: [f32],solid: [u8],i: u64,d: u64,a: u64,b: u64) -> f32 {
++    let scale = std.num.max(std.f32.abs(c[i-d]-1.0),c[i+d])
++    for j in [i-a,i+a,i-b,i+b] {
++        if solid[j] == 0 { scale = std.num.max(scale,std.f32.abs(c[j]-c[i])) }
++    }
++    cap(scale,0.000001,0.001)
++}
++
+@@ -431,0 +460,13 @@
++            let t = c[i]+c[i+outward]-0.5
++            if t >= 0.0 && t <= 1.0 {
++                let spread = level_error(c,s.solid,i,outward,strides[(normal+1)%3],strides[(normal+2)%3],t)
++                if spread < 0.03125 {
++                    let a = 32.0*spread
++                    let blend = a*a*(3.0-2.0*a)
++                    let raw = face_height(c,s.solid,i,i-outward,i+outward,false)
++                    height += (1.0-blend)*(t-raw)
++                }
++                if i < s.surface_pressure.defect.len() && s.surface_pressure.defect[i] < 0.0 {
++                    s.surface_pressure.defect[i] = std.num.max(s.surface_pressure.defect[i],-8.0*spread*spread)
++                }
++            }
+@@ -434,0 +476,4 @@
++            if height < 0.001 {
++                col.floor = cut_floor(c,s.solid,i,outward,strides[(normal+1)%3],strides[(normal+2)%3])
++                if col.floor < 0.001 { s.pressure[i] = 0.0 }
++            }

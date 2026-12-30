@@ -1,0 +1,27 @@
+namespace balance
+
+pub fn main() needs { std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    assert args.len() == 2 || (args.len() == 3 && args[2] == "--live")
+    if args.len() == 3 { check_live(args[1])? }
+    let root = args[0]
+    let out = HEADER.clone()
+    let a = load(root,"baseline-rest",rest_design())?
+    let b = load(root,"current-rest",rest_design())?
+    equilibrium(mut out,a,b)
+    let t = load(root,"baseline-turn",turn_design())?
+    let u = load(root,"current-turn",turn_design())?
+    rotation(mut out,t,u,load(root,"square",square_design())?)
+    let r = load(root,"baseline-mixref",reference_design())?
+    refinement(mut out,r)
+    for name in ["mix","double","held"] {
+        let d = mix_design(name)
+        wave_checks(mut out,name,load(root,"baseline-$name",d)?,load(root,"current-$name",d)?,r)
+    }
+    pressure(mut out,root)?
+    let edge = sweep_design()
+    let plot = cut_plot(load(root,"baseline-sweep",edge)?,load(root,"threshold-sweep",edge)?,load(root,"current-sweep",edge)?)
+    write(args[1],"balance.svg",plot)?
+    write(args[1],"mixed-waves.svg",mixture_plot(load(root,"baseline-mix",mix_design("mix"))?))?
+    write(args[1],"summary.tsv",out)?
+}

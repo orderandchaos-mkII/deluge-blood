@@ -1,0 +1,62 @@
+// A flat patch next to a finite step can receive a nonzero capillary
+// jump. Measure the *actual* flux residual on the grid after projection,
+// independently of the recurrence used to stop the linear solve.
+namespace waves
+
+priv const SHELF_HEADER: str = "n\tmm\tmethod\tsolver\ttension\trise2\twet\tdt\titerations\treported\tmeasured\tmaximum\tpeak\n"
+
+priv fn actual_flux(s: deluge.Solver) -> (f64,f64) {
+    let g = s.grid
+    let v = s.velocity.view_of()
+    let norm = 0.0f64
+    let peak = 0.0f64
+    assert s.config.compression == 0.0 && s.wet > 0
+    for id in s.pressure_cells() {
+        let f = 3*id.to_u64()
+        let u = v[f+3].to_f64()-v[f].to_f64()
+        let y = v[f+3*g.nx+1].to_f64()-v[f+1].to_f64()
+        let z = v[f+3*g.slab+2].to_f64()-v[f+2].to_f64()
+        let d = u+y+z
+        norm += d*d
+        peak = std.num.max(peak,std.f64.abs(d))
+    }
+    assert std.f64.is_finite(norm)
+    (std.f64.sqrt(norm/s.wet.to_f64()),peak)
+}
+
+priv fn shelf_case(n: u64,mm: u64,method: str,solver: str,sigma: f32,rise: f32) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let length = mm.to_f32()/1000.0
+    let h = length/n.to_f32()
+    let g = deluge.Grid.new(4.0*h,length,length,h)
+    let opt = channel_options(9.81,sigma,0,method != "apic",channel_method(method,2)?)
+    if solver == "mic" { opt.preconditioner = .Mic }
+    let s = deluge.Solver.new(g,24*n*n,opt)
+    let depth = 0.5*(length+h)
+    s.seed { _,y,z =>
+        let top = if y < length/2.0 { depth } else { depth+0.5*rise*h }
+        if z < top { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    let dt = 0.25*s.step_bound(0.0,0.75)
+    s.step(dt)
+    let (rms,peak) = actual_flux(s)
+    let id = "$n\t$mm\t$method\t$solver\t$sigma\t$rise\t${s.wet}\t$dt"
+    std.sys.Stdio.write_out("$id\t${s.stats.iterations}\t${s.stats.final_rms}\t$rms\t$peak\t${s.speed()}\n")?
+}
+
+priv fn shelf_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if args.len() != 4 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[1])?
+    let mm = std.num.parse_u64(args[2])?
+    let method = args[3]
+    if n != 16 && n != 32 { fail std.Malformed { at:1 } }
+    if mm != 10 && mm != 25 && mm != 100 { fail std.Malformed { at:2 } }
+    if method != "apic" && method != "filtered" { fail std.Malformed { at:3 } }
+    std.sys.Stdio.write_out(SHELF_HEADER)?
+    for solver in ["mic","mg"] {
+        for sigma in [0.0f32,SIGMA] {
+            for rise in [-4.0f32,-2.0,-1.0,0.0,1.0,2.0,4.0] {
+                shelf_case(n,mm,method,solver,sigma,rise)?
+            }
+        }
+    }
+}

@@ -13,25 +13,31 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  BLOOD_VERSION: "0.0.22"
-
 jobs:
   verify:
     name: Verify (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    env:
+      BLOOD_VERSION: ${{ matrix.blood_version }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: Linux x86_64
             os: ubuntu-latest
+            blood_version: "0.0.22"
             blood_target: linux-x86_64
             blood_sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
           - name: Linux arm64
             os: ubuntu-24.04-arm
+            blood_version: "0.0.22"
             blood_target: linux-arm64
             blood_sha256: 2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468
+          - name: Linux x86_64, Blood 0.0.26
+            os: ubuntu-latest
+            blood_version: "0.0.26"
+            blood_target: linux-x86_64
+            blood_sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 
     steps:
       - name: Checkout
@@ -43,9 +49,10 @@ jobs:
         run: |
           if ! command -v clang >/dev/null 2>&1 || ! command -v wasm-ld >/dev/null 2>&1 ||
              ! command -v wasm-validate >/dev/null 2>&1 || ! command -v wasm-objdump >/dev/null 2>&1 ||
-             ! command -v zip >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+             ! command -v zip >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1 ||
+             ! command -v patch >/dev/null 2>&1; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang lld wabt zip unzip
+            sudo apt-get install -y --no-install-recommends clang lld wabt zip unzip patch
           fi
           clang --version
 
@@ -82,19 +89,52 @@ jobs:
 
       - name: Check toolchain versions
         run: |
-          tools/blood --version
+          version=$(tools/blood --version)
+          echo "$version"
+          test "$(printf '%s\n' "$version" | awk 'NR==1 {print $2}')" = "$BLOOD_VERSION"
           clang --version
 
       - name: Cache Blood dependencies
+        if: matrix.blood_version == '0.0.22'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .blood/pkgs
           key: blood-pkgs-${{ matrix.blood_target }}-${{ hashFiles('package.lock') }}
 
       - name: Verify native tests, numerical results and standalone distribution
+        if: matrix.blood_version == '0.0.22'
         env:
           FULL_DAM: ${{ github.ref == 'refs/heads/main' && '1' || '0' }}
         run: ./tools/verify-release.sh
+
+      # Keep the release lock and archived results on their original
+      # compiler. Exercise the newer language and matching packages in a
+      # separate checkout, including pressure measured after projection.
+      - name: Check Blood 0.0.26 compatibility
+        if: matrix.blood_version == '0.0.26'
+        env:
+          BLOOD_NO_VERDICT_CACHE: "1"
+        run: |
+          set -eu
+          tools/blood pkg update
+          awk -F'"' '/^      commit: / {
+              if ($2 != "5e39bf1df33b6f948a10ad29dc8060682bf0233d") bad++
+              count++
+          } END { exit !(count && !bad) }' package.lock
+          cp package.lock .work/pinned
+          tools/blood check
+          cmp package.lock .work/pinned
+          tools/blood --frozen lint
+          tools/blood --frozen test --engine native --guard --release
+          tools/blood --frozen build viewer.main --opt 3 -o .work/viewer
+          .work/viewer </dev/null >/dev/null
+          tools/blood --frozen build waves.main --opt 3 -o .work/waves
+          sh tools/verify-wave-inputs.sh .work/waves
+          sh research/balance/report.sh release .work/balance
+          cmp research/balance/results/summary.tsv .work/balance/summary.tsv
+          cmp docs/balance.svg .work/balance/balance.svg
+          cmp docs/mixed-waves.svg .work/balance/mixed-waves.svg
+          sh research/balance/offsets.sh run .work/offsets
 
       - name: Verify Wasm32 SIMD and exercise the six Blood exports
         if: matrix.blood_target == 'linux-x86_64'

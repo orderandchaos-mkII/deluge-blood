@@ -1,0 +1,185 @@
+// Both figures are derived directly from validated case rows. Distinct
+// marker shapes and signed labels preserve the comparisons in greyscale.
+namespace balance
+
+priv const INK: str = "#182e39"
+priv const MUTED: str = "#45616a"
+priv const SEA: str = "#007367"
+priv const FIRE: str = "#ba4526"
+priv const PLUM: str = "#6b4595"
+priv const RULE: str = "#d8e3e3"
+
+priv fn fmt(x: f64,places: u64) -> str { std.text.fmt_f64_fixed(x,places) }
+priv fn coord(x: f64) -> str { fmt(x,2) }
+
+priv fn label(x: f64,y: f64,size: u64,weight: u64,fill: str,anchor: str,s: str) -> str {
+    "<text x='${coord(x)}' y='${coord(y)}' font-size='$size' font-weight='$weight' fill='$fill' text-anchor='$anchor'>$s</text>\n"
+}
+
+priv fn page(title: str,alt: str,subtitle: str) -> str {
+    let s = "<svg xmlns='http://www.w3.org/2000/svg' width='1160' height='640' viewBox='0 0 1160 640' role='img' aria-labelledby='t d'>\n"
+    s.push("<title id='t'>$title</title><desc id='d'>$alt</desc><rect width='1160' height='640' fill='#ffffff'/>\n")
+    s.push("<g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>")
+    s.push(label(38.0,53.0,34,700,INK,"start",title))
+    s.push(label(39.0,88.0,20,400,MUTED,"start",subtitle))
+    s
+}
+
+priv fn line(x: f64,y: f64,u: f64,v: f64,colour: str,weight: f64) -> str {
+    "<path d='M${coord(x)} ${coord(y)} L${coord(u)} ${coord(v)}' fill='none' stroke='$colour' stroke-width='${coord(weight)}'/>\n"
+}
+
+priv fn symbol(x: f64,y: f64,kind: u64) -> str {
+    let d = if kind == 0 { "<circle r='5.6' fill='#fff' stroke='$FIRE' stroke-width='2.4'/>" }
+            else if kind == 1 { "<path d='M0 -6 L6 0 L0 6 L-6 0 Z' fill='$PLUM'/>" }
+            else { "<circle r='3.8' fill='$SEA' stroke='#fff' stroke-width='0.9'/>" }
+    "<g transform='translate(${coord(x)} ${coord(y)})'>$d</g>"
+}
+
+priv fn key(x: f64,kind: u64,text: str) -> str {
+    let col = [FIRE,PLUM,SEA][kind]
+    let s = line(x,130.0,x+31.0,130.0,col,2.0)
+    s.push(symbol(x+15.5,130.0,kind))
+    s.push(label(x+42.0,137.0,19,600,INK,"start",text))
+    s
+}
+
+// Each signed offset appears 48 times. The driver emits zero first,
+// followed by positive/negative pairs in ascending absolute value.
+priv fn peaks(t: Table) -> [f64;43] {
+    let maximum = [0.0f64;43]
+    let col = column(t,"sideways")
+    assert t.rows.len() == 43*48
+    for i in 0..t.rows.len() {
+        let k = i%43
+        let j = if k%2 == 1 { 21+(k+1)/2 } else { 21-k/2 }
+        maximum[j] = std.num.max(maximum[j],t.rows[i][col])
+    }
+    maximum
+}
+
+priv fn log_y(value: f64) -> f64 {
+    assert value >= 1.0e-9 && value <= 1.0
+    179.0-38.0*std.f64.ln(value)/std.f64.ln(10.0)
+}
+
+priv fn curve(mut s: str,values: [f64;43],kind: u64) {
+    let color = [FIRE,PLUM,SEA][kind]
+    let path = ""
+    let marks = ""
+    for i in 0..43u64 {
+        let x = 98.0+i.to_f64()*24.0
+        let y = log_y(values[i])
+        let op = if i == 0 { "M" } else { " L" }
+        path.push("$op${coord(x)} ${coord(y)}")
+        marks.push(symbol(x,y,kind))
+    }
+    s.push("<path d='$path' stroke='$color' stroke-width='2.2' stroke-linejoin='round' fill='none'/>$marks\n")
+}
+
+priv fn cut_plot(a: Table,shifted: Table,b: Table) -> str {
+    let s = page("When the waterline crosses a pressure sample",
+        "The old rule has a spike at zero. Shifting the threshold moves it to plus 32 units. The patch keeps the peak below three millionths of a gravity step.",
+        "Largest sideways speed divided by g Δt   ·   48 tests per offset   ·   logarithmic vertical scale")
+    s.push(key(98.0,0,"v1.2.2"))
+    s.push(key(309.0,1,"Shifted threshold (rejected)"))
+    s.push(key(689.0,2,"v1.2.3"))
+    for i in 0..10u64 {
+        let y = 179.0+38.0*i.to_f64()
+        s.push(line(83.0,y,1123.0,y,RULE,1.2))
+        let tick = ["1","10⁻¹","10⁻²","10⁻³","10⁻⁴","10⁻⁵","10⁻⁶","10⁻⁷","10⁻⁸","10⁻⁹"][i]
+        s.push(label(69.0,y+6.5,18,500,MUTED,"end",tick))
+    }
+    for i in 0..9u64 {
+        let j = [0u64,5,12,18,21,24,30,37,42][i]
+        let x = 98.0+24.0*j.to_f64()
+        let value = ["−8192","−128","−32","−8","0","+8","+32","+128","+8192"][i]
+        let ink = if j == 21 || j == 30 { INK } else { MUTED }
+        s.push(line(x,179.0,x,530.0,RULE,1.4))
+        s.push(label(x,555.0,18,500,ink,"middle",value))
+    }
+    let base = peaks(a)
+    let threshold = peaks(shifted)
+    curve(mut s,base,0)
+    curve(mut s,threshold,1)
+    curve(mut s,peaks(b),2)
+    s.push(label(580.0,207.0,21,700,FIRE,"end",fmt(base[21],4)))
+    s.push(label(837.0,278.0,21,700,PLUM,"start",fmt(threshold[30],5)))
+    s.push(label(602.0,592.0,20,600,INK,"middle","Surface offset from the centre, in units of 2⁻²¹ cell"))
+    s.push(label(602.0,620.0,17,400,MUTED,"middle","The 43 tested offsets appear in increasing order with equal spacing between successive tests."))
+    s.push("</g></svg>\n")
+    s
+}
+
+priv fn plot_axis(mut s: str,angle: bool) {
+    let center = if angle { 893.0f64 } else { 493.0f64 }
+    for j in 0..5u64 {
+        let x = if angle { center+70.0*(j.to_f64()-2.0) } else { center+75.0*(j.to_f64()-3.0) }
+        let tick = if angle { ["−.08","−.04","0","+.04","+.08"][j] } else { ["−12","−8","−4","0","+4"][j] }
+        s.push(line(x,170.0,x,558.0,if x == center { MUTED } else { RULE },if x == center { 1.7 } else { 1.1 }))
+        s.push(label(x,157.0,17,500,MUTED,"middle",tick))
+    }
+}
+
+priv fn interval(mut s: str,y: f64,angle: bool,mut values: [f64]) {
+    assert values.len() == 12
+    let stats = spread(mut values)
+    let origin = if angle { 893.0f64 } else { 493.0f64 }
+    let scale = if angle { 1750.0f64 } else { 18.75f64 }
+    let color = if stats.mid < 0.0 { SEA } else { FIRE }
+    let left = origin+scale*stats.lo
+    let middle = origin+scale*stats.mid
+    let right = origin+scale*stats.hi
+    s.push(line(left,y,right,y,color,2.5))
+    for x in [left,right] { s.push(line(x,y-5.0,x,y+5.0,color,2.5)) }
+    s.push("<circle cx='${coord(middle)}' cy='${coord(y)}' r='7.3' stroke='#fff' stroke-width='1.7' fill='$color'/>")
+    let sign = if stats.mid < 0.0 { "−" } else { "+" }
+    let v = fmt(abs(stats.mid),if angle { 3u64 } else { 2u64 })
+    s.push(label(if angle { 1124.0 } else { 667.0 },y+6.0,19,700,color,"end","$sign$v"))
+}
+
+priv fn mixture_plot(t: Table) -> str {
+    let s = page("Mirrored placement improves height at a cost in timing",
+        "All eight groups have lower median amplitude error but higher median phase error after eight fundamental periods.",
+        "Change in absolute error after eight periods   ·   mirrored minus ordinary placement   ·   12 paired results per row")
+    s.push(label(38.0,135.0,17,600,MUTED,"start","Pair"))
+    s.push(label(105.0,135.0,17,600,MUTED,"start","Transfer"))
+    s.push(label(214.0,135.0,17,600,MUTED,"middle","Mode"))
+    s.push(label(465.0,128.0,20,650,INK,"middle","Amplitude error (percentage points)"))
+    s.push(label(940.0,128.0,20,650,INK,"middle","Phase error (cycles)"))
+    for i in [0u64,2,4,6] {
+        let y = 170.0+48.0*i.to_f64()
+        s.push("<rect x='25' y='${coord(y)}' width='1115' height='48' fill='#f2f6f6'/>")
+    }
+    plot_axis(mut s,false)
+    plot_axis(mut s,true)
+    s.push(line(25.0,362.0,1140.0,362.0,"#b7c9cb",1.4))
+    for row in 0..8u64 {
+        let first = 1+row/4
+        let method = (row/2)%2
+        let m = first+row%2
+        let y = 194.0+48.0*row.to_f64()
+        let transfer = if method == 0 { "APIC" } else { "FLIP¹" }
+        s.push(label(38.0,y+7.0,19,500,INK,"start","$first + ${first+1}"))
+        s.push(label(105.0,y+7.0,19,500,INK,"start",transfer))
+        s.push(label(214.0,y+7.0,19,700,INK,"middle","$m"))
+        let amp = Vec.new<f64>()
+        let phase = Vec.new<f64>()
+        for i in 0..t.rows.len() {
+            if index(t,i,"layout") != 1 || index(t,i,"end") != 8 || index(t,i,"mode") != m ||
+                index(t,i,"first") != first || index(t,i,"method") != method { continue }
+            amp.push(100.0*(get(t,i+16,"amplitude_error")-get(t,i,"amplitude_error")))
+            phase.push(get(t,i+16,"phase_error")-get(t,i,"phase_error"))
+        }
+        interval(mut s,y,false,mut amp)
+        interval(mut s,y,true,mut phase)
+    }
+    s.push(label(38.0,591.0,19,500,INK,"start","Dots mark medians. Bars span the smallest to the largest paired change. Negative values indicate improvement."))
+    s.push(label(38.0,620.0,17,400,MUTED,"start","¹ Fully filtered FLIP. Each row follows one mode of the pair over its own final cycle."))
+    s.push("</g></svg>\n")
+    s
+}
+
+test "the logarithmic plot preserves equal decade steps" {
+    assert abs(log_y(1.0e-9)-521.0) < 1.0e-9 && abs(log_y(0.001)-293.0) < 1.0e-9
+}

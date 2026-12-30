@@ -1,0 +1,14 @@
+namespace waves
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow, std.Malformed } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "rest" { rest_matrix(args)?; return }
+    if !args.is_empty() && args[0] == "turn" { turn_run(args)?; return }
+    if !args.is_empty() && args[0] == "mixref" { mixed_reference(args)?; return }
+    if !args.is_empty() && args[0] == "mix" { mixed_run(args)?; return }
+    if !args.is_empty() && (args[0] == "sweep" || args[0] == "scale") { centre_run(args)?; return }
+    if !args.is_empty() && args[0] == "limit" { limit_run(args)?; return }
+    if !args.is_empty() && args[0] == "partial" { partial_run(args)?; return }
+    if !args.is_empty() && args[0] == "shelf" { shelf_run(args)?; return }
+    wave_main()?
+}

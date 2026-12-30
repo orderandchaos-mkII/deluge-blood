@@ -1,0 +1,96 @@
+// Independent follow-up on flat half layers. The exact, eight-marker
+// case uses the public seeder. Keep every marker when reversing order.
+namespace waves
+
+priv const EDGE_HEADER: str = "n\tmm\tk\tq\tmethod\torder\toffset\tmarkers\tdt\tlow\thigh\tupper\tlateral_weight\tsideways\tvertical\tmarker\thead_rms\thead_max\tresidual\n"
+
+priv fn perturb_half(mut s: deluge.Solver,k: u64,d: f32) {
+    assert std.f32.abs(d) <= 1.0/256.0
+    if d == 0.0 { return }
+    let n = s.particles.len()
+    if s.particle_weights.is_empty() { s.particle_weights = Vec.filled<f32>(n,1.0) }
+    let z = k.to_f32()*s.grid.h
+    // Dilate just the top half-cell about its lower face by 1+2d.
+    // Volume scales by the same factor. No point crosses a grid face.
+    for i in 0..n {
+        let p = s.particles.at(i)
+        if p.z <= z { continue }
+        p.z += (p.z-z)*2.0*d
+        s.particles.put(i,p)
+        s.particle_weights[i] *= 1.0+2.0*d
+    }
+}
+
+priv fn reverse_cloud(mut s: deluge.Solver) {
+    let n = s.particles.len()
+    for i in 0..n/2 {
+        let j = n-1-i
+        let a = s.particles.at(i)
+        let b = s.particles.at(j)
+        s.particles.put(i,b)
+        s.particles.put(j,a)
+        if !s.particle_weights.is_empty() {
+            let w = s.particle_weights[i]
+            s.particle_weights[i] = s.particle_weights[j]
+            s.particle_weights[j] = w
+        }
+    }
+    s.reset_affine()
+}
+
+priv fn edge_case(n: u64,mm: u64,k: u64,q: u64,method: str,order: str,d: f32) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let h = (mm.to_f32()/1000.0)/n.to_f32()
+    let g = deluge.Grid.new(4.0*h,16.0*h,n.to_f32()*h,h)
+    assert g.nx == 8 && g.ny == 20 && g.nz == n+4
+    let settings = channel_method(method,4)?
+    let count = marker_count(g,8*k+4,q)
+    let s = deluge.Solver.new(g,count,channel_options(9.81,0.0,0,method != "apic",settings))
+    if q == 2 {
+        let cutoff = (k.to_f32()+0.5)*h
+        s.seed { _,_,z => if z < cutoff { .Some([0.0,0.0,0.0]) } else { .None } }
+    } else {
+        fill_box(mut s,8*k+4,Placement { kind:"lattice",seed:0,q,jitter:0.0 })
+    }
+    perturb_half(mut s,k,d)
+    if order == "reverse" { reverse_cloud(mut s) }
+    let depth = k.to_f64()+0.5+d.to_f64()
+    let volume = s.volume()
+    let units = volume.to_f64()/std.f64.pow(h.to_f64(),3.0)
+    assert s.particles.len() == count && std.f64.abs(units/(64.0*depth)-1.0) < 1.0e-6
+    let dt = 0.075f32*std.f32.sqrt(h/9.81)
+    assert dt < 0.5*s.step_bound(0.0,0.75)
+    s.step(dt)
+    let z = s.inspect_layer(k,dt)
+    let head = s.inspect_rest(depth,dt)
+    let marker = s.speed()/(9.81*dt)
+    assert s.volume() == volume && s.particles.len() == count && std.f32.is_finite(marker)
+    let id = "$n\t$mm\t$k\t$q\t$method\t$order\t$d\t$count\t$dt"
+    let sample = "${z.low}\t${z.high}\t${z.upper}\t${z.lateral_weight}\t${z.sideways}\t${z.vertical}"
+    std.sys.Stdio.write_out("$id\t$sample\t$marker\t${head.rms}\t${head.maximum}\t${head.residual}\n")?
+}
+
+priv fn centre_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if args.len() != 5 { fail std.Malformed { at:args.len() } }
+    let a = std.num.parse_u64(args[1])?
+    let mm = std.num.parse_u64(args[2])?
+    let q = std.num.parse_u64(args[3])?
+    let method = args[4]
+    if mm != 10 && mm != 73 && mm != 1000 { fail std.Malformed { at:2 } }
+    if q != 2 && q != 4 { fail std.Malformed { at:3 } }
+    if method != "apic" && method != "filtered" { fail std.Malformed { at:4 } }
+    std.sys.Stdio.write_out(EDGE_HEADER)?
+    for order in ["forward","reverse"] {
+        if args[0] == "sweep" {
+            if a != 4 && a != 8 && a != 12 { fail std.Malformed { at:1 } }
+            edge_case(16,mm,a,q,method,order,0.0)?
+            for amount in [1.0f32,2.0,8.0,16.0,24.0,28.0,30.0,31.0,32.0,33.0,34.0,36.0,40.0,48.0,64.0,128.0,512.0,1024.0,2048.0,4096.0,8192.0] {
+                let d = amount/2097152.0
+                edge_case(16,mm,a,q,method,order,d)?
+                edge_case(16,mm,a,q,method,order,-d)?
+            }
+        } else {
+            if a < 8 || a > 256 || (a & (a-1)) != 0 { fail std.Malformed { at:1 } }
+            for quarter in 1..=3u64 { edge_case(a,mm,(a/4)*quarter,q,method,order,0.0)? }
+        }
+    }
+}

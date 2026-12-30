@@ -1,0 +1,9 @@
+--- a/fluid/capillary.blood
++++ b/fluid/capillary.blood
+@@ -469,6 +468,0 @@
+-    for col in s.surface_pressure.heights.columns {
+-        if col.height < DEFAULT_MIN_CUT && s.surface_pressure.rows[col.row.to_u64()].jump != 0.0 {
+-            s.surface_pressure.rows[col.row.to_u64()].relative = true
+-            s.surface_pressure.lifted = true
+-        }
+-    }

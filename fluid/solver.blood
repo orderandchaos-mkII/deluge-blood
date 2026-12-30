@@ -450,6 +450,7 @@ priv fn project_phases(mut s: Solver) {
     let cells = s.active[..s.wet]
     s.stats = solve_system(mut s.pcg,mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
                            s.config.relative_tolerance,s.config.absolute_tolerance,false,s.cell_density)
+    restore_jumps(mut s.surface_pressure,mut s.pressure)
     project_multiphase(mut s.velocity,s.pressure,s.cell_density,cells,s.solid,s.occupied,g.nx,g.slab)
 }
 
@@ -484,6 +485,7 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
             s.pcg.solve(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
                         s.config.relative_tolerance,s.config.absolute_tolerance)
         }
+        restore_jumps(mut s.surface_pressure,mut s.pressure)
         project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
     }
     finish_grid(mut s,dt)
@@ -585,6 +587,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
             s.pcg.solve_parallel(mut s.pressure,s.stencil,cells,g.nx,g.slab,s.config.max_iterations,
                                  s.config.relative_tolerance,s.config.absolute_tolerance)
         }
+        restore_jumps(mut s.surface_pressure,mut s.pressure)
         if g.size >= 16384 && std.tasks.Tasks.width() >= 2 {
             project_parallel(mut s.velocity,s.pressure,s.solid,g.nx,g.slab)
         } else {

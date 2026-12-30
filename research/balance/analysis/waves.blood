@@ -1,0 +1,139 @@
+// The 16 rows of a trajectory alternate the two components. The first
+// mode is always positive, the second may have either initial sign.
+namespace balance
+
+priv fn ref_slot(first: u64,sign: u64,period: u64,mode: u64) -> u64 {
+    assert first >= 1 && first <= 2 && sign <= 1
+    assert period >= 1 && period <= 8 && (mode == first || mode == first+1)
+    ((first-1)*2+sign)*64+48+(period-1)*2+(mode-first)
+}
+
+priv fn refinement(mut out: str,t: Table) {
+    let fields = ["amplitude","phase","amplitude192","phase192","amplitude384","phase384","energy_drift","mean_height","rms_sample","max_sample"]
+    for group in 0..4u64 {
+        let n = index(t,16*group,"nodes")
+        let k = index(t,16*group,"intervals")
+        for name in fields {
+            let p = Pairs {}
+            let col = column(t,name)
+            for i in 0..t.rows.len() {
+                if (i/16)%4 != group { continue }
+                let j = ref_slot(index(t,i,"first"),index(t,i,"sign"),index(t,i,"end"),index(t,i,"mode"))
+                assert index(t,j,"nodes") == 32 && index(t,j,"intervals") == 1536
+                let a = t.rows[i][col]
+                let b = t.rows[j][col]
+                if name == "energy_drift" || name == "mean_height" || name == "rms_sample" || name == "max_sample" {
+                    record(mut p,0.0,abs(a))
+                } else {
+                    let angle = name == "phase" || name == "phase192" || name == "phase384"
+                    record(mut p,0.0,if angle { distance(a,b) } else { abs(a-b) })
+                }
+            }
+            assert p.a.len() == 64
+            report(mut out,"reference\t$n-$k",name,mut p)
+        }
+    }
+}
+
+// Check timing, trajectory membership, accumulated maxima and the
+// reference in every row. Recalculate errors from the signed estimates.
+priv fn check_trace(t: Table,r: Table) {
+    for i in 0..t.rows.len() {
+        let first = index(t,i,"first")
+        let slot = i%2
+        let mode = index(t,i,"mode")
+        let w = index(t,i,"end")
+        let n = index(t,i,"n")
+        let width = if n == 24 { 4u64 } else { n/8 }
+        let intervals = index(t,i,"intervals")
+        let start = i-i%16
+        assert index(t,i,"markers") == 4*width*n*n
+        assert w == 1+(i%16)/2 && mode == first+slot && index(t,i,"steps") == w*intervals
+        for field in ["period","speed_bound","initial_peak"] {
+            assert get(t,i,field) > 0.0 && get(t,i,field) == get(t,start,field)
+        }
+        let peak = get(t,i,"peak")
+        let clock = get(t,i,"clock_error")
+        assert peak >= get(t,i,"initial_peak") && clock >= 0.0 && clock < 1.0e-7
+        if slot == 1 { assert get(t,i-1,"peak") == peak && get(t,i-1,"clock_error") == clock }
+        let maximum = get(t,i,"max_sample")
+        assert get(t,i,"rms_sample") >= 0.0 && get(t,i,"rms_sample") <= maximum
+        if w > 1 {
+            assert peak >= get(t,i-2,"peak") && maximum >= get(t,i-2,"max_sample") && clock >= get(t,i-2,"clock_error")
+        }
+        let j = ref_slot(first,index(t,i,"sign"),w,mode)
+        let a = get(r,j,"amplitude$intervals")
+        let b = get(r,j,"phase$intervals")
+        assert get(t,i,"ref_amplitude") == a && get(t,i,"ref_phase") == b
+        assert get(t,i,"amplitude") > 0.0 && abs(get(t,i,"amplitude_error")-abs(get(t,i,"amplitude")-a)) < 1.0e-13
+        assert abs(get(t,i,"phase_error")-distance(get(t,i,"phase"),b)) < 1.0e-13
+    }
+}
+
+priv fn compare_layout(mut out: str,t: Table,name: str,first: u64,method: u64,mode: u64,n: u64) {
+    // first = 0 pools both transfers, both pairs and both components.
+    let key = if n == 0 { "all" } else if n == 1 { "resolved" } else { "n$n" }
+    if first != 0 { key = "$first-${METHODS[method]}-$mode" }
+    let label = "$name-layout\t$key"
+    let amplitude = Pairs { flag:0.01 }
+    let phase = Pairs { flag:0.005 }
+    let signal = Pairs {}
+    let worst = Pairs {}
+    let speed = Pairs { flag:0.05,relative:true }
+    for i in 0..t.rows.len() {
+        if index(t,i,"end") != 8 || index(t,i,"layout") != 1 { continue }
+        if first != 0 && (first != index(t,i,"first") || method != index(t,i,"method") || mode != index(t,i,"mode")) { continue }
+        if n > 1 && n != index(t,i,"n") { continue }
+        let j = i+16
+        assert index(t,j,"layout") == 2
+        for field in ["seed","first","sign","mode","end","n","method"] { assert index(t,i,field) == index(t,j,field) }
+        // Post hoc sensitivity check for poorly conditioned phase readings.
+        if n == 1 && (get(t,i,"ref_amplitude") < 0.5 || get(t,i,"amplitude") < 0.5 ||
+                      get(t,j,"amplitude") < 0.5) { continue }
+        record(mut amplitude,get(t,i,"amplitude_error"),get(t,j,"amplitude_error"))
+        record(mut phase,get(t,i,"phase_error"),get(t,j,"phase_error"))
+        record(mut signal,get(t,i,"rms_sample"),get(t,j,"rms_sample"))
+        record(mut worst,get(t,i,"max_sample"),get(t,j,"max_sample"))
+        // Count the peak once per trajectory when pooling components.
+        if first != 0 || index(t,i,"mode") == index(t,i,"first") {
+            record(mut speed,get(t,i,"peak"),get(t,j,"peak"))
+        }
+    }
+    report(mut out,label,"amplitude_error",mut amplitude)
+    report(mut out,label,"phase_error",mut phase)
+    report(mut out,label,"rms_sample",mut signal)
+    report(mut out,label,"max_sample",mut worst)
+    report(mut out,label,"peak",mut speed)
+}
+
+priv fn wave_checks(mut out: str,name: str,a: Table,b: Table,r: Table) {
+    check_trace(a,r)
+    check_trace(b,r)
+    if name != "held" {
+        for cells in [0u64,1,16,32] { compare_layout(mut out,a,name,0,0,0,cells) }
+        for first in 1..=2u64 {
+            for method in 0..2u64 {
+                for mode in [first,first+1] { compare_layout(mut out,a,name,first,method,mode,0) }
+            }
+        }
+    }
+    let label = "solver\t$name"
+    for field in ["amplitude_error","phase_error","rms_sample","peak","clock_error","amplitude"] {
+        let peak = field == "peak"
+        let once = peak || field == "clock_error"
+        let limit = if name != "held" || field == "clock_error" || field == "amplitude" { -1.0f64 }
+                    else if peak { 0.01 } else { 0.001 }
+        let p = Pairs { relative:peak,flag:limit }
+        let c = column(a,field)
+        for i in 0..a.rows.len() {
+            if once && i%2 == 1 { continue }
+            record(mut p,a.rows[i][c],b.rows[i][c])
+        }
+        report(mut out,label,field,mut p)
+    }
+}
+
+test "the reference lookup keeps the signs, modes and sample rates separate" {
+    assert ref_slot(1,0,1,1) == 48 && ref_slot(1,0,1,2) == 49
+    assert ref_slot(1,1,1,2) == 113 && ref_slot(2,1,8,3) == 255
+}

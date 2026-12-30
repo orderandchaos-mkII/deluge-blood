@@ -1,0 +1,13 @@
+namespace waves
+
+// Keep the location of a rejected input visible on runtimes that only
+// print the name of an uncaught failure.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Overflow } {
+    try { wave_main()?; 0u8 } catch {
+        std.Malformed { at: position } => {
+            std.sys.Stdio.eprintln("waves: malformed input at $position")
+            1u8
+        },
+        _ => ?,
+    }
+}

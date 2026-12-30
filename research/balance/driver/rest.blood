@@ -1,0 +1,97 @@
+namespace waves
+
+priv const FRESH: [u64;4] = [45007,90731,1046527,1453009]
+
+priv const REST_HEADER: str = "q\tdepth8\tmethod\tlayout\tjitter\tseed\tmarkers\tsteps\tdt\tcolor_max\tcolor_rms\ttop_min\ttop_max\toutside\tbias\tcentred\thead_rms\thead_max\tresidual\tfirst\tpeak\tlast\tlast_rms\tcentre_drift\n"
+
+priv fn rest_sample(s: deluge.Solver) -> (f64,f64) {
+    let z = 0.0f64
+    let square = 0.0f64
+    let volume = 0.0f64
+    let p = s.particles.view_of()
+    for i in 0..p.x.len() {
+        let w = s.particle_weight(i).to_f64()
+        let u = p.vx[i].to_f64()
+        let v = p.vy[i].to_f64()
+        let r = p.vz[i].to_f64()
+        z += w*p.z[i].to_f64()
+        square += w*(u*u+v*v+r*r)
+        volume += w
+    }
+    (z/(s.grid.h.to_f64()*volume),std.f64.sqrt(square/volume))
+}
+
+priv fn rest_case(depth8: u64,method: str,placement: Placement,steps: u64) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let g = deluge.Grid.new(L/4.0,L,L,L/16.0)
+    let settings = channel_method(method,3)?
+    let depth = depth8.to_f64()/8.0
+    let k = std.f64.PI/L.to_f64()
+    let exp = std.f64.exp(-2.0*k*depth*g.h.to_f64())
+    let omega = std.f64.sqrt(9.81*k*(1.0-exp)/(1.0+exp))
+    let dt = (2.0*std.f64.PI/(omega*192.0)).to_f32()
+    let opt = channel_options(9.81,0.0,0,method != "apic",settings)
+    let count = marker_count(g,depth8,placement.q)
+    let s = deluge.Solver.new(g,count,opt)
+    fill_box(mut s,depth8,placement)
+    let volume = s.volume()
+    let (z0,rms0) = rest_sample(s)
+    assert rms0 == 0.0
+    s.step(dt)
+    let q = s.inspect_rest(depth,dt)
+    let first = s.speed()
+    let peak = first
+    let (z,rms) = rest_sample(s)
+    let drift = std.f64.abs(z-z0)
+    for _ in 1..steps {
+        assert dt <= 0.5*s.step_bound(peak,0.75)
+        s.step(dt)
+        peak = std.num.max(peak,s.speed())
+        let (h,v) = rest_sample(s)
+        drift = std.num.max(drift,std.f64.abs(h-z0))
+        rms = v
+    }
+    let last = s.speed()
+    assert s.particles.len() == count && s.volume() == volume && s.tick == steps
+    assert std.f32.is_finite(peak) && std.f64.is_finite(rms) && std.f64.is_finite(drift)
+    let id = "${placement.q}\t$depth8\t$method\t${placement.kind}\t${placement.jitter}\t${placement.seed}"
+    let cells = "${q.color_max}\t${q.color_rms}\t${q.top_min}\t${q.top_max}\t${q.outside}"
+    let head = "${q.bias}\t${q.centred}\t${q.rms}\t${q.maximum}\t${q.residual}"
+    std.sys.Stdio.write_out("$id\t$count\t$steps\t$dt\t$cells\t$head\t$first\t$peak\t$last\t$rms\t$drift\n")?
+}
+
+// Eight positions of the free surface per layer. A row of the first
+// sweep is also the first step of the longer test wherever applicable.
+priv fn rest_matrix(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if args.len() != 4 { fail std.Malformed { at:args.len() } }
+    let q = std.num.parse_u64(args[1])?
+    let d = std.num.parse_u64(args[2])?
+    let method = args[3]
+    if q != 2 && q != 4 { fail std.Malformed { at:1 } }
+    if d < 32 || d > 103 || (d/8)%4 != 0 { fail std.Malformed { at:2 } }
+    if method != "apic" && method != "filtered" { fail std.Malformed { at:3 } }
+    let sustained = q == 2 || d/8 == 8
+    std.sys.Stdio.write_out(REST_HEADER)?
+    rest_case(d,method,Placement { kind:"lattice",seed:0,jitter:0.0,q },if sustained { 192 } else { 1 })?
+    for jitter in [0.36f32,0.72] {
+        for i in 0..4u64 {
+            let steps = if sustained && i < 2 && jitter == 0.72 { 192u64 } else { 1u64 }
+            for kind in ["ordinary","fixed","mirrored"] {
+                rest_case(d,method,Placement { kind:kind.clone(),seed:FRESH[i],jitter,q },steps)?
+            }
+        }
+    }
+}
+
+test "balance study mirrors integrate the actual pressure hats at full and clipped layers" {
+    let g = deluge.Grid.new(0.5,1.0,1.0,0.125)
+    for q in [2u64,4] {
+        for eighth in 0..8u64 {
+            let s = deluge.Solver.new(g,12288,channel_options(9.81,0.0,0,false,WaveSettings {}))
+            fill_box(mut s,32+eighth,Placement { kind:"mirrored",seed:23457,q })
+            s.step(0.001)
+            let probe = s.inspect_rest(4.0+eighth.to_f64()/8.0,0.001)
+            assert probe.color_max < 2.0e-6
+            assert probe.top_min >= 3 && probe.top_max <= 4 && probe.outside == 0
+        }
+    }
+}

@@ -1,0 +1,112 @@
+// Tables have a fixed header and a fixed sequence of case identifiers.
+// The order comes from the design in this package, independently of jobs.sh.
+namespace balance
+
+priv const REST: str = "q\tdepth8\tmethod\tlayout\tjitter\tseed\tmarkers\tsteps\tdt\tcolor_max\tcolor_rms\ttop_min\ttop_max\toutside\tbias\tcentred\thead_rms\thead_max\tresidual\tfirst\tpeak\tlast\tlast_rms\tcentre_drift"
+priv const TURN: str = "n\tdepth_quarters\tmethod\tlayout\tseed\tmarkers\tsteps\tperiod\ta_period\ta_amplitude\ta_phase\ta_peak\tb_period\tb_amplitude\tb_phase\tb_peak\tr_period\tr_amplitude\tr_phase\tr_peak\tinitial_rms_cells\tfinal_rms_cells\tfinal_max_cells\tfinal_rms_speed\tfinal_max_speed"
+priv const REFERENCE: str = "first\tsign\tnodes\tintervals\tend\tmode\tamplitude\tphase\tamplitude192\tphase192\tamplitude384\tphase384\tenergy_drift\tmean_height\trms_sample\tmax_sample"
+priv const MIXED: str = "first\tsign\tn\tmethod\tlayout\tseed\tintervals\tmarkers\tperiod\tspeed_bound\tinitial_peak\tend\tsteps\tpeak\tclock_error\tmode\tamplitude\tphase\tref_amplitude\tref_phase\tamplitude_error\tphase_error\trms_sample\tmax_sample"
+priv const EDGE: str = "n\tmm\tk\tq\tmethod\torder\toffset\tmarkers\tdt\tlow\thigh\tupper\tlateral_weight\tsideways\tvertical\tmarker\thead_rms\thead_max\tresidual"
+priv const LIMIT: str = "depth8\tmethod\tsolver\ttension\tstart\tinput\tperiod\tsteps\tfirst\tpeak\tlast\trms_last\tdrift\tamplitude\tphase\tmax_initial\tmax_final\tmax_iterations"
+priv const SHELF: str = "n\tmm\tmethod\tsolver\ttension\trise2\twet\tdt\titerations\treported\tmeasured\tmaximum\tpeak"
+priv const SQUARE: str = "transfer\tcells\tdepth_quarters\tseed\tmx\tmy\tmarkers\tbase-steps\tbase-period_seconds\tbase-crossings\tbase-period_ratio\tbase-harmonic_amplitude\tbase-phase_cycles\tbase-max_speed_ratio\tnew-steps\tnew-period_seconds\tnew-crossings\tnew-period_ratio\tnew-harmonic_amplitude\tnew-phase_cycles\tnew-max_speed_ratio\tcolumns\tresolved\tclipped\tpeak_cut\tmean_drift"
+
+priv struct Design {
+    header: str
+    keys: Vec<str> = []
+    repeat: u64 = 1
+}
+
+priv struct Table {
+    names: Vec<str> = []
+    rows: Vec<[f64;26]> = []
+}
+
+priv fn column(t: Table,name: str) -> u64 {
+    for i in 0..t.names.len() { if t.names[i] == name { return i } }
+    assert false
+    0
+}
+
+priv fn get(t: Table,i: u64,name: str) -> f64 {
+    t.rows[i][column(t,name)]
+}
+
+priv fn index(t: Table,i: u64,name: str) -> u64 {
+    let x = get(t,i,name)
+    assert x >= 0.0 && x < 1.0e12 && x.to_u64().to_f64() == x
+    x.to_u64()
+}
+
+priv fn number(s: str) -> f64 fails { std.Malformed } {
+    let x = std.num.parse_f64(s)?
+    if !std.f64.is_finite(x) { fail std.Malformed { at:0 } }
+    x
+}
+
+// Categorical fields have already been matched as exact labels in
+// the case key. Use small indices for the subsequent paired reductions.
+priv fn value(name: str,s: str) -> f64 fails { std.Malformed } {
+    if name == "layout" {
+        if s == "lattice" { return 0.0 }
+        if s == "ordinary" { return 1.0 }
+        if s == "mirrored" { return 2.0 }
+        assert s == "fixed"
+        return 3.0
+    }
+    if name == "method" || name == "transfer" { return if s == "apic" { 0.0 } else { 1.0 } }
+    if name == "sign" { return if s == "plus" { 0.0 } else { 1.0 } }
+    if name == "projection" {
+        if s == "mic" { return 0.0 }
+        if s == "mg" { return 1.0 }
+        assert s == "density"
+        return 2.0
+    }
+    if name == "solver" { return if s == "mic" { 0.0 } else { 1.0 } }
+    if name == "order" { return if s == "forward" { 0.0 } else { 1.0 } }
+    if name == "start" { return if s == "cold" { 0.0 } else { 1.0 } }
+    number(s)?
+}
+
+priv fn parse_table(input: str,design: Design) -> Table fails { std.Malformed } {
+    let lines = std.text.lines(input)
+    let n = design.keys.len()*design.repeat
+    if n == 0 || lines.len() != n+1 || lines[0] != design.header { fail std.Malformed { at:0 } }
+    let t = Table {}
+    for field in std.text.split(lines[0],"\t") { t.names.push(field.clone()) }
+    assert t.names.len() <= 26
+    let count = std.text.split(design.keys[0],"\t").len()
+    assert count <= t.names.len()
+    for i in 0..n {
+        let cells = std.text.split(lines[i+1],"\t")
+        if cells.len() != t.names.len() { fail std.Malformed { at:i+1 } }
+        let id = cells[0].clone()
+        for j in 1..count { id.push("\t${cells[j]}") }
+        if id != design.keys[i/design.repeat] { fail std.Malformed { at:i+1 } }
+        let row = [0.0f64;26]
+        for j in 0..cells.len() { row[j] = value(t.names[j],cells[j])? }
+        t.rows.push(row)
+    }
+    t
+}
+
+priv fn load(root: str,name: str,design: Design) -> Table needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    parse_table(std.sys.Fs.read_text("$root/$name.tsv")?,design)?
+}
+
+priv fn write(out: str,name: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    std.sys.Fs.write_atomic("$out/$name",bytes)?
+}
+
+test "table reader checks every ordered key, value and field count" {
+    let d = Design { header:"seed\tpeak" }
+    d.keys.push("1")
+    d.keys.push("2")
+    let .Ok(t) = try parse_table("seed\tpeak\n1\t1.25\n2\t1e-3\n",d) else { assert false; return }
+    assert t.rows.len() == 2 && get(t,0,"peak") == 1.25 && index(t,1,"seed") == 2
+    for bad in ["1\t1\n","1\t1\n1\t2\n","2\t1\n1\t2\n","1\t1\n2\tnan\n","1\t1\n2\tinf\n","1\t1\n2\t3\tx\n","1\t1\n2\t2\n3\t3\n"] {
+        let .Err(_) = try parse_table("seed\tpeak\n$bad",d) else { assert false; return }
+    }
+}
