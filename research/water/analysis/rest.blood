@@ -1,0 +1,152 @@
+namespace balance
+
+// a and b are kept in protocol order. A single fixed lattice can be
+// compared against every seed, while still counting as one control.
+priv fn paired(a: Table,b: Table,x: [u64],y: [u64],key: str,relative: bool) -> Pairs {
+    assert !x.is_empty() && (x.len() == y.len() || y.len() == 1)
+    let ai = column(a,key)
+    let bi = column(b,key)
+    let p = Pairs { relative }
+    for i in 0..x.len() {
+        let j = if y.len() == 1 { y[0] } else { y[i] }
+        if y.len() == 1 { assert index(b,j,"seed") == 0 }
+        else { assert index(a,x[i],"seed") == index(b,j,"seed") }
+        record(mut p,a.rows[x[i]][ai],b.rows[j][bi])
+    }
+    p
+}
+
+priv fn fields(mut out: str,label: str,a: Table,b: Table,x: [u64],y: [u64],names: [str]) {
+    for key in names {
+        let p = paired(a,b,x,y,key,false)
+        report(mut out,label,key,mut p)
+    }
+}
+
+priv const REST_FIELDS: [str;10] = ["first","peak","last","rms","drift","flux","reported","iterations","peak_iterations","initial_bias"]
+priv const REST_HEADER: str = "group\tlayout\tseeds\tcontrols\trms_plain\trms_test\treduction\tpeak_plain\tpeak_test\tdrift_plain\tdrift_test\tflux_plain\tflux_test\trms_pass\tpeak_pass\tdrift_pass\tflux_pass\tpass\n"
+priv const PRESSURE_HEADER: str = "group\tpairs\tlower_flux\tmin_flux_factor\tmax_flux_factor\tmax_abs_relative_rms\tseed\n"
+priv const WATER: [u64;4] = [1,1,1,0]
+priv const TIGHT: [u64;4] = [1,1,1,1]
+
+@derive(Copy)
+priv struct Tank {
+    n: u64
+    depth: u64
+    rate: u64 = 1
+    held: bool = false
+}
+
+priv fn tank_id(s: Tank) -> str {
+    let label = if s.held { "reserved" } else { "development" }
+    "$label-n${s.n}-h${s.depth}-r${s.rate}"
+}
+
+priv fn tank_rows(t: Table,s: Tank,layout: u64,settings: [u64;4]) -> Vec<u64> {
+    let result = Vec.new<u64>()
+    for i in 0..t.rows.len() {
+        if index(t,i,"n") != s.n || index(t,i,"half_layers") != s.depth || index(t,i,"steps") != 100*s.rate { continue }
+        if index(t,i,"layout") != layout || index(t,i,"gravity") != settings[0] || index(t,i,"tension") != settings[1] { continue }
+        if index(t,i,"viscosity") == settings[2] && index(t,i,"tight") == settings[3] { result.push(i) }
+    }
+    let count = if layout == 0 { 1u64 } else if s.held { 4u64 } else { 8u64 }
+    assert result.len() == count
+    result
+}
+
+priv fn rest_pass(ratio: f64,peak: f64,drift: f64,flux: f64,baseline: f64) -> [bool;4] {
+    [ratio <= 0.75,peak <= 0.0,drift <= 0.001,flux <= 1.1*baseline+1.0e-6]
+}
+
+priv fn rest_decision(mut out: str,mut gates: str,t: Table,s: Tank,design: u64) {
+    let id = tank_id(s)
+    let layout = LAYOUTS[design]
+    let x = tank_rows(t,s,1,WATER)
+    let y = tank_rows(t,s,design,WATER)
+    let label = "plain-vs-$layout\t$id"
+    fields(mut out,label,t,t,x,y,REST_FIELDS)
+    fields(mut out,label,t,t,x,y,["before","after","scatter","shift","clips"])
+    let line = "$id\t$layout\t${x.len()}\t${y.len()}"
+    let speed = paired(t,t,x,y,"rms",false)
+    let peak = paired(t,t,x,y,"peak",false)
+    let drift = paired(t,t,x,y,"drift",false)
+    let flux = paired(t,t,x,y,"flux",false)
+    let a = spread(mut speed.a).mid
+    let b = spread(mut speed.b).mid
+    let p = spread(mut peak.a).hi
+    let q = spread(mut peak.b).hi
+    let d = spread(mut drift.a).hi
+    let e = spread(mut drift.b).hi
+    let u = spread(mut flux.a).hi
+    let v = spread(mut flux.b).hi
+    assert a > 0.0
+    let ok = rest_pass(b/a,q-p,e-d,v,u)
+    let pass = ok[0] && ok[1] && ok[2] && ok[3]
+    gates.push("$line\t$a\t$b\t${1.0-b/a}\t$p\t$q\t$d\t$e\t$u\t$v\t${ok[0]}\t${ok[1]}\t${ok[2]}\t${ok[3]}\t$pass\n")
+}
+
+priv fn pressure_effect(mut out: str,mut pressure: str,t: Table,s: Tank) {
+    let id = tank_id(s)
+    let x = tank_rows(t,s,1,WATER)
+    let y = tank_rows(t,s,1,TIGHT)
+    let label = "water-vs-tight\t$id"
+    fields(mut out,label,t,t,x,y,REST_FIELDS)
+    let p = paired(t,t,x,y,"rms",true)
+    let f = paired(t,t,x,y,"flux",false)
+    let factors = Vec.new<f64>()
+    let worst = 0u64
+    for j in 0..x.len() {
+        assert get(t,x[j],"dt") == get(t,y[j],"dt") && get(t,x[j],"initial_bias") == get(t,y[j],"initial_bias")
+        assert f.b[j] > 0.0
+        factors.push(f.a[j]/f.b[j])
+        if abs(p.change[j]) > abs(p.change[worst]) { worst = j }
+    }
+    let range = spread(mut factors)
+    let largest = abs(p.change[worst])
+    let seed = index(t,x[worst],"seed")
+    pressure.push("$id\t${x.len()}\t${f.lower}\t${range.lo}\t${range.hi}\t$largest\t$seed\n")
+    report(mut out,label,"relative_rms",mut p)
+}
+
+priv fn matrix_controls(mut out: str,base: Table,p: Table,s: Tank) {
+    let id = tank_id(s)
+    let x = tank_rows(base,s,1,WATER)
+    for j in 0..4u64 {
+        let name = ["no-tension","no-viscosity","no-gravity","unforced"][j]
+        let flags = [[1u64,0,1,0],[1,1,0,0],[0,1,1,0],[0,0,1,0]][j]
+        let y = tank_rows(base,s,1,flags)
+        fields(mut out,"water-vs-$name\t$id",base,base,x,y,REST_FIELDS)
+    }
+    // Both measurement paths must recover the exact water trajectory.
+    for layout in [0u64,1] {
+        let a = tank_rows(base,s,layout,WATER)
+        let b = tank_rows(p,s,layout,WATER)
+        for j in 0..a.len() {
+            for key in base.names { assert get(base,a[j],key) == get(p,b[j],key) }
+        }
+    }
+}
+
+priv fn variant_effect(mut out: str,base: Table,variant: Table,name: str) {
+    for i in 0..base.rows.len() {
+        assert get(base,i,"dt") == get(variant,i,"dt")
+        assert get(base,i,"initial_bias") == get(variant,i,"initial_bias")
+        // Two variants alter tension-dependent code. With tension off,
+        // every exported value must equal the original at each setting.
+        if name != "no-shift" && get(base,i,"tension") == 0.0 {
+            for field in base.names { assert get(base,i,field) == get(variant,i,field) }
+        }
+    }
+    for depth in [16u64,17] {
+        let s = Tank { n:16,depth }
+        let x = tank_rows(base,s,1,WATER)
+        let id = tank_id(s)
+        fields(mut out,"water-vs-$name\t$id",base,variant,x,x,REST_FIELDS)
+    }
+}
+
+test "rest limits include their boundaries and reject each excess" {
+    let p = rest_pass(0.75,0.0,0.001,1.0e-6,0.0)
+    let q = rest_pass(0.7501,1.0e-16,0.00101,1.01e-6,0.0)
+    for i in 0..4u64 { assert p[i] && !q[i] }
+}

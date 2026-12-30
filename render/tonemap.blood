@@ -88,16 +88,41 @@ priv fn develop_into(linear: [f32],mode: ToneMap,mut pixels: [u8]) {
 @overflow(wrap)
 pub fn develop_with_parallel(linear: [f32], width: u64, height: u64, mode: ToneMap) -> Image needs { std.tasks.Tasks } {
     assert linear.len() == width * height * 3
+    let pixels = Vec.filled<u8>(linear.len(),0)
+    develop_into_parallel(linear,width,mode,mut pixels)
+    Image { width,height,channels:3,pixels }
+}
+
+priv fn resize_display(mut dst: Image,linear: [f32],width: u64,height: u64) {
+    assert linear.len() == width*height*3
+    dst.width = width
+    dst.height = height
+    dst.channels = 3
+    dst.pixels.resize_u8(linear.len(),0)
+}
+
+/// Tone-map into reusable 8-bit RGB storage. A new tone curve needs
+/// only the linear image, without another camera exposure.
+pub fn Image.develop_serial(mut dst: Image,linear: [f32],width: u64,height: u64,mode: ToneMap) {
+    resize_display(mut dst,linear,width,height)
+    develop_into(linear,mode,mut dst.pixels)
+}
+
+pub fn Image.develop_parallel(mut dst: Image,linear: [f32],width: u64,height: u64,mode: ToneMap) needs { std.tasks.Tasks } {
+    resize_display(mut dst,linear,width,height)
+    develop_into_parallel(linear,width,mode,mut dst.pixels)
+}
+
+priv fn develop_into_parallel(linear: [f32],width: u64,mode: ToneMap,mut pixels: [u8]) needs { std.tasks.Tasks } {
     if std.tasks.Tasks.width() < 2 || linear.len() < 49152 {
-        return develop_with(linear, width, height, mode)
+        develop_into(linear,mode,mut pixels)
+        return
     }
-    let pixels = Vec.filled<u8>(linear.len(), 0)
-    let chunk = width * 3 * 4
-    std.tasks.par_for_chunks_mut(mut pixels, chunk) { idx, mut dst =>
-        let start = idx * chunk
+    let chunk = width*3*4
+    std.tasks.par_for_chunks_mut(mut pixels,chunk) { idx,mut dst =>
+        let start = idx*chunk
         develop_into(linear[start..start+dst.len()],mode,mut dst)
     }
-    Image { width, height, channels: 3, pixels }
 }
 
 /// 16-bit-per-channel sRGB image for high-precision display output.

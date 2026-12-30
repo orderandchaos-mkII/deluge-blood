@@ -1,0 +1,99 @@
+namespace cube
+
+// Read the independent Euler reference only after a snapshot is ready.
+// Include all interior faces, even those with no particle support.
+priv fn score(s: deluge.Solver,raw: [u8],n: u64,m: u64) -> [f64;5] {
+    assert raw.len() == 16+24*n*n*n
+    assert std.bytes.load_u64_le(raw,0) == n && std.bytes.load_u64_le(raw,8) == m
+    let g = s.grid
+    let norm = 0.0f64
+    let loss = 0.0f64
+    let ref_z = 0.0f64
+    let sum_z = 0.0f64
+    let z_loss = 0.0f64
+    let worst = 0.0f64
+    let count = 0u64
+    for k in 0..n {
+        for j in 0..n {
+            for i in 0..n {
+                let start = 3*(i+2+(j+2)*g.nx+(k+2)*g.slab)
+                let first = 3*(i+n*(j+n*k))
+                let pos = [i,j,k]
+                for a in 0..3u64 {
+                    if pos[a] == 0 { continue }
+                    let ref = std.f64.from_bits(std.bytes.load_u64_le(raw,16+8*(first+a)))
+                    let value = s.velocity[start+a].to_f64()
+                    let diff = value-ref
+                    loss += diff*diff
+                    norm += ref*ref
+                    worst = std.num.max(worst,std.f64.abs(diff))
+                    count += 1
+                    if a == 2 {
+                        ref_z += ref*ref
+                        z_loss += diff*diff
+                        sum_z += value*value
+                    }
+                }
+            }
+        }
+    }
+    assert count == 3*(n-1)*n*n && norm > 0.0 && ref_z > 0.0
+    let z_count = (count/3).to_f64()
+    let out = [std.f64.sqrt(loss/norm),std.f64.sqrt(z_loss/ref_z),worst,
+               std.f64.sqrt(ref_z/z_count),std.f64.sqrt(sum_z/z_count)]
+    for v in out { assert std.f64.is_finite(v) }
+    out
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 4 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[0])?
+    let seed = std.num.parse_u64(args[1])?
+    let mode = args[2]
+    let folder = args[3]
+    if n != 16 && n != 24 && n != 32 && n != 48 { fail std.Malformed { at:0 } }
+    if mode != "release" && mode != "history" { fail std.Malformed { at:2 } }
+    let history = mode == "history"
+    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
+    let g = deluge.Grid.new(1.0,1.0,1.0,1.0/n.to_f32())
+    assert g.nx == n+4 && g.ny == n+4 && g.nz == n+4
+    let opt = deluge.Options { gravity:0.0,advection:.Midpoint,transfer:.Apic,ghost_surface:true,
+        preconditioner:.Multigrid,relative_tolerance:1.0e-5,absolute_tolerance:1.0e-9,max_iterations:160 }
+    if history { opt.probe = .Laplace }
+    if seed != 0 { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    let cells = n*n*n
+    let s = deluge.Solver.new(g,8*cells,opt)
+    s.seed { x,y,z =>
+        let (sx,cx) = std.f64.sin_cos(std.f64.PI*(x.to_f64()+0.5))
+        let (sy,cy) = std.f64.sin_cos(std.f64.PI*y.to_f64())
+        let c = std.f64.cos(std.f64.PI*z.to_f64())
+        .Some([(sx*cy*c).to_f32(),(-cx*sy*c).to_f32(),0.0f32])
+    }
+    assert s.particles.len() == 8*cells
+    let trial = deluge.VortexTrial.new()
+    let dt = g.h/4.0
+    let missing = 0u64
+    let residual = 0.0f32
+    let cfl = 0.0f32
+    for m in [1u64,2] {
+        for extra in 0..2u64 {
+            if history && extra == 1 { continue }
+            let tick = m*n/2+extra
+            while s.tick < tick {
+                trial.advance(mut s,dt,order)
+                assert s.wet <= cells && s.particles.len() == 8*cells
+                let speed = s.speed()
+                assert std.f32.is_finite(s.stats.final_rms) && std.f32.is_finite(speed)
+                missing = std.num.max(missing,cells-s.wet)
+                residual = std.num.max(residual,s.stats.final_rms)
+                cfl = std.num.max(cfl,std.num.max(speed*dt/g.h,trial.peak_move))
+            }
+            assert s.tick == tick && std.f64.abs(s.time-extra.to_f64()*dt.to_f64()-0.125*m.to_f64()) < 1.0e-7
+            let raw = std.sys.Fs.read("$folder/$n-$m.bin")?
+            let v = score(s,raw,n,m)
+            let count = 3*(n-1)*n*n
+            std.sys.Stdio.write_out("$n\t$seed\t$mode\t$m\t$extra\t$tick\t${s.time}\t${s.particles.len()}\t$count\t$missing\t${v[0]}\t${v[1]}\t${v[2]}\t${v[3]}\t${v[4]}\t$residual\t$cfl\n")?
+        }
+    }
+}

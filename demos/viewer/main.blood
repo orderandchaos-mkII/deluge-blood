@@ -9,6 +9,7 @@ pub enum Msg {
     TogglePlay
     CycleMaterial
     CycleToneMap
+    CycleQuality
     OrbitLeft
     OrbitRight
     ExportFrame
@@ -94,6 +95,49 @@ pub fn tonemap_next(m: optics.ToneMap) -> optics.ToneMap {
     }
 }
 
+// Preview keeps the original viewer's 1.25 samples per cell. Fast and
+// Standard can share a prepared view, as can Final and Detail.
+@derive(Copy, Eq)
+pub enum DisplayQuality { Preview, Fast, Standard, Final, Detail }
+
+pub fn DisplayQuality.name(q: DisplayQuality) -> str {
+    match q {
+        .Preview => "Preview"
+        .Fast => "Fast"
+        .Standard => "Standard"
+        .Final => "Final"
+        .Detail => "Detail"
+    }
+}
+
+pub fn DisplayQuality.next(q: DisplayQuality) -> DisplayQuality {
+    match q {
+        .Preview => .Fast
+        .Fast => .Standard
+        .Standard => .Final
+        .Final => .Detail
+        .Detail => .Preview
+    }
+}
+
+priv fn geometry(q: DisplayQuality) -> optics.Quality {
+    match q {
+        .Preview => .Preview
+        .Fast => .Standard
+        .Standard => .Standard
+        .Final => .Final
+        .Detail => .Final
+    }
+}
+
+priv fn configuration(q: DisplayQuality,width: u64,height: u64) -> optics.RenderSettings {
+    if q is .Fast { return optics.RenderSettings.fast(width,height) }
+    if q is .Detail { return optics.RenderSettings.detail(width,height) }
+    let settings = optics.RenderSettings.new(geometry(q),width,height)
+    if q is .Preview { settings.surface.samples_per_cell = 1.25 }
+    settings
+}
+
 pub struct Studio {
     pub sim: deluge.Solver
     pub preset: Preset
@@ -104,7 +148,13 @@ pub struct Studio {
     pub status_msg: str
     pub linear: Vec<f32>
     pub frame: optics.Image
-    pub surface: deluge.Field
+    pub quality: DisplayQuality = .Preview
+    pub view: Option<optics.View> = .None
+    priv work: optics.RenderWorkspace
+    priv xyz: Vec<f32> = []
+    priv dirty_surface: bool = true
+    priv reconstructions: u64 = 0
+    priv exposures: u64 = 0
     pub frame_w: u64
     pub frame_h: u64
     pub dirty_render: bool
@@ -138,7 +188,7 @@ pub fn Studio.new() -> Studio {
         status_msg: "",
         linear: [],
         frame: empty,
-        surface: deluge.Field.empty(),
+        work: optics.RenderWorkspace.new(),
         frame_w: 0,
         frame_h: 0,
         dirty_render: true,
@@ -152,16 +202,12 @@ pub fn Studio.advance(mut s: Studio, substeps: u64) needs { std.tasks.Tasks } {
         s.sim.step_parallel(dt)
         s.step_count += 1
     }
+    s.dirty_surface = true
     s.dirty_render = true
 }
 
-pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.tasks.Tasks } {
-    if width == 0 || height == 0 { s.dirty_render = true; return }
-    if !s.dirty_render && s.frame_w == width && s.frame_h == height { return }
-    s.dirty_render = true
-    let xyz = Vec.new<f32>()
-    s.sim.positions(mut xyz)
-    let rad = s.azimuth_deg.to_f32() * 0.0174532925
+priv fn room(angle: i32,width: u64,height: u64) -> optics.Environment {
+    let rad = angle.to_f32() * 0.0174532925
     let (sn, cs) = std.f32.sin_cos(rad)
     let radius = 0.95
     let eye = optics.v3(radius * sn, 0.3 - radius * cs, 0.42)
@@ -175,26 +221,56 @@ pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.t
     env.objects.push(optics.block(deluge.bounds(0.0, 0.3, -0.02, 4.0, 4.0, 0.04), optics.rgb8(170, 182, 196)))
     env.objects.push(optics.block(deluge.bounds(0.0, 0.65, 0.25, 0.8, 0.06, 0.55), optics.rgb8(120, 132, 148)))
     env.build_bvh()
+    env
+}
 
-    let settings = optics.RenderSettings.new(.Preview, width, height)
-    settings.surface.samples_per_cell = 1.25
-    settings.exposure.samples = 1
-    let .Ok(view) = try settings.prepare(xyz, s.sim.grid.h, s.preset.liquid(), env, []) else {
+priv fn prepared(mut s: Studio,cfg: optics.RenderSettings,move env: optics.Environment)
+        -> optics.View needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let previous = std.mem.replace<Option<optics.View>>(mut s.view,.None)
+    if previous is .Some(view) {
+        if s.dirty_surface {
+            s.sim.positions(mut s.xyz)
+            cfg.refresh_parallel(mut s.work,mut view,s.xyz,[],s.sim.grid.h)?
+            s.reconstructions += 1
+        }
+        view.scene = env
+        view.liquid = s.preset.liquid()
+        return view
+    }
+    s.sim.positions(mut s.xyz)
+    let view = cfg.prepare_with_workspace(mut s.work,s.xyz,s.sim.grid.h,s.preset.liquid(),env,[])?
+    s.reconstructions += 1
+    view
+}
+
+pub fn Studio.render_frame(mut s: Studio, width: u64, height: u64) needs { std.tasks.Tasks } {
+    if width == 0 || height == 0 { s.dirty_render = true; return }
+    if !s.dirty_render && s.frame_w == width && s.frame_h == height { return }
+    s.dirty_render = true
+    let cfg = configuration(s.quality,width,height)
+    let env = room(s.azimuth_deg,width,height)
+    let .Ok(view) = try prepared(mut s,cfg,env) else {
         s.status_msg = "Render error"
         return
     }
-    let linear = view.expose(settings.exposure)
-    s.frame = optics.develop_with_parallel(linear, width, height, s.tonemap)
-    s.surface = view.volume.field
-    s.linear = linear
+    if (try cfg.render_parallel_into(mut s.work,view,mut s.linear)).is_err() {
+        s.view = .Some(view)
+        s.status_msg = "Exposure error"
+        return
+    }
+    s.exposures += 1
+    s.frame.develop_parallel(s.linear,width,height,s.tonemap)
+    s.view = .Some(view)
     s.frame_w = width
     s.frame_h = height
+    s.dirty_surface = false
     s.dirty_render = false
 }
 
 priv fn write_snapshot(s: Studio,dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let stem = "$dir/viewer-step-${s.step_count}"
-    let mesh = deluge.extract_mesh(s.surface)
+    let .Some(view) = s.view else { assert false; return }
+    let mesh = deluge.extract_mesh(view.volume.field)
     std.sys.Fs.make_dir_all(dir)?
     std.sys.Fs.write_atomic("$stem.png",s.frame.png())?
     std.sys.Fs.write_atomic("$stem.pfm",optics.encode_pfm(s.linear,s.frame_w,s.frame_h))?
@@ -202,7 +278,7 @@ priv fn write_snapshot(s: Studio,dir: str) needs { std.sys.Fs } fails { std.sys.
 }
 
 pub fn Studio.export_snapshot(mut s: Studio, dir: str) needs { std.sys.Fs } {
-    if s.dirty_render || s.frame_w == 0 || s.frame_h == 0 || s.surface.density.is_empty() ||
+    if s.dirty_render || s.frame_w == 0 || s.frame_h == 0 || s.view.is_none() ||
        s.linear.len() != 3*s.frame_w*s.frame_h || s.frame.pixels.len() != s.linear.len() {
         s.status_msg = "No current frame"
         return
@@ -212,11 +288,12 @@ pub fn Studio.export_snapshot(mut s: Studio, dir: str) needs { std.sys.Fs } {
 
 pub fn draw(s: Studio, mut v: tui.View<Msg>) {
     v.col(tui.Box { width: .Fill, height: .Fill, gap: 0 }) { mut v =>
-        v.row(tui.Box { width: .Fill, padding: .xy(1, 0), gap: 2 }) { mut v =>
+        v.row(tui.Box { width: .Fill, padding: .xy(1, 0), gap: 1 }) { mut v =>
             v.text("DELUGE STUDIO", .{ bold: true })
             v.badge(if s.playing { "PLAY" } else { "PAUSE" })
             v.badge(s.preset.name())
             v.badge(tonemap_name(s.tonemap))
+            v.button("quality", "${s.quality.name()}[v]", .CycleQuality)
             v.text("Step ${s.step_count} | ${s.sim.particles.len()} pts | Az ${s.azimuth_deg} deg ${s.status_msg}")
         }
         v.divider()
@@ -254,6 +331,15 @@ pub fn update(mut s: Studio, msg: Msg) -> tui.Action needs { std.tasks.Tasks } {
         }
         .CycleToneMap => {
             s.tonemap = tonemap_next(s.tonemap)
+            if !s.dirty_render {
+                s.frame.develop_parallel(s.linear,s.frame_w,s.frame_h,s.tonemap)
+            }
+            .Redraw
+        }
+        .CycleQuality => {
+            let next = s.quality.next()
+            if geometry(next) != geometry(s.quality) { s.dirty_surface = true }
+            s.quality = next
             s.dirty_render = true
             .Redraw
         }
@@ -276,6 +362,7 @@ pub fn update(mut s: Studio, msg: Msg) -> tui.Action needs { std.tasks.Tasks } {
             s.step_count = 0
             s.playing = false
             s.status_msg = ""
+            s.dirty_surface = true
             s.dirty_render = true
             .Redraw
         }
@@ -289,6 +376,7 @@ pub fn key_to_msg(ev: terminal.Event) -> Option<Msg> {
     if tui.matches_chord(tui.chord(' ', 0), ev) { return .Some(.Step) }
     if tui.matches_chord(tui.chord('m', 0), ev) { return .Some(.CycleMaterial) }
     if tui.matches_chord(tui.chord('t', 0), ev) { return .Some(.CycleToneMap) }
+    if tui.matches_chord(tui.chord('v', 0), ev) { return .Some(.CycleQuality) }
     if tui.matches_chord(tui.chord('a', 0), ev) { return .Some(.OrbitLeft) }
     if tui.matches_chord(tui.chord('d', 0), ev) { return .Some(.OrbitRight) }
     if tui.matches_chord(tui.chord('e', 0), ev) { return .Some(.ExportFrame) }

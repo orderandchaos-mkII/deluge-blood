@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Deluge · Surface detail and frame time</title>
+<style>
+*{box-sizing:border-box}html{background:#0b1014;color:#f7f7ee;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--line:#2d383f;--muted:#a4b2ba;--light:#88e4e8}
+body{margin:0}main{max-width:1216px;margin:auto;padding:26px clamp(16px,4vw,58px) 72px}
+main:has(#collision:checked){--light:#ffba6f}
+header,.line,.tools,.pairs{display:flex;justify-content:space-between;align-items:center;gap:14px}
+header{padding-bottom:20px;border-bottom:1px solid var(--line)}
+strong,.brand{font-weight:660}.brand{display:flex;align-items:center;gap:9px;letter-spacing:.15em;font-size:15px}
+svg{color:var(--light)}.tag,.label,legend,.top,.foot,.micro{font:500 11px/1.45 ui-monospace,"SFMono-Regular",Consolas,monospace;letter-spacing:.09em;text-transform:uppercase;color:var(--muted)}
+h1,h2,p,figure,fieldset{margin:0}fieldset{padding:0;border:0;min-width:0}h1,h2{font-weight:520;letter-spacing:-.04em;line-height:1.12}
+h1{text-wrap:balance;font-size:clamp(32px,4.4vw,56px);margin:38px 0 12px}h2{font-size:clamp(23px,3vw,34px);margin-bottom:12px}
+.intro{max-width:720px;color:#becbd0;font-size:clamp(16px,1.6vw,19px);letter-spacing:-.008em}
+.tools{margin:30px 0 16px;flex-wrap:wrap}.tools fieldset{display:flex;align-items:center;gap:5px}.tools .micro{margin-right:6px}
+label{cursor:pointer;position:relative;display:inline-flex;align-items:center}
+.tools label,.check{font-size:14px;padding:7px 15px;border:1px solid var(--line);color:#c1ced3;border-radius:24px}
+.tools label:has(:checked),.check:has(:checked){background:var(--light);color:#10171a;border-color:var(--light);font-weight:600}
+.tools label:hover,.check:hover{border-color:var(--light)}.check{gap:7px;font-weight:500;font-size:13px;padding:6px 12px}.check:before{content:'';width:10px;height:10px;border-radius:50%;border:1px solid currentColor}.check:has(:checked):before{background:currentColor}input{position:absolute;width:1px;height:1px;opacity:0;top:50%;left:4px}
+label:has(:focus-visible){outline:3px solid var(--light);outline-offset:3px;z-index:2}
+.work{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(345px,1fr);gap:clamp(20px,3vw,44px);align-items:start}
+.window{overflow:hidden;aspect-ratio:8/5;position:relative;background:#04070a;border-radius:5px}
+.window img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform-origin:62% 49%;display:none}
+main:has(#collision:checked) .window img{transform-origin:50% 43%}
+main:has(#zoom:checked) img{transform:scale(2.5)}
+main:has(#pixel:checked) img{transform:scale(5);image-rendering:pixelated}
+main:has(#p0:checked) img.p0,main:has(#p1:checked) img.p1,main:has(#p2:checked) img.p2,main:has(#p3:checked) img.p3,main:has(#p4:checked) img.p4,main:has(#p5:checked) img.p5{display:block}
+main:has(#crown:checked) .s1,main:has(#collision:checked) .s0{display:none!important}
+main:has(#reference:checked) .window img.mean{display:block}
+main:has(#reference:checked) img:not(.mean),main:has(#frame1:checked) img:not(.f1),main:has(#frame3:checked) img:not(.f3),main:has(#frame5:checked) img:not(.f5){display:none!important}
+main:has(#reference:checked) .window::after{content:'Reference · 2 × 128 samples';position:absolute;left:12px;top:12px;background:#070e13da;color:white;font-size:13px;padding:4px 10px;border-radius:3px}
+.line{margin:13px 0 10px;gap:5px;flex-wrap:wrap}.line .tag:first-of-type,.line .tag:nth-of-type(2){color:var(--light)}
+.session{display:flex;align-items:center;gap:5px;font-size:13px;font-variant-numeric:tabular-nums}
+.session>span{width:48px}
+.setup,.camera{display:none}
+main:has(#setup:checked) .setup,main:has(#camera:checked) .camera{display:inline}
+main:has(#setup:checked,#camera:checked) .full{display:none}
+.session label{padding:6px 11px}
+.earlier,.replay{display:none}
+main:has(#earlier:checked) .earlier,main:has(#replay:checked) .replay{display:inline}
+main:has(#earlier:checked,#replay:checked) .current{display:none}
+.session{padding:0 12px 9px;color:var(--muted)}
+.session label{border:1px solid var(--line);border-radius:24px}
+.session label:hover{border-color:var(--light)}
+.session label:has(:checked){background:var(--light);border-color:var(--light);color:#10171a;font-weight:600}
+.scope{font-size:13px;padding:0 12px 16px;color:var(--muted)}
+.caption{font-size:15px;color:#c9d4d8;max-width:64ch}
+.top,.entry{display:grid;grid-template-columns:1.6fr .72fr .68fr .68fr;text-align:right;align-items:center;gap:6px;padding:0 12px}
+.top{padding:0 12px 12px;letter-spacing:.02em}.top span:first-child,.entry .name{text-align:left}
+.entry{border-top:1px solid var(--line);min-height:48px;font-size:14px;font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.entry:last-of-type{border-bottom:1px solid var(--line)}.name{font-weight:550}.entry .rays{color:var(--muted)}
+.entry:hover{background:#14212a}.entry:has(:checked){background:color-mix(in srgb,var(--light) 10%,#10181d);box-shadow:inset 3px 0 var(--light);color:var(--light)}
+.entry:has(:checked) .name{font-weight:660}.notes{padding:17px 12px 0;font-size:14px;color:#bac9cf}
+.notes p{display:none}.notes strong{color:var(--light)}
+main:has(#p0:checked) .notes .p0,main:has(#p1:checked) .notes .p1,main:has(#p2:checked) .notes .p2,main:has(#p3:checked) .notes .p3,main:has(#p4:checked) .notes .p4,main:has(#p5:checked) .notes .p5{display:block}
+main:has(#reference:checked) .notes p:not(.refHelp){display:none}
+main:has(#reference:checked) .notes .refHelp{display:block}
+.rule{border-top:1px solid var(--line);padding-top:28px;margin-top:36px}
+.pairs{align-items:start;gap:clamp(20px,5vw,60px)}.about{flex:1;max-width:460px}
+.about p,.reading p{font-size:15px;color:#bbcad0}.about p+p,.reading p+p{margin-top:12px}
+table{border-collapse:collapse;min-width:52%;font-variant-numeric:tabular-nums;font-size:14px;text-align:right}
+td,th{padding:8px 9px;border-bottom:1px solid var(--line);font-weight:450}
+thead th{font-size:12px;color:#b3c1c8}thead th[colspan]{color:#e7eef0;font-weight:500}
+tr>*:first-child{text-align:left;padding-left:0}tr>*:last-child{padding-right:0}
+td:nth-child(3),td:nth-child(5){color:var(--light)}
+.reading{max-width:850px}footer{padding-top:18px;margin-top:34px;border-top:1px solid var(--line)}
+.foot{line-height:1.6;letter-spacing:.045em}.vis{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(max-width:870px){main{max-width:730px}.work{grid-template-columns:1fr}.pairs{display:block}.about{max-width:none}table{margin-top:20px;width:100%}.entry{min-height:44px}.notes{padding-left:0}}
+@media(max-width:540px){main{padding-top:14px}header{padding-bottom:14px}.brand{font-size:13px}.micro{font-size:9px;letter-spacing:.06em}.tools{gap:8px;justify-content:flex-start;margin:20px 0 12px}.tools label{font-size:12px;padding:6px 10px}.tools .frames{order:2}.check{font-size:12px;padding:6px 9px}.scope{padding:0 0 12px}.line{gap:6px}h1{margin-top:25px}.session{padding-left:0;padding-right:0}.session label{padding:6px 9px}.top,.entry{grid-template-columns:1.44fr .6fr .6fr .65fr;gap:4px;padding-left:8px;padding-right:6px}.top{font-size:10px}.entry,.notes{font-size:13px}.tag{font-size:10px;letter-spacing:.015em}table{font-size:12px}td,th{padding:8px 4px}thead th{font-size:11px}.reading p,.about p,.caption{font-size:14px}}
+@supports not selector(:has(*)){.window img.s0.f3.p5{display:block}.s1,.tools,.check{display:none}}
+@media(max-width:370px){.session{gap:4px;font-size:12px}.session>span{width:auto;margin-right:3px}.session label{padding:6px 7px;white-space:nowrap}}
+</style>
+</head>
+<body><main>
+<header><span class="brand"><svg viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2 10Q9 3 16 10T30 10M2 16Q9 9 16 16T30 16M2 22Q9 15 16 22T30 22"/></svg>DELUGE</span><span class="micro">Optics &nbsp; / &nbsp; CPU rendering</span></header>
+<h1>Surface detail and frame time</h1>
+<p class="intro">Choose a shot and a frame. Try Fast and Detail, then toggle the reference to see which highlights survive and where the surface changes.</p>
+<div class="tools">
+<fieldset><legend class="vis">Shot</legend><label><input type="radio" name="shot" id="crown" checked>Splash crown</label><label><input type="radio" name="shot" id="collision">Colliding drops</label></fieldset>
+<fieldset class="frames"><legend class="vis">Simulation frame</legend><span class="micro" aria-hidden="true">Frame</span><label><input type="radio" name="frame" id="frame1">01</label><label><input type="radio" name="frame" id="frame3" checked>03</label><label><input type="radio" name="frame" id="frame5">05</label></fieldset>
+<fieldset><legend class="vis">View scale</legend><label><input type="radio" name="scale" checked>Fit</label><label><input type="radio" name="scale" id="zoom">2.5×</label><label><input type="radio" name="scale" id="pixel">5× pixels</label></fieldset>
+</div>
+<section class="work" aria-label="Compare renders">
+<figure><div class="window">@@GALLERY@@</div>
+<figcaption><div class="line"><span class="tag s0">249,292 markers</span><span class="tag s1">179,852 markers</span><span class="tag">640 × 400</span><label class="check"><input type="checkbox" id="reference">Reference</label></div>
+<p class="caption s0">Watch the bright lip on the right and the ripples through the front of the crown. The same markers form the sheet in every exposure.</p>
+<p class="caption s1">Look where the white reflection breaks into amber streaks. The shape comes from two moving drops. The colour comes from the optical material.</p>
+</figcaption></figure>
+<fieldset aria-describedby="help"><legend class="vis">Exposure</legend>
+<fieldset class="session"><legend class="vis">Timing session</legend><span aria-hidden="true">Timing</span><label><input type="radio" name="session" id="earlier">Earlier</label><label><input type="radio" name="session" id="replay">Replay</label><label><input type="radio" name="session" id="current" checked>New filter</label></fieldset>
+<fieldset class="session"><legend class="vis">Render stage</legend><span aria-hidden="true">Stage</span><label><input type="radio" name="stage" id="full" checked>Frame</label><label><input type="radio" name="stage" id="setup">Setup</label><label><input type="radio" name="stage" id="camera">Camera</label></fieldset>
+<p class="scope"><span class="full">Median time to a PNG.</span><span class="setup">Median surface and lighting time.</span><span class="camera">Median tracing and filtering time.</span> Mean error across three frames.</p>
+<div class="top"><span>Setting</span><span>Rays</span><span>Sec</span><span>Error</span></div>
+@@CONTROLS@@
+<div class="notes">
+<p class="refHelp"><strong>Reference</strong> shows the mean of two high-sample renders on the Final surface. Toggle it off to see the selected setting at the same scale.</p>
+<p class="p0"><strong>Preview</strong> uses the coarsest surface. Start here to position the camera and check the silhouette.</p>
+<p class="p1"><strong>Fast</strong> keeps Standard geometry and lighting. Two camera samples and one filter pass let you check a reflection quickly.</p>
+<p class="p2"><strong>Standard</strong> spends up to eight camera samples on busy pixels. Its two filter passes smooth the sheet.</p>
+<p class="p3"><strong>Final</strong> raises surface resolution and allows longer light paths. Three filter passes can soften thin highlights.</p>
+<p class="p4"><strong>Final with a lighter filter</strong> keeps the same rays. Set one pass and a sigma of 1.4 to keep small reflections at the cost of more visible grain.</p>
+<p class="p5"><strong>Detail</strong> reuses the Final surface. It starts with sixteen camera samples and uses one narrow filter pass to preserve fine edges.</p>
+</div></fieldset>
+</section>
+<section class="pairs rule">
+<div class="about"><h2>Rendering the same pixels</h2>
+<p>For the three original settings, we compared the linear RGB and the encoded PNG files byte for byte. They matched in 72 small and medium renders and six larger renders.</p>
+<p><strong>Setup</strong> rebuilds the surface and prepares lighting. <strong>Camera</strong> traces rays and filters the image. <strong>Frame</strong> includes both stages plus tone mapping and PNG encoding. Timings exclude simulation, disk access and checksums.</p></div>
+<table><thead><tr><th scope="col">Shot · setting</th><th colspan="2" scope="colgroup"><span class="full">Frame</span><span class="setup">Setup</span><span class="camera">Camera</span> · seconds</th><th colspan="2" scope="colgroup">Peak · MiB</th></tr>
+<tr><th></th><th>1.2.3</th><th>New</th><th>1.2.3</th><th>New</th></tr></thead><tbody>@@BENCH@@</tbody></table>
+</section>
+<section class="reading rule" id="help"><h2>How to read the comparison</h2>
+<p>Rays are camera samples per pixel. One sample can trace several reflected and refracted rays. The resolution of the surface grid and the number of samples can affect the shape and grain differently.</p>
+<p>Seconds are median frame times across twelve warm measurements at 640 × 400 on one M2 Max with twelve workers. The three frames are 14 ms apart in the simulation. Each session used the same pictures and two job orders. Earlier and Replay used the original filter. New filter speeds up a calculation that helps preserve edges. Machine load varied between sessions, so compare each build with v1.2.3 within a session. The timing and stage selectors update both tables. Each stage has its own median, so the figures need not add up.</p>
+<p>Peak memory comes from separate frame 3 renders at 1920 × 1200 before the filter change. The timing controls leave those figures unchanged.</p>
+<p>Error is the average of frame-wise RGB root mean square differences in 8-bit levels. Lower means closer to the mean of two independent 128-sample renders using Final geometry. We averaged the references in linear light before applying the same display transform. Only frames 1, 3 and 5 contribute. The other three frames informed the settings.</p>
+<p>The reference has noise and shares the renderer’s assumptions. It can reveal lost highlights and changes in reconstructed shape. It cannot establish how real water moves.</p>
+</section>
+<footer class="foot">Deluge &amp; Optics &nbsp; / &nbsp; Blood 0.0.22 &nbsp; / &nbsp; Study files in research/optics</footer>
+</main></body></html>

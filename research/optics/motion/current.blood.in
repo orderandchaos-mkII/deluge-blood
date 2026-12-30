@@ -1,0 +1,67 @@
+namespace showcase
+
+priv fn preset(q: optics.Quality,mode: str) -> optics.RenderSettings fails { std.Malformed } {
+    if mode == "fast" { return optics.RenderSettings.fast(W,H) }
+    if mode == "detail" { return optics.RenderSettings.detail(W,H) }
+    let cfg = optics.RenderSettings.new(q,W,H)
+    if mode == "fine" { tune(mut cfg,"d-8")? }
+    cfg
+}
+
+priv fn take(src: str,dir: str,sky: optics.SkyMap,order: str,mode: str)
+        needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.tasks.Tasks }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
+    let ws = optics.RenderWorkspace.new()
+    let rgb = Vec.new<f32>()
+    let img = optics.Image.black(W,H,3)
+    let last: Option<optics.View> = .None
+    let workers = std.tasks.Tasks.width()
+    for f in 5..18u64 {
+        let (h,xyz) = coordinates("$src/$f.xyz")?
+        let cfg = recipe(mode,f)?
+        let clock = std.time.Timer.start()
+        let scene = caustics_env(sky,W,H,f.to_f32()/95.0)
+        let old = std.mem.replace<Option<optics.View>>(mut last,.None)
+        let view = if old is .Some(prev) {
+            cfg.refresh_parallel(mut ws,mut prev,xyz,[],h)?
+            prev.scene = scene
+            prev
+        } else { cfg.prepare_with_workspace(mut ws,xyz,h,glass_water(),scene,[])? }
+        let ready = clock.elapsed_ns()
+        studio_floor(mut view,cfg)?
+        view.build_caustics_parallel(photons())
+        let lit = clock.elapsed_ns()
+        cfg.render_parallel_into_with(mut ws,view,mut rgb,ShowcaseTex {})?
+        let traced = clock.elapsed_ns()
+        img.develop_parallel(rgb,W,H,.AgX)
+        ws.encode_png(img)
+        let end = clock.elapsed_ns()
+        let crc = std.hash.crc32(ws.png_bytes)
+        std.sys.Stdio.write_out("$order\t$mode\t$f\t$workers\t$ready\t${lit-ready}\t${traced-lit}\t${end-traced}\t$end\t$crc\n")?
+        if f > 5 {
+            let png = ws.png_bytes.view_of()
+            let base = "$src/$f-$mode"
+            assert png == std.sys.Fs.read("$base.png")?.view_of()
+            assert optics.encode_pfm(rgb,W,H) == std.sys.Fs.read("$base.pfm")?
+            if order == "forward" { save("$dir/$f-$mode",rgb,png)? }
+        }
+        last = .Some(view)
+    }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
+    let args = std.os.args()
+    if args.len() != 2 { fail std.Malformed { at:0 } }
+    let sky = sunset_sky()
+    let modes = ["preview","fast","standard","final","fine","detail"]
+    std.sys.Stdio.write_out("order\tsetting\tframe\tworkers\tprepare_ns\tlighting_ns\tcamera_ns\tdevelop_ns\ttotal_ns\tpng_crc\n")?
+    provide { std.tasks.PoolTasks } {
+        for order in ["forward","reverse"] {
+            for i in 0..6u64 {
+                let mode = modes[if order == "forward" { i } else { 5-i }]
+                take(args[0],args[1],sky,order,mode)?
+            }
+        }
+    }
+}

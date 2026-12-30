@@ -1,0 +1,173 @@
+namespace lighttable
+
+priv const SETTINGS: [str;6] = ["preview","fast","standard","final","fine","detail"]
+priv const TITLES: [str;6] = ["Preview","Fast","Standard","Final","Final · 1 pass","Detail"]
+priv const RAYS: [str;6] = ["1","2","4–8","8–24","8–24","16–64"]
+priv const SHOTS: [str;2] = ["break","twist"]
+
+priv fn insert(template: str,key: str,value: str) -> str {
+    let parts = std.text.split(template,key)
+    assert parts.len() == 2
+    "${parts[0]}$value${parts[1]}"
+}
+
+priv fn picture(path: str,crc: str) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    checked_image(path,crc,640,400)?
+}
+
+priv fn checked_image(path: str,crc: str,width: u32,height: u32) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let data = std.sys.Fs.read(path)?
+    assert data.len() > 24 && std.bytes.load_u32_be(data,16) == width && std.bytes.load_u32_be(data,20) == height
+    assert "${std.hash.crc32(data)}" == crc
+    let n = std.enc.base64_encoded_len(data.len(),.Standard)
+    let body = Vec.filled<u8>(n,0u8)
+    assert std.enc.base64_encode_into(data,.Standard,mut body) == n
+    std.text.from_utf8(body)?
+}
+
+priv fn format(value: str,scale: f64,digits: u64) -> str fails { std.Malformed } {
+    let x = std.num.parse_f64(value)?
+    assert x > 0.0 && std.f64.is_finite(x)
+    std.text.fmt_f64_fixed(scale*x,digits)
+}
+
+priv fn checked_row(timing: [str],s: u64,k: u64) -> Vec<str> {
+    let data = std.text.split(timing[1+9*s+k],"\t")
+    assert data.len() == 11 && data[0] == SHOTS[s] && data[1] == "shutter" && data[2] == SETTINGS[k]
+    data
+}
+
+priv fn checksum(rows: [str],s: u64,k: u64,frame: u64) -> str {
+    for i in 1..rows.len() {
+        let a = std.text.split(rows[i],"\t")
+        if a[1] == "shutter" && a[2] == SHOTS[s] && a[3] == "$frame" && a[5] == SETTINGS[k] {
+            return a[16].clone()
+        }
+    }
+    assert false
+    ""
+}
+
+// All three sessions share the same pictures and error scores. Keep one
+// control for all times, including the v1.2.3 comparison further down.
+priv fn sessions(a: str,b: str,c: str) -> str {
+    "<span class='earlier'>$a</span><span class='replay'>$b</span><span class='current'>$c</span>"
+}
+
+priv fn seconds(a: str,b: str,c: str) -> str fails { std.Malformed } {
+    sessions(format(a,0.001,2)?,format(b,0.001,2)?,format(c,0.001,2)?)
+}
+
+priv fn stage_labels(t: [str],r: [str],n: [str]) -> str fails { std.Malformed } {
+    let frame = seconds(t[5],r[5],n[5])?
+    let setup = sessions(format(t[3],0.001,3)?,format(r[3],0.001,3)?,format(n[3],0.001,3)?)
+    let camera = sessions(format(t[4],0.001,3)?,format(r[4],0.001,3)?,format(n[4],0.001,3)?)
+    "<span class='full'>$frame</span><span class='setup'>$setup</span><span class='camera'>$camera</span>"
+}
+
+priv fn controls(times: [str],replay: [str],latest: [str],quality: [str]) -> str fails { std.Malformed } {
+    let out = ""
+    for k in 0..6u64 {
+        let checked = if k == 5 { " checked" } else { "" }
+        out.push("<label class='entry'><input type='radio' name='exposure' id='p$k'$checked><span class='name'>${TITLES[k]}</span><span class='rays'>${RAYS[k]}</span>")
+        for s in 0..2u64 {
+            let q = std.text.split(quality[16+7*s+k],"\t")
+            assert q.len() == 10 && q[0] == "640" && q[1] == SHOTS[s] && q[2] == SETTINGS[k]
+            let t = checked_row(times,s,k)
+            let err = format(q[4],1.0,2)?
+            let other = checked_row(replay,s,k)
+            let sec = stage_labels(t,other,checked_row(latest,s,k))?
+            out.push("<span class='s$s'>$sec</span><span class='s$s'>$err</span>")
+        }
+        out.push("</label>\n")
+    }
+    out
+}
+
+priv fn gallery(folder: str,timing: [str],refs: [str]) -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    assert refs.len() == 7 && refs[0] == "scene\tframe\twidth\tcrc_a\tcrc_b\tcrc_mean"
+    let marks = ""
+    for s in 0..2u64 {
+        let scene = SHOTS[s]
+        let label = if s == 0 { "Blue splash crown" } else { "Two colliding amber drops" }
+        for f in 0..3u64 {
+            let frame = 2*f+1
+            let r = std.text.split(refs[1+3*s+f],"\t")
+            assert r.len() == 6 && r[0] == scene && r[1] == "$frame" && r[2] == "640"
+            let base = "$folder/$scene-$frame-640"
+            for k in 0..6u64 {
+                let name = SETTINGS[k]
+                let bytes = picture("$base-$name.png",checksum(timing,s,k,frame))?
+                marks.push("<img width='640' height='400' class='s$s f$frame p$k' alt='$label, frame $frame, ${TITLES[k]}' src='data:image/png;base64,$bytes'>\n")
+            }
+            let pixels = picture("$base-mean.png",r[5])?
+            marks.push("<img width='640' height='400' class='s$s f$frame mean' alt='$label, frame $frame, high-sample reference' src='data:image/png;base64,$pixels'>\n")
+        }
+    }
+    marks
+}
+
+priv fn baseline(timing: [str],s: u64,j: u64,k: u64) -> Vec<str> {
+    let row = std.text.split(timing[7+9*s+j],"\t")
+    assert row.len() == 11 && row[0] == SHOTS[s] && row[1] == "before" && row[2] == SETTINGS[k]
+    row
+}
+
+priv fn before_after(timing: [str],replay: [str],latest: [str],memory: [str]) -> str fails { std.Malformed } {
+    let out = ""
+    for s in 0..2u64 {
+        let scene = if s == 0 { "Crown" } else { "Collision" }
+        for j in 0..3u64 {
+            let k = [0u64,2,3][j]
+            let t = checked_row(timing,s,k)
+            let other = checked_row(replay,s,k)
+            let old = baseline(timing,s,j,k)
+            let base = baseline(replay,s,j,k)
+            let current = stage_labels(t,other,checked_row(latest,s,k))?
+            let previous = stage_labels(old,base,baseline(latest,s,j,k))?
+            let a = std.text.split(memory[1+6*s+2*j+s],"\t")
+            let b = std.text.split(memory[2+6*s+2*j-s],"\t")
+            assert a[0] == "before" && b[0] == "shutter" && a[1] == SHOTS[s] && b[1] == SHOTS[s]
+            assert a[4] == SETTINGS[k] && b[4] == SETTINGS[k] && a[6] == b[6] && a[7] == b[7]
+            let mb = format(a[5],1.0/1048576.0,0)?
+            let now = format(b[5],1.0/1048576.0,0)?
+            out.push("<tr><th scope='row'>$scene · ${TITLES[k]}</th><td>$previous</td><td>$current</td><td>$mb</td><td>$now</td></tr>\n")
+        }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 5 && args[0] == "motion" {
+        motion_page(args)?
+        return
+    }
+    assert args.len() == 4
+    let folder = args[0]
+    let source = args[1]
+    let time = std.text.lines(std.sys.Fs.read_text("$source/time-repeat.tsv")?)
+    let replay = std.text.lines(std.sys.Fs.read_text("$source/../replay/results/time-summary.tsv")?)
+    let latest = std.text.lines(std.sys.Fs.read_text("$source/../weights/results/time-summary.tsv")?)
+    let records = std.text.lines(std.sys.Fs.read_text("$source/timing-repeat.tsv")?)
+    let refs = std.text.lines(std.sys.Fs.read_text("$source/references.tsv")?)
+    let memory = std.text.lines(std.sys.Fs.read_text("$source/memory.tsv")?)
+    let quality = std.text.lines(std.sys.Fs.read_text("$source/image-summary.tsv")?)
+    assert time.len() == 19 && replay.len() == time.len() && latest.len() == time.len()
+    assert records.len() == 433 && memory.len() == 13 && quality.len() == 29
+    let page = std.sys.Fs.read_text(args[2])?
+    let buttons = insert(page,"@@CONTROLS@@",controls(time,replay,latest,quality)?)
+    let table = insert(buttons,"@@BENCH@@",before_after(time,replay,latest,memory)?)
+    let html = insert(table,"@@GALLERY@@",gallery(folder,records,refs)?)
+    let data = Vec.new<u8>()
+    data.push_str(html)
+    std.sys.Fs.write_atomic(args[3],data)?
+}
+
+test "all three timing sessions are in seconds and keep their own values" {
+    assert (try seconds("1750","800","250")) is .Ok("<span class='earlier'>1.75</span><span class='replay'>0.80</span><span class='current'>0.25</span>")
+}
+
+test "single insertion leaves both neighbouring fragments intact" {
+    assert insert("a@@GALLERY@@z","@@GALLERY@@","123") == "a123z"
+}

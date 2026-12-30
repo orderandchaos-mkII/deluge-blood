@@ -1,0 +1,107 @@
+namespace response
+
+priv fn median(mut x: [f64]) -> f64 {
+    assert !x.is_empty()
+    for i in 1..x.len() {
+        let v = x[i]
+        let j = i
+        while j > 0 && x[j-1] > v {
+            x[j] = x[j-1]
+            j -= 1
+        }
+        x[j] = v
+    }
+    0.5*(x[(x.len()-1)/2]+x[x.len()/2])
+}
+
+@derive(Copy)
+priv struct Contrast {
+    a: f64
+    b: f64
+    delta: f64
+    n: u64
+    wins: u64
+    ties: u64
+}
+
+@derive(Copy)
+priv struct Group {
+    force: u64
+    layer: u64 = 2
+    layout: u64 = 2
+}
+
+priv fn stats(samples: [Score],g: Group,control: u64,arm: u64,metric: u64) -> Contrast {
+    let a = Vec.new<f64>()
+    let b = Vec.new<f64>()
+    let d = Vec.new<f64>()
+    let wins = 0u64
+    let ties = 0u64
+    for k in 0..36u64 {
+        if k/3%3 != g.force { continue }
+        if g.layer < 2 && k/9%2 != g.layer { continue }
+        if g.layout < 2 && (k%3 == 0) != (g.layout == 0) { continue }
+        let x = samples[control*36+k].value[metric]
+        let y = samples[arm*36+k].value[metric]
+        a.push(x)
+        b.push(y)
+        d.push(y-x)
+        if y < x { wins += 1 }
+        if y == x { ties += 1 }
+    }
+    Contrast { a:median(mut a),b:median(mut b),delta:median(mut d),n:a.len(),wins,ties }
+}
+
+priv fn group_rows(samples: [Score],g: Group,mut report: str) {
+    let layer = ["whole","half","all"][g.layer]
+    let layout = ["lattice","jitter","all"][g.layout]
+    for arm in 1..MODES.len() {
+        for control in [0u64,CONTROL[arm]] {
+            // Repeating an identical control would double count a result.
+            for metric in 0..NAMES.len() {
+                let data = stats(samples,g,control,arm,metric)
+                report.push("${FORCES[g.force]}\t$layer\t$layout\t${MODES[control]}\t${MODES[arm]}\t${NAMES[metric]}")
+                report.push("\t${data.n}\t${data.a}\t${data.b}\t${data.delta}\t${data.wins}\t${data.ties}\n")
+            }
+            if CONTROL[arm] == 0 { break }
+        }
+    }
+}
+
+priv fn compare(samples: [Score]) -> str {
+    let report = "force\tdepth\tlayout\tcontrol\tarm\tmetric\tn\tmedian_before\tmedian_after\tmedian_delta\tlower\ttied\n"
+    for force in 0..3u64 { group_rows(samples,Group { force },mut report) }
+    for layer in 0..2u64 {
+        for layout in 0..2u64 { group_rows(samples,Group { force:2,layer,layout },mut report) }
+    }
+    report
+}
+
+priv fn screen(samples: [Score]) -> str {
+    let report = "mode\tforce\tlower_height_median\tlower_reversing_median\tlower_height_count\tno_rest_increase\tpass\n"
+    for arm in 1..MODES.len() {
+        for force in 0..3u64 {
+            let g = Group { force }
+            let h = stats(samples,g,0,arm,1)
+            let r = stats(samples,g,0,arm,2)
+            let z = stats(samples,g,0,arm,7)
+            let pass = h.b < h.a && r.b < r.a && h.wins >= 7 && z.b <= z.a
+            report.push("${MODES[arm]}\t${FORCES[force]}\t${h.b < h.a}\t${r.b < r.a}\t${h.wins}\t${z.b <= z.a}\t$pass\n")
+        }
+    }
+    report
+}
+
+test "paired medians and force, depth and layout contrasts keep their denominators" {
+    let table = Vec.new<Score>()
+    for _ in 0..324u64 { table.push(Score {}) }
+    for i in 0..36u64 {
+        table[i].value[1] = [1.0f64,2.0,11.0][i%3]
+        table[36+i].value[1] = [6.0f64,2.0,8.0][i%3]
+    }
+    let all = stats(table,Group { force:2 },0,1,1)
+    assert all.n == 12 && all.wins == 4 && all.ties == 4 && all.delta == 0.0
+    assert all.a == 2.0 && all.b == 6.0
+    let part = stats(table,Group { force:2,layer:1,layout:0 },0,1,1)
+    assert part.n == 2 && part.delta == 5.0
+}

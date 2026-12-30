@@ -1,0 +1,221 @@
+// A follow-up on existing v1.2.3 options. Both sides use Solver.step.
+namespace scores
+
+priv const STEP_SEEDS: [u64;4] = [0,42,99013,336037]
+priv const STEP_GROUPS: [str;4] = ["all","lattice","jitter","seed42"]
+priv const STEP_TOTALS: str = "metric\tpairs\tlower\thigher\tleft_median\tright_median\tmedian_paired_reduction\tleft_max\tright_max\n"
+
+priv fn step_member(seed: u64,group: str) -> bool {
+    group == "all" || (group == "lattice" && seed == 0) || (group == "jitter" && seed != 0) ||
+        (group == "seed42" && seed == 42)
+}
+
+priv fn rotation_design() -> Vec<str> {
+    let keys = Vec.new<str>()
+    for flow in FLOWS {
+        for seed in STEP_SEEDS {
+            for rate in [4u64,8,16] { keys.push("32 $seed release volume $flow $rate") }
+            keys.push("48 $seed release volume $flow 4")
+        }
+    }
+    keys
+}
+
+// The known lattice trajectory must match at all four times.
+priv fn release_rotation(data: str,old: str,dev: [str]) -> Vec<Row> fails { std.Malformed,std.Overflow } {
+    let keys = rotation_design()
+    let rows = parse(data,keys)?
+    let initial = table(old,HEADER,904)?
+    let repeated = table(data,HEADER,256)?
+    for i in [0u64,3] {
+        let found = 0u64
+        for j in 0..dev.len() {
+            if dev[j] != keys[i] { continue }
+            for q in 1..5u64 {
+                if initial[4*j+q] != repeated[4*i+q] { fail std.Malformed { at:4*i+q } }
+            }
+            found += 1
+        }
+        if found != 1 { fail std.Malformed { at:i } }
+    }
+    for r in rows { if r.values[22] > 0.93 { fail std.Malformed { at:0 } } }
+    rows
+}
+
+priv fn rotation_score(a: Row,k: u64) -> f64 {
+    if k == 6 {
+        return a.values[10]/(a.n*a.n*a.n/4).to_f64()
+    }
+    metric(a,k)
+}
+
+priv fn step_rotation(rows: [Row],mut detail: str,mut decisions: str) -> str {
+    let result = "placement\tleft\tright\t$STEP_TOTALS"
+    let labels = ["32_h/4","32_h/8","32_h/16","48_h/4"]
+    let fields = [0u64,1,2,3,4,6]
+    let names = ["particle_l2","face_l2","max_error","energy_error","stream_rms","missing_fraction"]
+    detail.push("flow,seed,n,divisor,markers,steps,marker_updates")
+    for metric in names { detail.push(",$metric") }
+    detail.push("\n")
+    for a in rows {
+        let m = a.values[9].to_u64()
+        let steps = a.values[7].to_u64()
+        detail.push("${FLOWS[a.flow]},${a.seed},${a.n},${a.rate},$m,$steps,${m*steps}")
+        for k in fields { detail.push(",${rotation_score(a,k)}") }
+        detail.push("\n")
+    }
+    for group in STEP_GROUPS {
+        // Keep the original four comparisons first. The last two fill out
+        // the cost comparison and are descriptive only, with no new gate.
+        for choice in 0..6u64 {
+            let left = [0u64,1,0,1,0,2][choice]
+            let right = [1u64,2,3,3,2,3][choice]
+            let id = "$group\t${labels[left]}\t${labels[right]}"
+            let pass = true
+            for field in 0..fields.len() {
+                let base = Vec.new<f64>()
+                let alt = Vec.new<f64>()
+                for i in 0..16u64 {
+                    let a = rows[4*i+left]
+                    let b = rows[4*i+right]
+                    assert a.seed == b.seed && a.flow == b.flow
+                    if !step_member(a.seed,group) { continue }
+                    let x = rotation_score(a,fields[field])
+                    let y = rotation_score(b,fields[field])
+                    if field < 2 && y >= x { pass = false }
+                    base.push(x)
+                    alt.push(y)
+                }
+                compare(mut result,"$id\t${names[field]}",mut base,mut alt)
+            }
+            if choice < 2 { decisions.push("vortex\tall\t$id\t$pass\n") }
+        }
+    }
+    result
+}
+
+priv fn check_step_clock(a: [f64;22],b: [f64;22]) -> bool {
+    if 2.0*a[6] != b[6] || a[8].to_f32() != 2.0*b[8].to_f32() { return false }
+    for j in [0u64,1,3,5,7,9,10,11,12,19] { if a[j] != b[j] { return false } }
+    true
+}
+
+priv fn release_waves(data: str,old: str,mut detail: str) -> Vec<WavePair> fails { std.Malformed } {
+    let lines = table(data,WAVE_HEADER,18432)?
+    let initial = table(old,WAVE_HEADER,13824)?
+    let pairs = Vec.new<WavePair>()
+    let row = 1u64
+    detail.push("n,half_layers,force,seed,steps,half_steps,dt,half_dt")
+    for k in STEP_WAVE_FIELDS { detail.push(",base_${WAVE_METRICS[k]},half_${WAVE_METRICS[k]}") }
+    detail.push("\n")
+    for n in [16u64,24] {
+        for layers in [n,n+1] {
+            for kind in 0..3u64 {
+                for seed in STEP_SEEDS {
+                    let key = WaveKey { n,layers,kind,seed }
+                    let a = wave_sample(lines[row],key,"release",1.0,1)?
+                    let b = wave_sample(lines[row+192],key,"release",1.0,1)?
+                    if !check_step_clock(a,b) { fail std.Malformed { at:row } }
+                    if seed == 0 {
+                        let first = 1+(pairs.len()/4)*3*384
+                        for i in 0..192u64 {
+                            if initial[first+i] != lines[row+i] { fail std.Malformed { at:row+i } }
+                        }
+                    }
+                    let base = wave_arm(lines,row,key,"release",a)?
+                    let trial = wave_arm(lines,row+192,key,"release",b)?
+                    detail.push("$n,$layers,${FORCES[kind]},$seed,${a[6]},${b[6]},${a[8]},${b[8]}")
+                    for k in STEP_WAVE_FIELDS { detail.push(",${base[k]},${trial[k]}") }
+                    detail.push("\n")
+                    pairs.push(WavePair { key,base,trial })
+                    row += 384
+                }
+            }
+        }
+    }
+    pairs
+}
+
+priv const STEP_WAVE_FIELDS: [u64;6] = [0,1,2,3,9,7]
+
+priv fn wave_condition(l: [f64],r: [f64],k: u64) -> bool {
+    // The inputs are sorted by compare before checking these criteria.
+    let n = l.len()
+    assert n > 0 && r.len() == n
+    if k == 0 || k == 1 { return r[(n-1)/2]+r[n/2] < l[(n-1)/2]+l[n/2] }
+    if k == 3 || k == 7 { return r[n-1] <= l[n-1] }
+    true
+}
+
+priv fn step_waves(rows: [WavePair],mut decisions: str) -> str {
+    let out = "force\tplacement\tleft\tright\t$STEP_TOTALS"
+    for force in ["all","gravity","capillary","both"] {
+        for group in STEP_GROUPS {
+            let tag = "$force\t$group\toriginal\thalf_step"
+            let pass = true
+            for k in STEP_WAVE_FIELDS {
+                let base = Vec.new<f64>()
+                let alt = Vec.new<f64>()
+                for r in rows {
+                    if force != "all" && force != FORCES[r.key.kind] { continue }
+                    if !step_member(r.key.seed,group) { continue }
+                    base.push(r.base[k])
+                    alt.push(r.trial[k])
+                }
+                compare(mut out,"$tag\t${WAVE_METRICS[k]}",mut base,mut alt)
+                if !wave_condition(base,alt,k) { pass = false }
+            }
+            decisions.push("wave\t$tag\t$pass\n")
+        }
+        for half in [false,true] {
+            let clock = if half { "half_step" } else { "original" }
+            for k in STEP_WAVE_FIELDS {
+                let a = Vec.new<f64>()
+                let b = Vec.new<f64>()
+                for i in 0..12u64 {
+                    let r = rows[4*i]
+                    assert r.key.seed == 0
+                    if force != "all" && force != FORCES[r.key.kind] { continue }
+                    a.push(if half { r.trial[k] } else { r.base[k] })
+                    let jitter = Vec.new<f64>()
+                    for j in 1..4u64 {
+                        let s = rows[4*i+j]
+                        assert r.key.n == s.key.n && r.key.layers == s.key.layers && r.key.kind == s.key.kind && s.key.seed != 0
+                        jitter.push(if half { s.trial[k] } else { s.base[k] })
+                    }
+                    b.push(median(mut jitter))
+                }
+                compare(mut out,"$force\t$clock\tlattice\tjitter_median\t${WAVE_METRICS[k]}",mut a,mut b)
+            }
+        }
+    }
+    out
+}
+
+test "release settings use distinct cases and identical times, step count alone is insufficient" {
+    let keys = rotation_design()
+    assert keys.len() == 64 && keys[4] == "32 42 release volume unit 4"
+    assert keys[63] == "48 336037 release volume reverse 4"
+    let a = [0.0f64;22]
+    a[6] = 192.0
+    a[8] = 0.0006155289
+    a[12] = 0.0018465867033228278
+    let b = a
+    b[6] *= 2.0
+    assert !check_step_clock(a,b)
+    b[8] *= 0.5
+    assert check_step_clock(a,b)
+    for j in [6u64,7,9,10,12,19] {
+        let bad = b
+        bad[j] += 0.001
+        assert !check_step_clock(a,bad)
+    }
+}
+
+test "a lower median wave error cannot hide a larger peak in the guard metrics" {
+    let l = [0.1f64,0.5,0.7,0.9]
+    let r = [0.1f64,0.2,0.3,1.1]
+    assert wave_condition(l,r,0) && wave_condition(l,r,1)
+    assert !wave_condition(l,r,3) && !wave_condition(l,r,7)
+    assert !wave_condition(l,l,0) && wave_condition(l,l,3)
+}

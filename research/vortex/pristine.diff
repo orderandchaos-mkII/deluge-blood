@@ -1,0 +1,85 @@
+--- a/driver/main.blood
++++ b/driver/main.blood
+@@ -3,26 +2,0 @@
+-priv fn schedule(mode: str) -> deluge.Schedule fails { std.Malformed } {
+-    if mode == "release" { return .Release }
+-    if mode == "first" { return .MoveFirst }
+-    if mode == "extrapolate" { return .Extrapolate }
+-    if mode == "history" || mode == "quadratic" || mode == "tent" { return .History }
+-    if mode == "velocity" { return .HistoryV }
+-    fail std.Malformed { at:2 }
+-}
+-
+-priv fn domain_policy(name: str) -> deluge.DomainProbe fails { std.Malformed } {
+-    if name == "volume" { return .Volume }
+-    if name == "full" { return .Full }
+-    if name == "known" { return .Known }
+-    if name == "prior" { return .Prior }
+-    if name == "core" { return .Core }
+-    if name == "patched" { return .Patched }
+-    if name == "filled" { return .Filled }
+-    if name == "advected" { return .Advected }
+-    if name == "repair" { return .Repair }
+-    if name == "exact" { return .Exact }
+-    if name == "memory" { return .Memory }
+-    if name == "laplace" { return .Laplace }
+-    if name == "weak" { return .Weak }
+-    fail std.Malformed { at:3 }
+-}
+-
+@@ -38,2 +12 @@
+-    let order = schedule(mode)?
+-    let probe = domain_policy(policy)?
++    if mode != "release" || policy != "volume" { fail std.Malformed { at:2 } }
+@@ -48 +21 @@
+-    let opt = deluge.Options { probe,gravity:0.0,advection:.Midpoint,transfer:.Apic,
++    let opt = deluge.Options { gravity:0.0,advection:.Midpoint,transfer:.Apic,
+@@ -51,2 +23,0 @@
+-    if mode == "quadratic" { opt.kernel = .Quadratic }
+-    if mode == "tent" { opt.kernel = .Tent }
+@@ -66 +36,0 @@
+-    let trial = deluge.VortexTrial.new()
+@@ -81 +51 @@
+-            trial.advance(mut s,dt,order)
++            s.step(dt)
+@@ -83 +52,0 @@
+-            if policy == "full" || policy == "known" || policy == "exact" { assert s.wet == cells }
+@@ -95 +64 @@
+-        let cfl = std.num.max(peak*dt/g.h,trial.peak_move)
++        let cfl = peak*dt/g.h
+--- a/cube/probe/main.blood
++++ b/cube/probe/main.blood
+@@ -56,3 +56 @@
+-    if mode != "release" && mode != "history" { fail std.Malformed { at:2 } }
+-    let history = mode == "history"
+-    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
++    if mode != "release" { fail std.Malformed { at:2 } }
+@@ -63 +60,0 @@
+-    if history { opt.probe = .Laplace }
+@@ -74 +70,0 @@
+-    let trial = deluge.VortexTrial.new()
+@@ -81 +76,0 @@
+-            if history && extra == 1 { continue }
+@@ -84 +79 @@
+-                trial.advance(mut s,dt,order)
++                s.step(dt)
+@@ -90 +85 @@
+-                cfl = std.num.max(cfl,std.num.max(speed*dt/g.h,trial.peak_move))
++                cfl = std.num.max(cfl,speed*dt/g.h)
+--- a/paths/main.blood
++++ b/paths/main.blood
+@@ -94,3 +94 @@
+-    if mode != "release" && mode != "history" { fail std.Malformed { at:2 } }
+-    let history = mode == "history"
+-    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
++    if mode != "release" { fail std.Malformed { at:2 } }
+@@ -100 +97,0 @@
+-    if history { opt.probe = .Laplace }
+@@ -118 +114,0 @@
+-    let trial = deluge.VortexTrial.new()
+@@ -132 +128 @@
+-            trial.advance(mut s,dt,order)
++            s.step(dt)
+@@ -138 +134 @@
+-            cfl = std.num.max(cfl,std.num.max(speed*dt/g.h,trial.peak_move))
++            cfl = std.num.max(cfl,speed*dt/g.h)

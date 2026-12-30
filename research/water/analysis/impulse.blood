@@ -1,0 +1,127 @@
+namespace balance
+
+priv const IMPULSE_HEADER: str = "n\tmode\tcells\tmap\tmarkers\tdt\texpected_grid\tinitial\tjump\tface\tgrid_per_jump\tgrid_gap\tmarker\tjump_even\tface_even\tmin_cut\tmax_iterations\tresidual"
+priv const CASE_HEADER: str = "variant\tn\tmode\tcells\tmap\tpredicted_grid\tpredicted_jump\tobserved_jump\tjump_difference\tpredicted_face\tobserved_face\tface_difference\tface_relative_error\n"
+priv const CHECK_HEADER: str = "variant\tmap\tcases\tmax_abs_jump_difference\tmax_abs_face_difference\tmax_relative_face_difference\tabove_limit\n"
+priv const SCALES_HEADER: str = "n\tmode\tcells\tmap\tjump_local\tjump_inner\tjump_base\tface_local\tface_inner\tface_base\n"
+
+priv fn specify(mut o: Order,sizes: [u64],modes: [u64],amplitudes: [str]) {
+    for n in sizes {
+        let markers = n*n*n
+        for j in modes {
+            for cells in amplitudes {
+                for name in IMPOSED { o.keys.push("$n\t$j\t$cells\t$name\t$markers") }
+            }
+        }
+    }
+}
+
+priv fn impulse_order(extra: bool) -> Order {
+    let o = Order { header:IMPULSE_HEADER,impulse:true }
+    if extra { specify(mut o,NEW_GRIDS,NEW_MODES,["0.015625","0.03125"]) }
+    else { specify(mut o,[16,24,32,40,48,64],[1,2],["0.03125","0.0625","0.125"]) }
+    o
+}
+
+priv fn check_impulse(t: Table,i: u64) {
+    let n = index(t,i,"n")
+    let h = 0.01/n.to_f64()
+    let cap = std.f64.sqrt(h*h*h/(2.0*std.f64.PI*0.0000728))
+    assert abs(get(t,i,"dt")/(0.2*cap)-1.0) < 1.0e-6
+    assert get(t,i,"min_cut") > 0.25 && get(t,i,"min_cut") < 0.75
+    assert index(t,i,"max_iterations") <= 160 && get(t,i,"residual") >= 0.0
+    let gain = get(t,i,"grid_per_jump")
+    assert close(gain*get(t,i,"jump"),get(t,i,"face"))
+    assert close(gain/get(t,i,"expected_grid")-1.0,get(t,i,"grid_gap"))
+}
+
+priv fn impulse_errors(mut summary: str,mut extra: str,t: Table,arm: str,stages: u64) {
+    for m in 0..IMPOSED.len() {
+        let label = IMPOSED[m]
+        let count = 0u64
+        let above = 0u64
+        let mj = 0.0f64
+        let mf = 0.0f64
+        let mr = 0.0f64
+        for i in 0..t.rows.len() {
+            if index(t,i,"map") != m { continue }
+            check_impulse(t,i)
+            let n = index(t,i,"n")
+            let j = index(t,i,"mode")
+            let cells = get(t,i,"cells")
+            let p = predict(n,j,m,stages)
+            assert close(get(t,i,"expected_grid"),p.grid)
+            let jump = get(t,i,"jump")
+            let face = get(t,i,"face")
+            let dj = jump-p.jump
+            let df = face-p.face
+            let rel = df/p.face
+            count += 1
+            mj = std.num.max(mj,abs(dj))
+            mf = std.num.max(mf,abs(df))
+            mr = std.num.max(mr,abs(rel))
+            if m == 0 {
+                if abs(rel) > 0.0001 { above += 1 }
+            } else if abs(dj) > 0.005 || abs(df) > 0.005 { above += 1 }
+            if arm == "modes" {
+                extra.push("$arm\t$n\t$j\t$cells\t$label\t${p.grid}\t${p.jump}\t$jump\t$dj\t${p.face}\t$face\t$df\t$rel\n")
+            }
+        }
+        assert (arm == "modes" && count == 20) || (arm != "modes" && count == 36)
+        summary.push("$arm\t$label\t$count\t$mj\t$mf\t$mr\t$above\n")
+    }
+}
+
+priv fn compare_scales(base: Table,inner: Table,local: Table) -> str {
+    let scales = SCALES_HEADER.clone()
+    for i in 0..base.rows.len() {
+        let n = index(base,i,"n")
+        let m = index(base,i,"map")
+        let j = index(base,i,"mode")
+        let cells = get(base,i,"cells")
+        for key in ["dt","initial","min_cut","expected_grid"] {
+            assert get(local,i,key) == get(base,i,key) && get(inner,i,key) == get(base,i,key)
+        }
+        if m == 0 || n <= 32 {
+            for key in base.names { assert get(local,i,key) == get(base,i,key) && get(inner,i,key) == get(base,i,key) }
+        }
+        if m == 0 { continue }
+        scales.push("$n\t$j\t$cells\t${IMPOSED[m]}")
+        for key in ["jump","face"] {
+            let a = get(local,i,key)
+            let b = get(inner,i,key)
+            let c = get(base,i,key)
+            scales.push("\t$a\t$b\t$c")
+        }
+        scales.push("\n")
+    }
+    scales
+}
+
+priv fn study_impulse(root: str,out: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let d = impulse_order(false)
+    let a = load(root,"impulse-base",d)?
+    let b = load(root,"impulse-inner",d)?
+    let c = load(root,"impulse-local",d)?
+    let m = load(root,"impulse-modes",impulse_order(true))?
+    let summary = CHECK_HEADER.clone()
+    let extra = CASE_HEADER.clone()
+    impulse_errors(mut summary,mut extra,a,"base",2)
+    impulse_errors(mut summary,mut extra,b,"inner",1)
+    impulse_errors(mut summary,mut extra,c,"local",0)
+    impulse_errors(mut summary,mut extra,m,"modes",2)
+    write(out,"impulse.svg",impulse_chart(a,m))?
+    write(out,"scales.tsv",compare_scales(a,b,c))?
+    write(out,"linear.tsv",summary)?
+    write(out,"extra-modes.tsv",extra)?
+}
+
+test "the pressure controls count signs once and reject missing values" {
+    assert impulse_order(false).keys.len() == 108 && impulse_order(true).keys.len() == 60
+    let o = Order { header:IMPULSE_HEADER,impulse:true }
+    o.keys.push("16\t1\t0.03125\tprescribed\t4096")
+    let body = "${o.keys[0]}\t0.001\t0.999\t"
+    let end = "\t1\t0.999\t0.999\t0\t-\t0\t0\t0.5\t9\t0\n"
+    let .Ok(_) = try read_table("$IMPULSE_HEADER\n$body-$end",o) else { assert false; return }
+    let .Err(_) = try read_table("$IMPULSE_HEADER\n${body}0$end",o) else { assert false; return }
+}

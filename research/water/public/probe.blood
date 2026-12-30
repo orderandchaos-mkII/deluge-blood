@@ -1,0 +1,167 @@
+// External client. Only public fields and methods of the tagged package.
+namespace facecheck
+
+@derive(Copy)
+priv struct Setting {
+    n: u64
+    layers: u64
+    order: u64
+    cells: f64
+    water: bool
+    solve: u64 = 0
+}
+
+priv fn options(water: bool,seed: u64) -> deluge.Options {
+    let opt = deluge.Options.water()
+    if seed == 0 { opt.seeding = .Lattice }
+    else if seed != 42 { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    if !water {
+        opt.gravity = 0.0
+        opt.viscosity = 0.0
+        opt.relative_tolerance = 1.0e-7
+        opt.absolute_tolerance = 1.0e-11
+        opt.max_iterations = 160
+    }
+    opt
+}
+
+// The linear vertical velocity scales as sinh(k*z)/cosh(k*depth).
+// z is the height of the measured plane, even for a partly filled cell.
+priv fn scale(k: f64,z: f64,depth: f64) -> f64 {
+    let top = std.f64.exp(k*depth)
+    let face = std.f64.exp(k*z)
+    (face-1.0/face)/(top+1.0/top)
+}
+
+priv struct Sample {
+    face: f64
+    dt: f32
+    reference: f64
+    speed: f32
+    iterations: u64
+    residual: f32
+    upper: u64
+    mask: Vec<u8>
+}
+
+priv fn prepare(cfg: Setting,seed: u64,sign: f64) -> deluge.Solver {
+    let n = cfg.n
+    let h = 0.01f32/n.to_f32()
+    let dy = h.to_f64()
+    let extent = (n.to_f32()-0.25)*h
+    let g = deluge.Grid.new(((n/4).to_f32()-0.25)*h,extent,extent,h)
+    assert g.ny == n+4 && g.nx == n/4+4 && g.nz == g.ny
+    let opt = options(cfg.water,seed)
+    assert cfg.solve <= 3 && (cfg.water || cfg.solve == 0)
+    if cfg.solve == 1 || cfg.solve == 3 { opt.relative_tolerance = 1.0e-7 }
+    if cfg.solve == 2 || cfg.solve == 3 { opt.absolute_tolerance = 1.0e-11 }
+    let count = n*n*cfg.layers
+    let s = deluge.Solver.new(g,count,opt)
+    let depth = 0.5*cfg.layers.to_f64()*dy
+    s.seed { _,_,z => if z.to_f64() < depth { .Some([0.0,0.0,0.0]) } else { .None } }
+    assert s.particles.len() == count && s.speed() == 0.0
+    let volume = s.volume()
+    let xi = std.f64.PI*cfg.order.to_f64()/n.to_f64()
+    let k = xi/dy
+    let a = cfg.cells*dy
+    let u = std.f64.exp(k*depth)
+    let factor = sign*a/(u-1.0/u)
+    for j in 0..count {
+        let p = s.particles.at(j)
+        let cell = g.cell(p.x,p.y,p.z)
+        let y = p.y.to_f64()
+        let z = p.z.to_f64()
+        let q = std.f64.exp(k*z)
+        p.y = (y-factor*std.f64.sin(k*y)*(q+1.0/q)).to_f32()
+        p.z = (z+factor*std.f64.cos(k*y)*(q-1.0/q)).to_f32()
+        assert cell == g.cell(p.x,p.y,p.z) && p.z > 0.0 && p.z.to_f64() < depth
+        s.particles.put(j,p)
+    }
+    assert s.volume() == volume
+    s
+}
+
+priv fn run(cfg: Setting,seed: u64,sign: f64) -> Sample {
+    let s = prepare(cfg,seed,sign)
+    first(mut s,cfg)
+}
+
+priv fn first(mut s: deluge.Solver,cfg: Setting) -> Sample {
+    let n = cfg.n
+    let g = s.grid
+    let h = g.h
+    let dy = h.to_f64()
+    let count = n*n*cfg.layers
+    let volume = s.volume()
+    let xi = std.f64.PI*cfg.order.to_f64()/n.to_f64()
+    let k = xi/dy
+    let a = cfg.cells*dy
+    let depth = 0.5*cfg.layers.to_f64()*dy
+    let zf = 0.5*n.to_f64()*dy
+    let dt = 0.2*s.step_bound(0.0,0.75)
+    let omega = s.config.gravity.to_f64()*k+s.config.surface_tension.to_f64()*k*k*k
+    let reference = dt.to_f64()*a*omega*scale(k,zf,depth)
+    assert reference > 0.0 && std.f64.is_finite(reference)
+    s.step(dt)
+    if cfg.water {
+        // These settings leave viscosity on the explicit component path.
+        assert s.config.viscosity_model is .Component && s.config.wall_friction == 0.0
+        assert s.config.viscosity*dt/(h*h) <= 0.162 && s.viscous_stats.iterations == 0
+        assert s.stats.iterations < 60 && s.stats.initial*0.001 < 0.000001
+    }
+    assert s.tick == 1 && s.particles.len() == count && s.volume() == volume
+    assert std.f32.is_finite(s.stats.final_rms) && std.f32.is_finite(s.speed())
+    // The k-th face is the lower face of row k. Check the pressure
+    // centres directly underneath it, including each edge and corner.
+    let plane = n/2+2
+    let mask = Vec.filled<u8>(g.slab,0)
+    let lower = Vec.filled<u8>(g.slab,0)
+    let upper = 0u64
+    for row in s.pressure_cells() {
+        let i = row.to_u64()
+        assert i/g.slab <= plane
+        if i/g.slab == plane {
+            assert mask[i%g.slab] == 0
+            mask[i%g.slab] = 1
+            upper += 1
+        }
+        if i/g.slab == plane-1 { lower[i%g.slab] = 1 }
+    }
+    let sum = 0.0f64
+    for y in 0..n {
+        let c = std.f64.cos(xi*(y.to_f64()+0.5))
+        for x in 0..(n/4) {
+            let i = (y+2)*g.nx+x+2
+            assert lower[i] == 1
+            sum -= c*s.velocity[3*(plane*g.slab+i)+2].to_f64()
+        }
+    }
+    let face = 2.0*sum/((n*n/4).to_f64()*reference)
+    assert std.f64.is_finite(face) && s.wet == n*n/4*(n/2)+upper
+    Sample { face,dt,reference,speed:s.speed(),iterations:s.stats.iterations,
+             residual:s.stats.final_rms,upper,mask }
+}
+
+// Values of the face column in impulse-base and impulse-modes. A failed
+// overlap is fatal. No such values enter the measurement or normalization.
+priv fn overlap(n: u64,order: u64) -> f64 {
+    assert (n == 32 || n == 48) && (order == 1 || order == 5)
+    if n == 32 {
+        if order == 1 { 0.9909248545826745 } else { 0.44467309485427353 }
+    } else {
+        if order == 1 { 0.9772094817167505 } else { 0.6938070670210885 }
+    }
+}
+
+test "public face check uses the plane height and ideal surface derivative" {
+    let k = 13.0f64
+    let d = 0.1f64
+    let v = std.f64.exp(-2.0*k*d)
+    assert std.f64.abs(scale(k,d,d)-(1.0-v)/(1.0+v)) < 1.0e-15
+    assert scale(k,0.0,d) == 0.0 && scale(k,d,d) > scale(k,d,d+0.01)
+    let opt = options(true,42)
+    let .Stratified { seed,jitter } = opt.seeding else { assert false; return }
+    assert seed == 42 && jitter == 0.72
+    assert opt.gravity == 9.81 && opt.viscosity == 0.000001 && opt.max_iterations == 60
+    assert opt.surface_tension == 0.0000728 && opt.relative_tolerance == 0.001 && opt.absolute_tolerance == 0.000001
+}

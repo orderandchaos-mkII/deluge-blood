@@ -64,14 +64,6 @@ priv fn sample_stream(seed: u64,i: u64) -> u64 {
     1+(z ^ (z >> 31))%2147483646
 }
 
-@derive(Copy)
-priv struct TileRect {
-    x0: u64
-    y0: u64
-    x1: u64
-    y1: u64
-}
-
 @inline(always)
 @overflow(wrap)
 priv fn trace_pixel_with_foam<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, settings: Exposure, cam: Lens, scale: f32, dy: f32, has_dof: bool, px: u64, py: u64, shader: T) -> V3 {
@@ -164,71 +156,35 @@ priv fn draw_rows<T: Texture>(viewer: View, index: SprayIndex, fi: FoamIndex, se
     }
 }
 
-priv fn camera_tiles(settings: Exposure) -> Vec<TileRect> {
-    let tile_size = 16u64
-    let tx_count = (settings.width+tile_size-1)/tile_size
-    let ty_count = (settings.height+tile_size-1)/tile_size
-    let tiles = Vec.with_capacity<TileRect>(tx_count*ty_count)
-    for ty in 0..ty_count {
-        let y0 = ty*tile_size
-        let y1 = std.num.min(y0+tile_size,settings.height)
-        for tx in 0..tx_count {
-            let x0 = tx*tile_size
-            let x1 = std.num.min(x0+tile_size,settings.width)
-            tiles.push(TileRect { x0,y0,x1,y1 })
-        }
+// Contiguous pixel runs write directly to the caller's RGB buffer.
+// Dynamic chunks balance long refractive paths against empty sky.
+priv const CAMERA_RUN: u64 = 128
+
+priv fn draw_parallel<T: Texture + std.Shareable>(viewer: View,index: SprayIndex,fi: FoamIndex,
+                                                settings: Exposure,mut out: [f32],shader: T)
+                                                needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut out,3*CAMERA_RUN) { k,mut part =>
+        if std.tasks.scope_cancelled() { std.slice.fill(mut part,0.0) }
+        else { draw_rows(viewer,index,fi,settings,k*CAMERA_RUN,mut part,shader) }
     }
-    tiles
 }
 
 pub fn View.expose(viewer: View,settings: Exposure) -> Vec<f32> needs { std.tasks.Tasks } {
     viewer.expose_with(settings,SolidColour {})
 }
 
-/// Work-stealing 16×16 tile scheduler. Balances liquid-heavy and sky regions
-/// across workers, preserves spatial cache locality in the volume hierarchy,
-/// responds to structured task cancellation, and matches serial samples bit-for-bit.
+/// Uses the serial pixel samples in dynamically scheduled runs.
 @overflow(wrap)
 pub fn View.expose_with<T: Texture + std.Shareable>(viewer: View,settings: Exposure,shader: T) -> Vec<f32> needs { std.tasks.Tasks } {
     assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
+    if std.tasks.scope_cancelled() { return Vec.filled<f32>(3*settings.width*settings.height,0.0) }
     if std.tasks.Tasks.width() < 2 || settings.width*settings.height < 4096 {
         return viewer.expose_serial_with(settings,shader)
     }
     let drops = spray_index(viewer.drops,viewer.scene.projection,settings)
     let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
-    let tiles = camera_tiles(settings)
-    let cam = viewer.scene.projection.lens
-    let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
-    let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
-    let has_dof = settings.aperture_radius > 0.0
-    let rendered = std.tasks.par_map_dynamic(tiles,1) { tile =>
-        let w = tile.x1-tile.x0
-        let h = tile.y1-tile.y0
-        let buf = Vec.filled<f32>(3*w*h,0.0)
-        if std.tasks.scope_cancelled() { return buf }
-        for y in tile.y0..tile.y1 {
-            let row_off = (y-tile.y0)*w
-            for x in tile.x0..tile.x1 {
-                let rgb = trace_pixel_with_foam(viewer,drops,fi,settings,cam,scale,dy,has_dof,x,y,shader)
-                let p = 3*(row_off+(x-tile.x0))
-                buf[p] = rgb.x
-                buf[p+1] = rgb.y
-                buf[p+2] = rgb.z
-            }
-        }
-        buf
-    }
     let out = Vec.filled<f32>(3*settings.width*settings.height,0.0)
-    for idx in 0..tiles.len() {
-        let tile = tiles[idx]
-        let w = tile.x1-tile.x0
-        let src = rendered[idx].view_of()
-        for y in tile.y0..tile.y1 {
-            let src_off = 3*(y-tile.y0)*w
-            let dst_off = 3*(y*settings.width+tile.x0)
-            std.slice.copy_from(mut out.slice_mut(dst_off,dst_off+3*w),src[src_off..src_off+3*w])
-        }
-    }
+    draw_parallel(viewer,drops,fi,settings,mut out,shader)
     out
 }
 

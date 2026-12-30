@@ -1,0 +1,41 @@
+namespace waves
+
+priv fn updates(design: str) -> u64 {
+    if design == "fit1" { return 1 }
+    if design == "fit4" { return 4 }
+    if design == "fit16" { return 16 }
+    if design == "fit64" { return 64 }
+    assert design == "plain" || design == "lattice" || design == "half"
+    0
+}
+
+priv fn placement_trial(seed: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("before\tafter\tscatter\tshift\tclips\t$POOL_HEADER")?
+    for layers in [16u64,17] {
+        let box = PoolBox { layers }
+        if seed == 0 {
+            pool_case(box,0,Physics {},"lattice")?
+        } else {
+            for design in ["plain","half","fit1","fit4","fit16","fit64"] {
+                pool_case(box,seed,Physics {},design)?
+            }
+        }
+    }
+}
+
+priv fn transfer_trial(seed: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("before\tafter\tscatter\tshift\tclips\t$POOL_HEADER")?
+    let layout = if seed == 0 { "lattice" } else { "plain" }
+    for shape in [[10u64,16,4],[13,12,6],[27,24,8]] {
+        let n = shape[1]
+        for layers in [n,n+1] {
+            for rate in [1u64,2] {
+                let box = PoolBox { mm:shape[0],width:shape[2],n,layers,rate }
+                pool_case(box,seed,Physics {},layout)?
+                pool_case(box,seed,Physics { tight:true },layout)?
+                pool_case(box,seed,Physics { gravity:false,tension:false },layout)?
+                if seed != 0 { pool_case(box,seed,Physics {},"fit4")? }
+            }
+        }
+    }
+}

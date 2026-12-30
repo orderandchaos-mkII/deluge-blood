@@ -2,7 +2,7 @@
 namespace optics
 
 test "1.x optics full pipeline: checked AOVs, caustics, foam, SVGF, AgX 16-bit PNG & HDR PFM" {
-    assert VERSION == "1.2.3" && VERSION == deluge.VERSION
+    assert VERSION == "1.3.0" && VERSION == deluge.VERSION
 
     let g = deluge.Grid.from_dimensions(0.48, 0.48, 0.48, 0.06)?
     let sim = deluge.Solver.from_options(g, g.capacity(0.08), deluge.Options.water())?

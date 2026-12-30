@@ -1,0 +1,61 @@
+namespace scores
+
+priv fn energy_value(r: Row,k: u64) -> f64 {
+    if k == 0 { return r.values[17] }
+    metric(r,[0u64,1,3][k-1])
+}
+
+// Match one steady and one viscously decaying roll on the same grids,
+// offsets and time steps. Each group of 16 rows contains four methods
+// at four times. Compare release/volume to history/laplace.
+priv fn energy_comparison(series: [Row]) -> str {
+    assert series.len() == 960
+    let out = "flow\ttime\tpairs\texact_energy\tbase_energy\ttrial_energy\tbase_particle_l2\ttrial_particle_l2\tbase_face_l2\ttrial_face_l2\tbase_energy_error\ttrial_energy_error\tcloser_energy\tlower_particle_l2\tlower_face_l2\n"
+    for flow in [0u64,2] {
+        for q in 0..4u64 {
+            let target = Vec.new<f64>()
+            let a = Vec.new<u64>()
+            for j in 0..series.len()/16 {
+                let i = j*16+q
+                let x = series[i]
+                if x.flow != flow { continue }
+                let y = series[i+12]
+                assert x.seed == y.seed && x.n == y.n && x.rate == y.rate && x.flow == y.flow
+                for k in [6u64,7,8,9,18] { assert x.values[k] == y.values[k] }
+                assert x.values[6] == (q+1).to_f64()
+                target.push(x.values[18])
+                a.push(i)
+            }
+            assert a.len() == 15
+            let t = (q+1).to_f64()*0.5
+            out.push("${FLOWS[flow]}\t$t\t${a.len()}\t${median(mut target)}")
+            let counts = [0u64;4]
+            for k in 0..4u64 {
+                let base = Vec.new<f64>()
+                let trial = Vec.new<f64>()
+                for i in a {
+                    let b = energy_value(series[i],k)
+                    let c = energy_value(series[i+12],k)
+                    if c < b { counts[k] += 1 }
+                    base.push(b)
+                    trial.push(c)
+                }
+                out.push("\t${median(mut base)}\t${median(mut trial)}")
+            }
+            out.push("\t${counts[3]}\t${counts[1]}\t${counts[2]}\n")
+        }
+    }
+    out
+}
+
+test "the energy closest to a viscous target can be the lower value" {
+    let r = Row { n:24,seed:0,flow:2,rate:4,values:[0.0f64;23] }
+    r.values[17] = 0.96
+    r.values[18] = 0.75
+    let first = energy_value(r,3)
+    r.values[17] = 0.74
+    assert energy_value(r,0) == 0.74 && energy_value(r,3) < first
+    r.values[11] = 0.02
+    r.values[12] = 0.05
+    assert energy_value(r,1) == 0.02 && energy_value(r,2) == 0.05
+}

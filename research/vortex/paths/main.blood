@@ -1,0 +1,155 @@
+namespace vortex
+
+priv const TRACERS: u64 = 1009
+
+// Time integration for a diagnostic point in the prescribed *continuous*
+// field. This uses no interpolation, pressure, boundary or APIC code.
+priv fn rk4(y0: f64,z0: f64,interval: f64,steps: u64) -> (f64,f64) {
+    let h = interval/steps.to_f64()
+    let y = y0
+    let z = z0
+    let a = Flow {}
+    for _ in 0..steps {
+        let u = field(a,y,z,1.0)
+        let v = field(a,y+0.5*h*u[0],z+0.5*h*u[1],1.0)
+        let w = field(a,y+0.5*h*v[0],z+0.5*h*v[1],1.0)
+        let q = field(a,y+h*w[0],z+h*w[1],1.0)
+        y += h*(u[0]+2.0*v[0]+2.0*w[0]+q[0])/6.0
+        z += h*(u[1]+2.0*v[1]+2.0*w[1]+q[1])/6.0
+    }
+    (y,z)
+}
+
+@derive(Copy)
+priv struct Trace {
+    index: u64
+    x: f64
+    y: f64
+    z: f64
+    coarse_y: f64
+    coarse_z: f64
+}
+
+priv fn traces(s: deluge.Solver) -> Vec<Trace> {
+    let ids = Vec.with_capacity<Trace>(TRACERS)
+    for j in 0..TRACERS {
+        let index = (2*j+1)*s.particles.len()/(2*TRACERS)
+        let p = s.particles.at(index)
+        let y = p.y.to_f64()
+        let z = p.z.to_f64()
+        if j > 0 { assert index > ids[j-1].index }
+        ids.push(Trace { index,x:p.x.to_f64(),y,z,coarse_y:y,coarse_z:z })
+    }
+    ids
+}
+
+priv fn compare_paths(s: deluge.Solver,mut ids: [Trace],interval: f64) -> (f64,f64,f64) {
+    let square = 0.0f64
+    let worst = 0.0f64
+    let gap = 0.0f64
+    for t in mut ids {
+        let (y,z) = rk4(t.y,t.z,interval,128)
+        let (yc,zc) = rk4(t.coarse_y,t.coarse_z,interval,64)
+        t.y = y
+        t.z = z
+        t.coarse_y = yc
+        t.coarse_z = zc
+        gap = std.num.max(gap,(y-yc)*(y-yc)+(z-zc)*(z-zc))
+        assert y >= 0.0 && y <= 1.0 && z >= 0.0 && z <= 1.0
+        let p = s.particles.at(t.index)
+        let dx = p.x.to_f64()-t.x
+        let dy = p.y.to_f64()-y
+        let dz = p.z.to_f64()-z
+        let err = dx*dx+dy*dy+dz*dz
+        square += err
+        worst = std.num.max(worst,err)
+    }
+    assert gap < 1.0e-12 && std.f64.is_finite(square)
+    (std.f64.sqrt(square/ids.len().to_f64()),std.f64.sqrt(worst),std.f64.sqrt(gap))
+}
+
+priv fn coverage(s: deluge.Solver,cells: u64) -> (u64,u64) {
+    let g = s.grid
+    let counts = Vec.filled<u64>(g.size,0)
+    let peak = 0u64
+    let missing = cells
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        let q = g.cell(p.x,p.y,p.z)
+        assert s.solid[q] == 0
+        if counts[q] == 0 { missing -= 1 }
+        counts[q] += 1
+        peak = std.num.max(peak,counts[q])
+    }
+    (missing,peak)
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 3 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[0])?
+    let seed = std.num.parse_u64(args[1])?
+    let mode = args[2]
+    if n != 16 && n != 32 && n != 48 { fail std.Malformed { at:0 } }
+    if mode != "release" && mode != "history" { fail std.Malformed { at:2 } }
+    let history = mode == "history"
+    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
+    let g = deluge.Grid.new(0.25,1.0,1.0,1.0/n.to_f32())
+    let opt = deluge.Options { gravity:0.0,advection:.Midpoint,transfer:.Apic,ghost_surface:true,
+        preconditioner:.Multigrid,relative_tolerance:1.0e-5,absolute_tolerance:1.0e-9,max_iterations:160 }
+    if history { opt.probe = .Laplace }
+    if seed != 0 { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    let cells = n*n*n/4
+    let s = deluge.Solver.new(g,8*cells,opt)
+    let a = Flow {}
+    s.seed { _,y,z =>
+        let q = field(a,y.to_f64(),z.to_f64(),1.0)
+        .Some([0.0f32,q[0].to_f32(),q[1].to_f32()])
+    }
+    assert s.particles.len() == 8*cells
+    let label = Vec.with_capacity<f64>(8*cells)
+    for i in 0..8*cells {
+        let p = s.particles.at(i)
+        label.push(field(a,p.y.to_f64(),p.z.to_f64(),1.0)[2])
+    }
+    let ids = traces(s)
+    let (empty,peak) = coverage(s,cells)
+    assert empty == 0 && peak == 8
+    let trial = deluge.VortexTrial.new()
+    let before = Vec.with_capacity<f32>(24*cells)
+    s.positions(mut before)
+    let initial = measure(s,a,label,before)
+    assert initial.error < 1.0e-7 && std.f64.abs(initial.energy-0.25) < 0.003
+    let dt = g.h/4.0
+    let missing = 0u64
+    let residual = 0.0f32
+    let cfl = 0.0f32
+    for j in 1..17u64 {
+        let tick = 2*n*j
+        let start = s.time
+        while s.tick < tick {
+            if s.tick+1 == tick { s.positions(mut before) }
+            trial.advance(mut s,dt,order)
+            assert s.wet <= cells && s.particles.len() == 8*cells
+            let speed = s.speed()
+            assert std.f32.is_finite(s.stats.final_rms) && std.f32.is_finite(speed)
+            missing = std.num.max(missing,cells-s.wet)
+            residual = std.num.max(residual,s.stats.final_rms)
+            cfl = std.num.max(cfl,std.num.max(speed*dt/g.h,trial.peak_move))
+        }
+        assert s.tick == tick && std.f64.abs(s.time-0.5*j.to_f64()) < 1.0e-6
+        let (rms,worst,gap) = compare_paths(s,mut ids,s.time-start)
+        let (holes,high) = coverage(s,cells)
+        let m = measure(s,a,label,before)
+        let ratio = m.energy/initial.energy
+        std.sys.Stdio.write_out("$n\t$seed\t$mode\t$j\t$tick\t${s.time}\t${s.particles.len()}\t$missing\t${m.error}\t${m.grid}\t${m.stream}\t$ratio\t${m.maximum}\t$holes\t$high\t$TRACERS\t$rms\t$worst\t$gap\t$residual\t$cfl\n")?
+    }
+}
+
+test "vortex path reference follows a separatrix and a fixed point" {
+    let (y,z) = rk4(0.5,0.0,0.5,128)
+    let exact = 2.0*std.f64.atan2(std.f64.exp(std.f64.PI*0.5),1.0)/std.f64.PI
+    assert std.f64.abs(y-exact) < 1.0e-9 && z == 0.0
+    let (p,q) = rk4(0.5,0.5,0.5,128)
+    assert p == 0.5 && q == 0.5
+}

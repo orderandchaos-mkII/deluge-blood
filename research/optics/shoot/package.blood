@@ -1,0 +1,9 @@
+Package {
+    name: "shoot"
+    entry: "shoot.main"
+    caps: [.Env,.Stdio,.Fs,.Clock,.Scheduler]
+    deps: [
+        Dep { name: "deluge", caps: [.Scheduler] }
+        Dep { name: "optics", caps: [.Scheduler] }
+    ]
+}

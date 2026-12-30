@@ -1,0 +1,97 @@
+namespace scores
+
+// Each rate has two grids and three layouts. Pool the four rates only
+// for the all-24 gate. Keep all ties in the counts and in the median.
+priv fn paired_median(mut a: [f64]) -> f64 {
+    assert a.len() == 6 || a.len() == 24
+    for i in 1..a.len() {
+        let v = a[i]
+        let j = i
+        while j > 0 && a[j-1] > v {
+            a[j] = a[j-1]
+            j -= 1
+        }
+        a[j] = v
+    }
+    (a[a.len()/2-1]+a[a.len()/2])*0.5
+}
+
+priv fn qualifies(mode: u64,wins: u64,worst_group: f64) -> bool {
+    let needed = if mode <= 2 { 18u64 } else { 24u64 }
+    wins >= needed && worst_group <= 1.05
+}
+
+priv fn score_ratio(pair: str,base: [Result],trial: [Result],mut table: str,mut losses: str,mut gates: str)
+        fails { std.Malformed } {
+    let metrics = ["marker_l2","face_l2","abs_gap"]
+    for m in 1..5u64 {
+        let wins = 0u64
+        let worst_group = 0.0f64
+        for j in 0..24u64 {
+            let i = 5*j+m
+            let x = trial[i].values
+            let y = base[i].values
+            if x[0] < y[0] && x[1] < y[1] {
+                wins += 1
+            } else {
+                let n = GRIDS[j/12]
+                let seed = SEEDS[j/4%3]
+                let nu = RATES[j%4].to_f64()/1024.0
+                losses.push("$pair\t${MODES[m]}\t$n\t$seed\t$nu\t${y[0]}\t${x[0]}\t${y[1]}\t${x[1]}\n")
+            }
+        }
+        for group in 0..5u64 {
+            let rate = if group == 4 { "all" } else { "${RATES[group].to_f64()/1024.0}" }
+            for k in 0..3u64 {
+                let values = Vec.new<f64>()
+                let counts = [0u64;3]
+                for j in 0..24u64 {
+                    if group != 4 && j%4 != group { continue }
+                    let i = 5*j+m
+                    let x = trial[i].values[k]
+                    let y = base[i].values[k]
+                    if y <= 0.0 || !std.f64.is_finite(x/y) { fail std.Malformed { at:i } }
+                    counts[rank(x,y)] += 1
+                    values.push(x/y)
+                }
+                let mid = paired_median(mut values)
+                let peak = values[values.len()-1]
+                if group != 4 && k < 2 { worst_group = std.num.max(worst_group,mid) }
+                let a = std.text.fmt_f64_fixed(mid,9)
+                let b = std.text.fmt_f64_fixed(peak,9)
+                table.push("$pair\t${MODES[m]}\t$rate\t${metrics[k]}\t${counts[0]}\t${counts[1]}\t${counts[2]}\t$a\t$b\n")
+            }
+        }
+        let high = std.text.fmt_f64_fixed(worst_group,9)
+        gates.push("$pair\t${MODES[m]}\t$wins\t$high\t${qualifies(m,wins,worst_group)}\n")
+    }
+}
+
+priv fn ratio_reports(original: str,public_rows: [Result],src: str,dst: str)
+        needs { std.sys.Fs } fails { std.Malformed,std.sys.IoError } {
+    let a = std.sys.Fs.read_text("$src/trial3.tsv")?
+    let b = std.sys.Fs.read_text("$src/public5.tsv")?
+    let c = std.sys.Fs.read_text("$src/trial5.tsv")?
+    sources(original,a)?
+    sources(original,b)?
+    sources(original,c)?
+    let strong = final_rows(a,.Trial)?
+    let mild = final_rows(b,.Public)?
+    let candidate = final_rows(c,.Trial)?
+    let table = "ratio\tschedule\tnu\tmetric\tlower\ttied\thigher\tmedian_ratio\tmax_ratio\n"
+    let losses = "ratio\tschedule\tn\tseed\tnu\toriginal_marker\ttrial_marker\toriginal_face\ttrial_face\n"
+    let gates = "ratio\tschedule\tboth_lower\tworst_group_median\tpass\n"
+    score_ratio("3:1",public_rows,strong,mut table,mut losses,mut gates)?
+    score_ratio("5:3",mild,candidate,mut table,mut losses,mut gates)?
+    save("$dst/ratio-comparison.tsv",table)?
+    save("$dst/ratio-losses.tsv",losses)?
+    save("$dst/ratio-gates.tsv",gates)?
+}
+
+test "the block gate needs eighteen joint wins and the alternating gate all twenty four" {
+    assert qualifies(1,18,1.05) && !qualifies(1,17,0.99)
+    assert qualifies(4,24,0.99) && !qualifies(3,23,0.50)
+    assert !qualifies(2,24,1.051)
+    let a = [1.5f64,0.8,0.3,1.0,2.0,0.5]
+    assert std.f64.abs(paired_median(mut a)-0.9) < 1.0e-12 && a[5] == 2.0
+}

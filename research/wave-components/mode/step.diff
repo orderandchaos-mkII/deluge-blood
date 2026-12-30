@@ -1,0 +1,47 @@
+--- raw/challenge/main.blood
++++ patched/challenge/main.blood
+@@ -53,7 +53,7 @@
+     vals
+ }
+ 
+-priv fn launch(n: u64,layers: u64,force: str,seed: u64,method: str,sign: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
++priv fn launch(n: u64,layers: u64,force: str,seed: u64,method: str,sign: f64,factor: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+     let h = 0.01f32/n.to_f32()
+     let extent = (n.to_f32()-0.25)*h
+     let g = deluge.Grid.new(((n/4).to_f32()-0.25)*h,extent,extent,h)
+@@ -91,7 +91,7 @@
+     let volume = s.volume()
+     let period = 2.0*std.f64.PI/m.omega
+     let bound = s.step_bound(m.peak.to_f32(),0.75).to_f64()
+-    let steps = 64*std.num.max(3u64,std.f64.ceil(2.5*period/(64.0*bound)).to_u64())
++    let steps = factor*64*std.num.max(3u64,std.f64.ceil(2.5*period/(64.0*bound)).to_u64())
+     let dt = (period/steps.to_f64()).to_f32()
+     let trial = deluge.VortexTrial.new()
+     let peak = speed0
+@@ -124,21 +124,23 @@
+ 
+ pub fn main() needs { std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+     let args = std.os.args()
+-    if args.len() != 5 { fail std.Malformed { at:args.len() } }
++    if args.len() != 6 { fail std.Malformed { at:args.len() } }
+     let n = std.num.parse_u64(args[0])?
+     let layers = std.num.parse_u64(args[1])?
+     let force = args[2]
+     let seed = std.num.parse_u64(args[3])?
+     let method = args[4]
++    let factor = std.num.parse_u64(args[5])?
++    if factor != 1 && factor != 2 { fail std.Malformed { at:5 } }
+     if n != 16 && n != 24 { fail std.Malformed { at:0 } }
+-    if layers != n && layers != n+1 { fail std.Malformed { at:1 } }
++    if layers != n+2 && layers != n+3 { fail std.Malformed { at:1 } }
+     if force != "gravity" && force != "capillary" && force != "both" { fail std.Malformed { at:2 } }
+     let known = false
+     for label in ["release","support","drift","ab","velocity","affine","history","fixed","unshifted"] {
+         if method == label { known = true }
+     }
+     if !known { fail std.Malformed { at:4 } }
+-    for sign in [1.0f64,-1.0,0.0] { launch(n,layers,force,seed,method,sign)? }
++    for sign in [1.0f64,-1.0,0.0] { launch(n,layers,force,seed,method,sign,factor)? }
+ }
+ 
+ test "wave comparison has the correct normal velocities on the surface, walls and floor" {

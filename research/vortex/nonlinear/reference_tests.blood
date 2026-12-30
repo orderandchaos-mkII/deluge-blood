@@ -1,0 +1,59 @@
+namespace surface
+
+test "flat rest and the analytic surface launch hold at each tested depth and force" {
+    for width in [16u64,24] {
+        for layers in [width,width+1] {
+            for kind in 0..3u64 {
+                let b = basis_for(12,tank(width,layers,kind))
+                let zero = surface_rate(b,SurfaceState {})
+                for j in 0..b.n { assert zero.eta[j] == 0.0 && zero.psi[j] == 0.0 }
+                let initial = start(b,AMP)
+                let first = surface_rate(b,initial)
+                for j in 0..b.n { assert std.f64.abs(first.eta[j]-AMP*b.cosine[j][1]) < 1.0e-14 }
+                let signal = readout(b,initial,AMP)
+                assert signal[0] == 0.0 && std.f64.abs(signal[1]-1.0) < 1.0e-12
+                assert signal[2] < 1.0e-12 && signal[3] == 0.0
+            }
+        }
+    }
+}
+
+test "a curved surface gives the signed full curvature at rest and with a third potential harmonic" {
+    let b = basis_for(16,tank(16,17,2))
+    let k = 3.0*std.f64.PI
+    for a in [0.0f64,0.004] {
+        let q = SurfaceState {}
+        for j in 0..b.n {
+            let h = 0.01*b.cosine[j][1]+0.02*b.cosine[j][2]
+            q.eta[j] = h
+            q.psi[j] = 0.017+a*b.cosine[j][3]*(std.f64.exp(k*h)+std.f64.exp(-k*(1.0625+h)))
+        }
+        let rate = surface_rate(b,q)
+        for j in 0..b.n {
+            let pi = std.f64.PI
+            let slope = -pi*(0.01*b.sine[j][1]+0.04*b.sine[j][2])
+            let second = -pi*pi*(0.01*b.cosine[j][1]+0.08*b.cosine[j][2])
+            let length = std.f64.sqrt(1.0+slope*slope)
+            let p = std.f64.exp(k*q.eta[j])
+            let m = std.f64.exp(-k*(1.0625+q.eta[j]))
+            let u = -a*k*b.sine[j][3]*(p+m)
+            let w = a*k*b.cosine[j][3]*(p-m)
+            let pressure = -b.fluid.gravity*q.eta[j]+b.fluid.capillary*second/(length*length*length)
+            let change = pressure+0.5*(w*w-u*u)-u*w*slope
+            assert std.f64.abs(rate.eta[j]-(w-u*slope)) < 1.0e-12
+            assert std.f64.abs(rate.psi[j]-change) < 1.0e-12
+        }
+    }
+}
+
+test "the first mode approaches sine and cosine at tiny amplitude" {
+    for kind in 0..3u64 {
+        let end = 2.0*std.f64.PI
+        let t = run(tank(24,25,kind),12,512,end,1.0e-6)
+        for j in 0..64u64 {
+            let (s,c) = std.f64.sin_cos(end*(j+1).to_f64()/64.0)
+            assert std.f64.abs(t.height[j]-s) < 2.0e-9
+            assert std.f64.abs(t.velocity[j]-c) < 2.0e-9
+        }
+    }
+}

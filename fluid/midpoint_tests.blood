@@ -151,7 +151,8 @@ test "multiphase face support uses inertia to extend velocity and FLIP history" 
         s.velocity[hi] = 0.0
         s.original[hi] = 0.0
     }
-    assemble_pressure(mut s,0.01)
+    let open = EnclosedFaces {}
+    assemble_pressure(mut s,0.01,mut open)
     for a in 0..3u64 {
         for k in [i,i+strides[a]] {
             assert s.velocity[3*k+a] == 0.75 && s.original[3*k+a] == -0.25

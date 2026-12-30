@@ -1,0 +1,59 @@
+// Compare the actual linear images and separately decoded PNG data. A
+// compiler change can affect both ray transport and the display transform.
+namespace versions
+
+priv fn delta(source: str,dest: str,shot: str,k: u64,width: u64,mode: str)
+        needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let name = "$shot-$k-$width-$mode"
+    let p = load("$source/$name.pfm",width)?
+    let q = load("$dest/$name.pfm",width)?
+    let x = std.sys.Fs.read("$source/$name.png")?
+    let y = std.sys.Fs.read("$dest/$name.png")?
+    let a = optics.png_decode(x)?
+    let b = optics.png_decode(y)?
+    assert a.width == width && b.width == width && a.height == 5*width/8 && b.height == 5*width/8
+    let n = p.rgb.len()
+    assert a.pixels.len() == n && b.pixels.len() == n
+    let changed = 0u64
+    let pixels = 0u64
+    let linear = 0u64
+    let linear_mse = 0.0f64
+    let rgb_mse = 0.0f64
+    let peak = 0.0f64
+    let max_display = 0.0f64
+    for j in 0..n/3 {
+        let any = false
+        for channel in 0..3u64 {
+            let i = 3*j+channel
+            let error = std.f64.abs(a.pixels[i].to_f64()-b.pixels[i].to_f64())
+            let hdr = std.f64.abs(p.rgb[i].to_f64()-q.rgb[i].to_f64())
+            if hdr > 0.0 { linear += 1 }
+            if error > 0.0 { changed += 1; any = true }
+            peak = std.num.max(peak,hdr)
+            max_display = std.num.max(max_display,error)
+            linear_mse += hdr*hdr
+            rgb_mse += error*error
+        }
+        if any { pixels += 1 }
+    }
+    let rms = std.f64.sqrt(linear_mse/n.to_f64())
+    let displayed = std.f64.sqrt(rgb_mse/n.to_f64())
+    let crc_a = std.hash.crc32(x)
+    let crc_b = std.hash.crc32(y)
+    std.sys.Stdio.write_out("$shot\t$k\t$width\t$mode\t$n\t$linear\t$rms\t$peak\t$changed\t$pixels\t$displayed\t$max_display\t$crc_a\t$crc_b\n")?
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 { fail std.Malformed { at:0 } }
+    std.sys.Stdio.write_out("scene\tframe\twidth\tsetting\tchannels\tlinear_changes\tlinear_rmse\tlinear_peak\trgb_changes\tpixels_changed\trgb_rmse\trgb_peak\tpng_crc_1\tpng_crc_2\n")?
+    for width in [240u64,640] {
+        for shot in ["break","twist"] {
+            for k in [1u64,3,5] {
+                for mode in ["preview","fast","standard","final","fine","detail"] {
+                    delta(args[0],args[1],shot,k,width,mode)?
+                }
+            }
+        }
+    }
+}

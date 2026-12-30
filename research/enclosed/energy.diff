@@ -1,0 +1,43 @@
+--- a/vortex/main.blood
++++ b/vortex/main.blood
+@@ -2,7 +2,8 @@
+ 
+ pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, deluge.Error } {
+     let args = std.os.args()
+-    if args.len() != 6 { fail std.Malformed { at:args.len() } }
++    let sampling = args.len() == 7 && args[6] == "energy"
++    if args.len() != 6 && !sampling { fail std.Malformed { at:args.len() } }
+     let n = std.num.parse_u64(args[0])?
+     let seed = std.num.parse_u64(args[1])?
+     let mode = args[2]
+@@ -65,6 +66,7 @@
+         let energy = m.energy/initial.energy
+         let expected = decay(a,s.time)*decay(a,s.time)
+         let cfl = std.num.max(peak*dt/g.h,movement)
+-        std.sys.Stdio.write_out("$n\t$seed\t$mode\t$policy\t$test_flow\t$div\t$j\t${s.tick}\t${s.time}\t${s.particles.len()}\t$missing\t${m.error}\t${m.grid}\t${m.previous}\t${m.maximum}\t${m.cross}\t${m.stream}\t$energy\t$expected\t${m.divergence}\t$residual\t$peak\t$cfl\n")?
++        let extra = if sampling { "\t${initial.energy}\t${initial.sampled}\t${m.energy}\t${m.sampled}" } else { "" }
++        std.sys.Stdio.write_out("$n\t$seed\t$mode\t$policy\t$test_flow\t$div\t$j\t${s.tick}\t${s.time}\t${s.particles.len()}\t$missing\t${m.error}\t${m.grid}\t${m.previous}\t${m.maximum}\t${m.cross}\t${m.stream}\t$energy\t$expected\t${m.divergence}\t$residual\t$peak\t$cfl$extra\n")?
+     }
+ }
+--- a/vortex/measure.blood
++++ b/vortex/measure.blood
+@@ -23,9 +23,9 @@
+     [m*a.q*sy*cz,-m*a.p*cy*sz,sy*sz]
+ }
+ 
+-@derive(Copy)
+ priv struct Measures {
+     energy: f64 = 0.0
++    sampled: f64 = 0.0
+     error: f64 = 0.0
+     previous: f64 = 0.0
+     maximum: f64 = 0.0
+@@ -100,6 +100,8 @@
+     }
+     let n = label.len().to_f64()
+     m.energy /= n
++    // Use the same analytic velocities as the L2 denominator.
++    m.sampled = 0.5*square/n
+     m.error = std.f64.sqrt(m.error/square)
+     m.previous = std.f64.sqrt(m.previous/prior)
+     m.maximum = std.f64.sqrt(m.maximum)

@@ -1,0 +1,205 @@
+// Short follow-through of the displaced surface. Position and velocity
+// are different marker moments and have independent error integrals.
+namespace balance
+
+priv const MOTION_ORDER: str = "id\tn\thalf_layers\tmode\tliquid\tseed\tsign\tmarkers\tdt\tomega\tfirst_face\tstep\ttime\theight\tvelocity\tpeak\titerations\tmax_iterations\tresidual"
+priv const CROSSINGS: str = "n\thalf_layers\tmode\tliquid\tseed\tsteps\ttime\tgain\theight_initial\theight_end\tvelocity_end\tpeak\tmax_iterations\tpeak_residual\theight_goal\tvelocity_goal\theight_rms\tvelocity_rms\tbackground_rms\n"
+
+priv fn trajectory_order() -> Order {
+    let o = Order { header:MOTION_ORDER }
+    let id = 0u64
+    for name in ["water","both","capillary"] {
+        let prefix = if name == "capillary" { "32\t32\t5" } else { "48\t49\t1" }
+        let count = if name == "capillary" { 32768u64 } else { 112896u64 }
+        for seed in [0u64,42,29312923,67390871,76400291] {
+            if name == "capillary" && seed > 42 { continue }
+            for sign in ["1.0","-1.0","0.0"] {
+                for _ in 0..34u64 { o.keys.push("$id\t$prefix\t$name\t$seed\t$sign\t$count") }
+                id += 1
+            }
+        }
+    }
+    assert id == 36
+    o
+}
+
+// Each prior launch with the same nominal liquid, seed and depth is
+// uniquely specified by these columns. Fresh seeds have no prior row.
+priv fn verify_first(t: Table,offset: u64,r: Table) {
+    let seed = index(t,offset,"seed")
+    let count = 0u64
+    for i in 0..r.rows.len() {
+        if index(r,i,"seed") != seed || index(r,i,"liquid") != index(t,offset,"liquid") ||
+           index(r,i,"half_layers") != index(t,offset,"half_layers") ||
+           index(r,i,"mode") != index(t,offset,"mode") || get(r,i,"cells") != 0.03125 { continue }
+        assert index(r,i,"n") == index(t,offset,"n") && get(r,i,"dt") == get(t,offset,"dt")
+        for j in 0..3u64 {
+            let column_name = ["plus","minus","zero"][j]
+            assert close(get(t,offset+34*j,"first_face"),get(r,i,column_name))
+        }
+        count += 1
+    }
+    assert count == (if seed == 67390871 || seed == 76400291 { 0u64 } else { 1u64 })
+}
+
+priv fn validate_trajectory(t: Table,a: u64) {
+    let n = get(t,a,"n")
+    let h = 0.01/n
+    let dt = get(t,a,"dt")
+    let omega = get(t,a,"omega")
+    let m = index(t,a,"liquid")
+    let k = std.f64.PI*get(t,a,"mode")/0.01
+    let z = std.f64.exp(-k*h*get(t,a,"half_layers"))
+    let gravity = if m == 0 { 0.0f64 } else { 9.81f64 }
+    let freq = std.f64.sqrt(k*(gravity+0.0000728*k*k)*(1.0-z)/(1.0+z))
+    let bound = std.f64.sqrt(h*h*h/(2.0*std.f64.PI*0.0000728))
+    assert abs(dt/(0.2*bound)-1.0) < 1.0e-6 && abs(omega/freq-1.0) < 1.0e-6
+    let last = index(t,a+33,"step")
+    assert abs(last.to_f64()-std.f64.PI/(2.0*omega*dt)) <= 0.5
+    for i in a..a+34 {
+        let l = i-a
+        let step = index(t,i,"step")
+        assert get(t,i,"dt") == dt && get(t,i,"omega") == omega && get(t,i,"first_face") == get(t,a,"first_face")
+        assert abs(get(t,i,"time")-step.to_f64()*dt) < 1.0e-8
+        assert index(t,i,"max_iterations") <= (if m == 0 { 160u64 } else { 60u64 })
+        if l == 0 {
+            assert step == 0 && get(t,i,"time") == 0.0 && get(t,i,"velocity") == 0.0
+            assert get(t,i,"peak") == 0.0 && get(t,i,"residual") == 0.0
+            assert index(t,i,"iterations") == 0 && index(t,i,"max_iterations") == 0
+            continue
+        }
+        let prev = index(t,i-1,"step")
+        assert step > prev
+        if l == 1 { assert step == 1 }
+        else {
+            let r = last.to_f64()*(l-1).to_f64()/32.0
+            assert step.to_f64() == (r+0.5).to_u64().to_f64()
+        }
+        for field in ["peak","residual","max_iterations","iterations"] {
+            assert get(t,i,field) >= get(t,i-1,field)
+        }
+        let current = index(t,i,"iterations")
+        let high = index(t,i,"max_iterations")
+        assert current >= high && current-index(t,i-1,"iterations") <= high*(step-prev)
+    }
+}
+
+@derive(Copy)
+priv struct Crossing {
+    gain: f64
+    h0: f64
+    h: f64
+    v: f64
+    end: f64
+    height: f64
+    velocity: f64
+    common: f64
+}
+
+priv fn crossing(t: Table,a: u64) -> Crossing {
+    let last = get(t,a+33,"time")
+    let omega = get(t,a,"omega")
+    let gain = 0.5*(get(t,a,"first_face")-get(t,a+34,"first_face"))
+    let height = 0.0f64
+    let velocity = 0.0f64
+    let common = 0.0f64
+    let h0 = 0.0f64
+    let h = 0.0f64
+    let v = 0.0f64
+    let total = 0.0f64
+    for j in a..a+34 {
+        let time = get(t,j,"time")
+        assert time == get(t,j+34,"time") && time == get(t,j+68,"time")
+        let lo = if j == a { 0.0f64 } else { get(t,j-1,"time") }
+        let hi = if j == a+33 { last } else { get(t,j+1,"time") }
+        let weight = 0.5*(hi-lo)/last
+        let plus = get(t,j,"height")
+        let minus = get(t,j+34,"height")
+        h = 0.5*(plus-minus)
+        v = 0.5*(get(t,j,"velocity")-get(t,j+34,"velocity"))
+        let b = 0.5*(plus+minus)-get(t,j+68,"height")
+        if j == a { h0 = h }
+        let dh = h-std.f64.cos(omega*time)
+        let dv = v+std.f64.sin(omega*time)
+        height += weight*dh*dh
+        velocity += weight*dv*dv
+        common += weight*b*b
+        total += weight
+    }
+    assert close(total,1.0)
+    Crossing { gain,h0,h,v,end:last,height:std.f64.sqrt(height),velocity:std.f64.sqrt(velocity),common:std.f64.sqrt(common) }
+}
+
+priv fn direction(a: f64,b: f64) -> str {
+    if b < a { "closer" } else if b > a { "farther" } else { "same" }
+}
+
+priv fn study_motion(root: str,out: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let t = load(root,"motion",trajectory_order())?
+    let original = load(root,"cases",face_order(false))?
+    let controls = load(root,"controls",face_order(true))?
+    let table = CROSSINGS.clone()
+    let pairs = "seed\tface_error\theight_error\tvelocity_error\n"
+    for i in 0..36u64 { validate_trajectory(t,i*34) }
+    for j in 0..12u64 {
+        let a = j*102
+        let mode = index(t,a,"mode")
+        let n = index(t,a,"n")
+        let depth = index(t,a,"half_layers")
+        let seed = index(t,a,"seed")
+        let name = LIQUIDS[index(t,a,"liquid")]
+        if name == "both" { verify_first(t,a,controls) } else { verify_first(t,a,original) }
+        let steps = index(t,a+33,"step")
+        let c = crossing(t,a)
+        let peak = 0.0f64
+        let residual = 0.0f64
+        let high = 0u64
+        for r in [a+33,a+67,a+101] {
+            assert get(t,r,"omega") == get(t,a,"omega") && get(t,r,"dt") == get(t,a,"dt")
+            peak = std.num.max(peak,get(t,r,"peak"))
+            residual = std.num.max(residual,get(t,r,"residual"))
+            high = std.num.max(high,index(t,r,"max_iterations"))
+        }
+        let phase = get(t,a,"omega")*c.end
+        let h = std.f64.cos(phase)
+        let v = -std.f64.sin(phase)
+        table.push("$n\t$depth\t$mode\t$name\t$seed\t$steps\t${c.end}\t${c.gain}\t${c.h0}\t${c.h}\t${c.v}\t")
+        table.push("$peak\t$high\t$residual\t$h\t$v\t${c.height}\t${c.velocity}\t${c.common}\n")
+        if name == "both" {
+            let start = a-510
+            let x = crossing(t,start)
+            assert x.h0 == c.h0 && x.end == c.end && index(t,start,"seed") == seed
+            for sign in 0..3u64 {
+                assert get(t,start+34*sign,"height") == get(t,a+34*sign,"height")
+            }
+            let f = direction(abs(x.gain-1.0),abs(c.gain-1.0))
+            let d = direction(x.height,c.height)
+            let u = direction(x.velocity,c.velocity)
+            pairs.push("$seed\t$f\t$d\t$u\n")
+        }
+    }
+    write(out,"crossings.tsv",table)?
+    write(out,"motion-pairs.tsv",pairs)?
+    write(out,"crossing.svg",crossing_chart(t))?
+}
+
+test "crossing quadrature removes common motion and handles a short first interval" {
+    let t = Table {}
+    for name in ["time","height","velocity","first_face","omega"] { t.names.push(name.clone()) }
+    for sign in [1.0f64,-1.0,0.0] {
+        for k in 0..34u64 {
+            let x = k.to_f64()/33.0
+            let r = [0.0f64;29]
+            r[0] = x*x
+            r[1] = 2.0*r[0]+sign*(std.f64.cos(r[0])+0.25)
+            r[2] = 3.0*x-sign*std.f64.sin(r[0])
+            r[3] = 0.75*sign
+            r[4] = 1.0
+            t.rows.push(r)
+        }
+    }
+    let c = crossing(t,0)
+    assert close(c.height,0.25) && close(c.common,0.0) && close(c.velocity,0.0)
+    assert c.gain == 0.75 && c.h0 == 1.25 && c.end == 1.0
+    assert trajectory_order().keys.len() == 1224
+}

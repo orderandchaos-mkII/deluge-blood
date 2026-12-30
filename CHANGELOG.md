@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.0 (2026-12-30)
+
+- Add [Fast and Detail](README.md#control-cost-and-appearance) for framing a shot and resolving fine reflections. The existing Preview, Standard and Final settings keep their defaults. Press `v` in the [terminal viewer](demos/README.md#interactive-terminal-viewer) to compare exposures.
+- Batch surface fits and volume estimates, reuse [camera and filter storage](API.md#reusable-animation-buffers) for linear RGB and PNG output, and skip unused work on visibility rays. The [render study](research/optics/README.md) records image differences, frame times, memory use and the limits of each comparison.
+- Speed up the [normal weight](research/optics/weights/README.md) in both spatial filters. Preserve the general power function for custom exponents. Compare three timing sessions on the same images in the offline viewers.
+- Add [EnclosedFlow](API.md#fully-filled-tanks) and its own restart format for a single liquid filling a stationary rectangular box. This solver uses the previous step's velocities and affine gradients when the interval stays fixed. [Rotating tank and cube trials](research/enclosed/README.md) measure its accuracy. Separate the effects of speed and marker placement on kinetic energy and [measure time step changes](research/enclosed/intervals/README.md).
+- Keep free-surface stepping unchanged. [Wave tests](research/wave-components/README.md) isolate how the position and grid updates affect damping. The [vortex](research/vortex/README.md), [still-water](research/water/README.md) and [column](research/column/README.md) studies include inputs and instructions for repeating the comparisons.
+
 ## v1.2.3 (2026-12-30)
 
 This patch fixes false sideways motion in level pools with `ghost_surface` enabled. The public APIs, options, renderer, file formats and host ABI are unchanged.

@@ -1,0 +1,72 @@
+// Numerical check of the INITIAL placement only. Probe the full objective
+// after moving one coordinate, independently of the derivative in the library.
+namespace waves
+
+priv fn check_cloud() -> deluge.Solver {
+    let g = deluge.Grid.new(4.0,5.0,4.0,1.0)
+    let s = deluge.Solver.new(g,0,deluge.Options.water())
+    s.seed { _,_,z => if z < 2.0 { .Some([0.0,0.0,0.0]) } else { .None } }
+    assert s.particles.len() == 320
+    s
+}
+
+priv fn objective(mut s: deluge.Solver,i: u64,axis: u64,dx: f32) -> f64 {
+    let saved = s.particles.at(i)
+    let p = saved
+    if axis == 0 { p.x += dx }
+    else if axis == 1 { p.y += dx }
+    else { p.z += dx }
+    s.particles.put(i,p)
+    let q = s.fit_initial(0)
+    s.particles.put(i,saved)
+    // Half the sum of squared residuals. There are 4*5*4 cells.
+    40.0*q.before*q.before
+}
+
+test "pool study gradient matches central differences at walls, interior and surface" {
+    let s = check_cloud()
+    let t = check_cloud()
+    let model = t.fit_initial(1)
+    assert model.clipped == 0
+    let dx = 0.015625f32
+    let largest = 0.0f64
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        let q = t.particles.at(i)
+        let offset = [q.x-p.x,q.y-p.y,q.z-p.z]
+        for a in 0..3u64 {
+            let right = objective(mut s,i,a,dx)
+            let left = objective(mut s,i,a,-dx)
+            let numerical = (right-left)/(2.0*dx.to_f64())
+            largest = std.num.max(largest,std.f64.abs(numerical))
+            assert std.f64.abs(numerical+offset[a].to_f64()) < 1.0e-5
+        }
+        let u = s.particles.at(i)
+        assert p.x == u.x && p.y == u.y && p.z == u.z
+    }
+    assert largest > 1.0e-3
+    assert s.fit_initial(0).before == model.before
+}
+
+test "pool study reversing the launch leaves the entire sample fixed" {
+    let f = force_settings("both")
+    let u = pool_start(PoolBox {},7019,f)
+    let v = pool_start(PoolBox {},7019,f)
+    let z = pool_start(PoolBox {},7019,f)
+    let model = pool_mode(f,0.005)
+    let left = u.fit_initial(4)
+    let right = v.fit_initial(4)
+    let still = z.fit_initial(4)
+    assert left.shift == right.shift && right.shift == still.shift
+    launch_pool(mut u,model,1.0)
+    launch_pool(mut v,model,-1.0)
+    launch_pool(mut z,model,0.0)
+    assert u.speed() == v.speed() && z.speed() == 0.0
+    for i in 0..u.particles.len() {
+        let p = u.particles.at(i)
+        let q = v.particles.at(i)
+        let r = z.particles.at(i)
+        assert p.x == q.x && q.x == r.x && p.y == q.y && q.y == r.y && p.z == q.z && q.z == r.z
+        assert p.vx == -q.vx && p.vy == -q.vy && p.vz == -q.vz
+    }
+}

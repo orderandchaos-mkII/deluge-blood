@@ -1,0 +1,35 @@
+// One still per scene. Use the same PFM reader, linear mean, development
+// and error metrics as for the sequences. There is no time difference here.
+namespace judge
+
+priv fn still_row(scene: str,mode: str,result: Metrics,a: f64,b: f64,crc: u32)
+        needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$scene\t$mode\t${result.linear}\t${result.display}\t${result.edge}\t${result.large}\t$a\t$b\t$crc\n")?
+}
+
+priv fn still_image(file: str) -> (Picture,u32) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let picture = load("$file.pfm",1920)?
+    let png = upright(picture,1920)
+    assert png == std.sys.Fs.read("$file.png")?
+    (picture,std.hash.crc32(png))
+}
+
+priv fn scores(ref: str,cur: str) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    std.sys.Stdio.write_out("scene\tsetting\tlinear_rms\trgb_rms\tedge_rms\tlarge_pct\trgb_vs_A\trgb_vs_B\tcrc_png\n")?
+    for shot in ["break","twist"] {
+        let prefix = "$shot-3-1920"
+        let (a,crc) = still_image("$ref/$prefix-target")?
+        let (b,_) = still_image("$ref/$prefix-check")?
+        let mean = combine(a,b,1920)
+        let temp = Vec.new<f64>()
+        let gap = compare(a,b,1920,mut temp)
+        still_row(shot,"A-B",gap,0.0,gap.display,crc)?
+        for mode in ["preview","fast","standard","final","fine","detail"] {
+            let (p,check) = still_image("$cur/$prefix-$mode")?
+            let diff = compare(p,mean,1920,mut temp)
+            let one = compare(p,a,1920,mut temp)
+            let two = compare(p,b,1920,mut temp)
+            still_row(shot,mode,diff,one.display,two.display,check)?
+        }
+    }
+}

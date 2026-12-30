@@ -1,0 +1,19 @@
+# Deluge v1.2.3 · Vortex accuracy
+
+Open [Accuracy.html](Accuracy.html) to explore the measured effects of step size, grid spacing and marker placement. It runs locally without JavaScript or a web server. Switch the wave reference to see the [one ranking that changes](research/vortex/nonlinear/README.md).
+
+[Results and figures](research/vortex/README.md) · [Methods and sources](research/vortex/METHODS.md) · [How to reproduce](research/vortex/REPRODUCE.md) · [Measurements](research/vortex/results/observations/) · [Licence](LICENSE)
+
+The experimental update reduced velocity error in the filled rotating boxes. It also made some free-surface waves less accurate. The study includes unsuccessful approaches, timing controls, long particle paths and separate tests of settings available in the original release. The software and input files in this packet are for reproducing those comparisons.
+
+Read the results directly or verify the files from this directory. On macOS run `shasum -a 256 -c SHA256SUMS`. On Linux use `sha256sum -c SHA256SUMS`. The manifest covers the other files in the packet. It detects changes relative to that list and is not a digital signature.
+
+To check the saved observations and regenerate the tables and both charts locally with [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) and its native tools installed, choose a fresh destination.
+
+```sh
+sh research/vortex/report.sh tables vortex-report
+```
+
+This step runs the analysis tests, reads the measured data and recomputes the nonlinear wave reference. It needs no network or Deluge build. The [full replay](research/vortex/REPRODUCE.md#run-the-simulations) separately builds the research and pristine clients. That step requires the pinned test dependency or access to its source.
+
+The packet includes the original [fluid package](fluid/), [toolchain launcher](tools/blood) and [dependency lock](research/damping/package.lock) from [the v1.2.3 commit](https://github.com/orderandchaos-mkII/deluge-blood/tree/a8f4591673dee9df46d514628acce81c1624a735). The [original accuracy report](docs/ACCURACY.md#rotating-tank) is included as historical background with links to material outside the packet redirected to the tag. All research changes are applied in temporary workspaces. They leave the source copy intact. The packet contains no compiled programs or compiler distribution.

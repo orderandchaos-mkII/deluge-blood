@@ -1,0 +1,72 @@
+namespace shoot
+
+priv fn parameters(width: u64,shot: str,k: u64,mode: str) -> optics.RenderSettings fails { std.Malformed } {
+    let quality: optics.Quality = if mode == "preview" { .Preview } else if mode == "standard" || mode == "fast" || mode.starts_with("f-") { .Standard }
+        else if mode == "final" || mode == "target" || mode == "check" || mode == "detail" || mode == "fine" || mode.starts_with("d-") { .Final }
+        else { fail std.Malformed { at:4 } }
+    let p = setup(quality,width,mode)?
+    p.surface.floor = shot == "break"
+    p.surface.radius = 1.16
+    p.surface.centering = 0.52
+    if mode != "preview" { p.surface.smoothing = 5 }
+    p.transport.shadow_floor = 0.54
+    p.exposure.gain = if shot == "break" { 0.90f32 } else { 0.79f32 }
+    p.exposure.seed = 5069+k*239
+    if mode == "target" || mode == "check" {
+        p.exposure.seed = if mode == "target" { 92987+419*k } else { 184627+431*k }
+        p.exposure.samples = 128
+        p.exposure.noise_limit = 0.0
+        p.denoise_passes = 0
+    }
+    p
+}
+
+priv fn take(source: str,dest: str,shot: str,k: u64,width: u64,mode: str,reps: u64)
+        needs { std.sys.Fs,std.tasks.Tasks,std.sys.Clock,std.sys.Stdio }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError } {
+    let (h,xyz) = coordinates("$source/$shot-$k.xyz")?
+    let cfg = parameters(width,shot,k,mode)?
+    let height = cfg.exposure.height
+    let base = "$dest/$shot-$k-$width-$mode"
+    let workers = std.tasks.Tasks.width()
+    let view = cfg.prepare(xyz,h,liquid(shot),studio(shot),[])?
+    let workspace = optics.RenderWorkspace.new()
+    for rep in 0..reps {
+        let start = std.time.Timer.start()
+        if rep > 0 { cfg.refresh_parallel(mut workspace,mut view,xyz,[],h)? }
+        let prepared = start.elapsed_ns()
+        let rgb = cfg.render_parallel_with(view,Backdrop {})
+        let traced = start.elapsed_ns()
+        let image = optics.develop_with_parallel(rgb,width,height,.Aces)
+        let developed = start.elapsed_ns()
+        workspace.encode_png(image)
+        let end = start.elapsed_ns()
+        let pfm = optics.encode_pfm(rgb,width,height)
+        let checksum = std.hash.crc32(pfm)
+        for value in rgb { assert std.f32.is_finite(value) }
+        let crc = std.hash.crc32(workspace.png_bytes)
+        std.sys.Stdio.write_out("$shot\t$k\t$width\t$mode\t$rep\t$workers\t${xyz.len()/3}\t${view.volume.field.density.len()}\t$prepared\t${traced-prepared}\t${developed-traced}\t${end-developed}\t$end\t$checksum\t$crc\n")?
+        if rep == 0 && dest != "-" {
+            std.sys.Fs.write_atomic("$base.png",workspace.png_bytes)?
+            std.sys.Fs.write_atomic("$base.pfm",pfm)?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock }
+        fails { std.sys.IoError,std.Malformed,std.Overflow,deluge.SurfaceError } {
+    let args = std.os.args()
+    if args.len() != 3 && args.len() != 7 { fail std.Malformed { at:0 } }
+    let shot = args[2]
+    if shot != "break" && shot != "twist" { fail std.Malformed { at:2 } }
+    if args.len() == 3 {
+        if args[0] != "sim" { fail std.Malformed { at:0 } }
+        provide { std.tasks.PoolTasks } { snapshots(args[1],shot)? }
+        return
+    }
+    let k = std.num.parse_u64(args[3])?
+    let width = std.num.parse_u64(args[4])?
+    let reps = std.num.parse_u64(args[6])?
+    if k > 5 || width < 32 || width > 3840 || width%8 != 0 || reps < 1 { fail std.Malformed { at:3 } }
+    provide { std.tasks.PoolTasks } { take(args[0],args[1],shot,k,width,args[5],reps)? }
+}

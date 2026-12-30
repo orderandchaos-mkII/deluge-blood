@@ -1,0 +1,64 @@
+namespace judge
+
+priv struct Picture {
+    rgb: Vec<f32>
+    code: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Metrics {
+    linear: f64
+    display: f64
+    edge: f64
+    change: f64
+    large: f64
+}
+
+priv fn compare(p: Picture,ref: Picture,width: u64,mut previous: Vec<f64>) -> Metrics {
+    let n = p.rgb.len()
+    let height = n/(3*width)
+    assert n == ref.rgb.len() && n == 3*height*width
+    let linear = 0.0f64
+    let display = 0.0f64
+    let edge = 0.0f64
+    let change = 0.0f64
+    let large = 0u64
+    let has_previous = !previous.is_empty()
+    if !has_previous { previous = Vec.filled<f64>(n,0.0) }
+    assert previous.len() == n
+    for i in 0..n {
+        let r = p.rgb[i].to_f64()-ref.rgb[i].to_f64()
+        let d = p.code[i].to_f64()-ref.code[i].to_f64()
+        linear += r*r
+        display += d*d
+        if std.f64.abs(d) >= 16.0 { large += 1 }
+        let t = d-previous[i]
+        change += t*t
+        previous[i] = d
+        if i%(3*width) >= 3 {
+            let dx = d-previous[i-3]
+            edge += dx*dx
+        }
+        if i >= 3*width {
+            let dy = d-previous[i-3*width]
+            edge += dy*dy
+        }
+    }
+    let edges = 3*(width*(height-1)+height*(width-1))
+    Metrics { linear:std.f64.sqrt(linear/n.to_f64()),display:std.f64.sqrt(display/n.to_f64()),
+              edge:std.f64.sqrt(edge/edges.to_f64()),large:100.0*large.to_f64()/n.to_f64(),
+              change:if has_previous { std.f64.sqrt(change/n.to_f64()) } else { -1.0 } }
+}
+
+test "spatial and temporal errors distinguish constant shifts and flicker" {
+    let a = Picture { rgb:Vec.filled<f32>(12,0.0),code:Vec.filled<u8>(12,3u8) }
+    let b = Picture { rgb:Vec.filled<f32>(12,1.0),code:Vec.filled<u8>(12,19u8) }
+    let old = Vec.new<f64>()
+    let d = compare(a,b,2,mut old)
+    assert d.linear == 1.0 && d.display == 16.0 && d.large == 100.0 && d.edge == 0.0 && d.change < 0.0
+    assert compare(a,b,2,mut old).change == 0.0
+    assert compare(b,a,2,mut old).change == 32.0
+    for i in 0..6u64 { b.code[i] = 3u8 }
+    let stripe = compare(b,a,2,mut old)
+    assert std.f64.abs(stripe.edge-std.f64.sqrt(128.0)) < 1.0e-12
+}

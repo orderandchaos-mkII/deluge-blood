@@ -1,6 +1,6 @@
 namespace optics
 
-@derive(Copy, std.Json)
+@derive(Copy, Eq, std.Json)
 pub enum Quality { Preview, Standard, Final }
 
 /// Independent knobs for surface reconstruction, ray sampling and lighting.
@@ -42,6 +42,29 @@ pub fn RenderSettings.new(quality: Quality,width: u64,height: u64) -> RenderSett
     }
 }
 
+/// Camera preview on Standard geometry and lighting. A prepared Standard
+/// view can be shared unchanged when switching between the two settings.
+pub fn RenderSettings.fast(width: u64,height: u64) -> RenderSettings {
+    let settings = RenderSettings.new(.Standard,width,height)
+    settings.exposure.samples = 2
+    settings.exposure.min_samples = 2
+    settings.exposure.noise_limit = 0.0
+    settings.denoise_passes = 1
+    settings
+}
+
+/// Extra samples and a narrower filter for small specular highlights.
+/// Uses the same surface, illumination and interface budget as Final.
+pub fn RenderSettings.detail(width: u64,height: u64) -> RenderSettings {
+    let settings = RenderSettings.new(.Final,width,height)
+    settings.exposure.samples = 64
+    settings.exposure.min_samples = 16
+    settings.exposure.noise_limit = 0.006
+    settings.denoise_passes = 1
+    settings.denoise_sigma = 0.85
+    settings
+}
+
 /// Expose and optionally filter one frame. Temporal history is opt-in
 /// through SvgfHistory so a single render never keeps stale camera data.
 pub fn RenderSettings.render_parallel(settings: RenderSettings, view: View) -> Vec<f32> needs { std.tasks.Tasks } {
@@ -52,7 +75,9 @@ pub fn RenderSettings.render_parallel_with<T: Texture + std.Shareable>(settings:
     -> Vec<f32> needs { std.tasks.Tasks } {
     if settings.denoise_passes == 0 { return view.expose_with(settings.exposure,shader) }
     let aovs = view.expose_aov_with(settings.exposure,shader)
-    denoise_atrous_svgf_parallel(aovs,settings.denoise_passes,settings.denoise_sigma,32.0,0.20)
+    let filter = WaveletScratch {}
+    filter_capture(settings,mut aovs,mut filter)
+    aovs.beauty
 }
 
 /// Serial counterpart to `RenderSettings.render_parallel`.
@@ -63,7 +88,9 @@ pub fn RenderSettings.render_serial(settings: RenderSettings, view: View) -> Vec
 pub fn RenderSettings.render_serial_with<T: Texture>(settings: RenderSettings,view: View,shader: T) -> Vec<f32> {
     if settings.denoise_passes == 0 { return view.expose_serial_with(settings.exposure,shader) }
     let aovs = view.expose_aov_serial_with(settings.exposure,shader)
-    denoise_atrous_svgf(aovs,settings.denoise_passes,settings.denoise_sigma,32.0,0.20)
+    let filter = WaveletScratch {}
+    filter_capture_serial(settings,mut aovs,mut filter)
+    aovs.beauty
 }
 
 /// Reuse the returned view for multiple exposures, cameras or material colours.

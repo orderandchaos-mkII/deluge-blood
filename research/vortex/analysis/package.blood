@@ -1,0 +1,1 @@
+Package { name: "scores", entry: "scores.main" }

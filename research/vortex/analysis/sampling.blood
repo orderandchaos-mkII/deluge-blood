@@ -1,0 +1,95 @@
+namespace scores
+
+// Secondary timing checks. The release reports the grid before the last
+// move and the marker velocity after it. Give it the better of the two
+// spatial samples, and use both nominal and shifted wave measurements.
+priv fn alignment(rows: [Row],water: [WavePair]) -> str {
+    let out = "test\tgroup\tbaseline\tcomparison\t$TOTALS"
+    for group in ["regular","jitter"] {
+        let base = Vec.new<f64>()
+        let alt = Vec.new<f64>()
+        for j in 0..rows.len()/4 {
+            let a = rows[j*4]
+            if (a.seed == 0) != (group == "regular") { continue }
+            base.push(std.num.min(a.values[11],a.values[13]))
+            alt.push(rows[j*4+3].values[11])
+        }
+        compare(mut out,"vortex\t$group\trelease_best_position\ttrial_current",mut base,mut alt)
+    }
+    for force in ["all","gravity","capillary","both"] {
+        for check in 0..6u64 {
+            let base = Vec.new<f64>()
+            let alt = Vec.new<f64>()
+            let name = ["release_nominal\trelease_forward","trial_nominal\ttrial_forward",
+                        "release_forward\ttrial_nominal"][check%3]
+            let test_type = if check < 3 { "slope_consistency" } else { "wave_velocity" }
+            let current = if check < 3 { 13u64 } else { 18u64 }
+            let forward = if check < 3 { 16u64 } else { 19u64 }
+            for r in water {
+                if force != "all" && force != FORCES[r.key.kind] { continue }
+                if check%3 == 0 {
+                    base.push(r.base[current])
+                    alt.push(r.base[forward])
+                } else if check%3 == 1 {
+                    base.push(r.trial[current])
+                    alt.push(r.trial[forward])
+                } else {
+                    base.push(r.base[forward])
+                    alt.push(r.trial[current])
+                }
+            }
+            compare(mut out,"$test_type\t$force\t$name",mut base,mut alt)
+        }
+    }
+    out
+}
+
+priv fn fine_cases() -> Vec<str> {
+    let keys = Vec.new<str>()
+    for n in [80u64,96] {
+        for seed in [0u64,93871] {
+            keys.push("$n $seed release volume unit 4")
+            keys.push("$n $seed history laplace unit 4")
+        }
+    }
+    keys
+}
+
+priv fn picked(keys: [str],rows: [Row],key: str) -> [f64;23] fails { std.Malformed } {
+    for i in 0..keys.len() {
+        if keys[i] == key { return rows[i].values }
+    }
+    fail std.Malformed { at:keys.len() }
+}
+
+priv fn refinement(dev: [str],old: [Row],new_keys: [str],data: str,rss: str) -> str fails { std.Malformed,std.Overflow } {
+    let keys = fine_cases()
+    if keys.len() != new_keys.len() { fail std.Malformed { at:0 } }
+    for i in 0..keys.len() { if keys[i] != new_keys[i] { fail std.Malformed { at:i } } }
+    let fine = parse(data,keys)?
+    let peaks = [0.0f64;8]
+    if rss != "" {
+        let lines = table(rss,"n\tseed\tmethod\tpeak_rss_bytes",8)?
+        for i in 0..8u64 {
+            let method = if i%2 == 0 { "release" } else { "history" }
+            let x = sample(lines[i+1],4,method)?
+            if x[0] != fine[i].n.to_f64() || x[1] != fine[i].seed.to_f64() ||
+                x[3] <= 0.0 || !integer(x[3],1_099_511_627_776) { fail std.Malformed { at:i } }
+            peaks[i] = x[3]/1048576.0
+        }
+    }
+    let out = "n,seed,steps,markers,method,particle_l2,face_l2,energy_ratio,max_missing,peak_rss_mib\n"
+    let k = 0u64
+    for n in [16u64,32,48,64,80,96] {
+        for seed in [0u64,93871] {
+            for name in ["release volume","history laplace"] {
+                let key = "$n $seed $name unit 4"
+                let x = if n < 80 { picked(dev,old,key)? } else { picked(keys,fine,key)? }
+                let mem = if n >= 80 && rss != "" { "${peaks[k]}" } else { "" }
+                out.push("$n,$seed,${8*n},${2*n*n*n},$name,${x[11]},${x[12]},${x[17]},${x[10]},$mem\n")
+                if n >= 80 { k += 1 }
+            }
+        }
+    }
+    out
+}

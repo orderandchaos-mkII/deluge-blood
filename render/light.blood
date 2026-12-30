@@ -217,6 +217,25 @@ priv fn reflected_background<T: Texture>(scene: Environment, start: Ray, shader:
     (ZERO,travel)
 }
 
+// Delay the backdrop shader when an opaque box or sky is behind the
+// first liquid surface. A mesh, instance, glass back face or reflected
+// card can change which medium is visible and must be resolved first.
+priv fn trace_segment<T: Texture>(viewer: View,r: Ray,primary: bool,shader: T,
+                                 epsilon: f32,limit: f32) -> (Background,V3,Option<Crossing>) {
+    let scene = viewer.scene
+    let (id,t) = nearest_box(scene,r)
+    if (primary || scene.cards.is_empty()) && scene.instances.is_empty() && scene.meshes.is_empty() &&
+       (id == 0 || scene.objects[id-1].transmission == 0.0) {
+        let hit = viewer.volume.intersect(r,epsilon,std.num.min(limit,t))
+        if hit.is_some() { return (Background { t },ZERO,hit) }
+        let (bg,face) = shade_background(scene,r,primary,shader,id,t)
+        return (bg,face,.None)
+    }
+    let (bg,face) = shade_background(scene,r,primary,shader,id,t)
+    if bg.transmission > 0.0 && face.dot(r.direction) > 0.0 { return (bg,face,.None) }
+    (bg,face,viewer.volume.intersect(r,epsilon,std.num.min(limit,bg.t)))
+}
+
 priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, fi: FoamIndex,
                               mut state: u64, shader: T, initial: Option<FirstHit>) -> V3 {
     let surf = viewer.volume
@@ -233,8 +252,7 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
         let (bg,geometric,hit) = if bounce == 0 && initial is .Some(first) {
             (first.background,first.geometric,first.liquid)
         } else {
-            let (bg,face) = background_hit(scene,r,bounce == 0,shader)
-            (bg,face,surf.intersect(r,epsilon,std.num.min(limit,bg.t)))
+            trace_segment(viewer,r,bounce == 0,shader,epsilon,limit)
         }
         limit = scene.far_clip
         // A ray headed out through the back face of closed glass is
@@ -372,13 +390,12 @@ priv fn trace_path<T: Texture>(viewer: View, primary: Ray, bead: Option<Bead>, f
             if inside {
                 // Include the reflected part of the exit interface. Estimate
                 // its in-medium return along the next internal chord.
-                let next = surf.intersect(ray_out,epsilon,travel)
-                let len = if next is .Some(boundary) { boundary.t } else { travel }
+                let len = crossing_distance(surf,ray_out,epsilon,travel) ?? travel
                 let sigma = medium_sigma(viewer.pigment,fluid.extinction,ray_out,len)
                 let weight = transmittance(sigma,len)
                 let source = medium_source(viewer.pigment,fluid,sigma).scale(illumination(viewer.light,p))
                 returning = returning.hadamard(weight).add(source.hadamard(ONE.sub(weight)))
-            } else if bounce == 0 && settings.reflection_distance > 0.0 && surf.intersect(ray_out,epsilon,std.num.min(settings.reflection_distance,travel)).is_some() {
+            } else if bounce == 0 && settings.reflection_distance > 0.0 && crossing_distance(surf,ray_out,epsilon,std.num.min(settings.reflection_distance,travel)).is_some() {
                 returning = returning.mix(fluid.return_color,settings.reflection_occlusion)
             }
             light = light.mad(throughput.hadamard(returning),spec)

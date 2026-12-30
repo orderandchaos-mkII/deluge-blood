@@ -1,0 +1,146 @@
+namespace shoot
+
+priv const SETS: [str;5] = ["preview","fast","standard","final","detail"]
+priv const WIDTH: u64 = 240
+priv const HEIGHT: u64 = 150
+
+priv fn position(shot: str,pose: u64) -> optics.Lens {
+    let l = studio(shot).projection.lens
+    if pose == 2 { return l }
+    let at = if shot == "break" { optics.v3(0.067,0.438,0.093) } else { optics.v3(-0.016,0.445,0.303) }
+    let (s,c) = std.f32.sin_cos((pose.to_f32()-2.0)*std.f32.PI/15.0)
+    let x = l.eye.x-at.x
+    let y = l.eye.y-at.y
+    let eye = optics.v3(at.x+c*x-s*y,at.y+s*x+c*y,l.eye.z)
+    optics.Lens.look_at(eye,at,optics.v3(0.0,0.0,1.0),l.focal,l.cx,l.cy)
+}
+
+priv fn picture(move rgb: Vec<f32>) -> Picture {
+    let p = optics.develop_with(rgb,WIDTH,HEIGHT,.Aces)
+    Picture { rgb,code:p.pixels }
+}
+
+priv fn observation(shot: str,mode: str,pose: u64,m: Metrics,p: Picture,dst: str)
+        needs { std.sys.Stdio,std.sys.Fs } fails { std.sys.IoError } {
+    let file = optics.encode_pfm(p.rgb,WIDTH,HEIGHT)
+    let pfm = std.hash.crc32(file)
+    let rgb = std.hash.crc32(p.code)
+    for v in p.rgb { assert std.f32.is_finite(v) }
+    if pose == 2 && mode != "A-B" {
+        std.sys.Fs.write_atomic("$dst/$shot-3-240-$mode.pfm",file)?
+    }
+    std.sys.Stdio.write_out("$shot\t$mode\t$pose\t${m.linear}\t${m.display}\t${m.edge}\t${m.change}\t$pfm\t$rgb\n")?
+}
+
+priv fn scoring(shot: str,h: f32,xyz: [f32],dst: str)
+        needs { std.sys.Stdio,std.sys.Fs,std.tasks.Tasks }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
+    let mean = Vec.new<Picture>()
+    let a = parameters(WIDTH,shot,3,"target")?
+    let b = parameters(WIDTH,shot,3,"check")?
+    let view = a.prepare(xyz,h,liquid(shot),studio(shot),[])?
+    let old = Vec.new<f64>()
+    for i in 0..5u64 {
+        view.scene.projection.lens = position(shot,i)
+        let first = picture(a.render_parallel_with(view,Backdrop {}))
+        let other = picture(b.render_parallel_with(view,Backdrop {}))
+        let difference = compare(first,other,WIDTH,mut old)
+        observation(shot,"A-B",i,difference,first,dst)?
+        let avg = Vec.new<f32>()
+        for k in 0..first.rgb.len() { avg.push(0.5*first.rgb[k]+0.5*other.rgb[k]) }
+        mean.push(picture(avg))
+    }
+    for mode in SETS {
+        let cfg = parameters(WIDTH,shot,3,mode)?
+        let scene = cfg.prepare(xyz,h,liquid(shot),studio(shot),[])?
+        let work = optics.RenderWorkspace.new()
+        let linear = Vec.new<f32>()
+        let previous = Vec.new<f64>()
+        for i in 0..5u64 {
+            scene.scene.projection.lens = position(shot,i)
+            cfg.render_parallel_into_with(mut work,scene,mut linear,Backdrop {})?
+            let p = picture(linear.clone())
+            observation(shot,mode,i,compare(p,mean[i],WIDTH,mut previous),p,dst)?
+        }
+    }
+}
+
+priv struct Display {
+    work: optics.RenderWorkspace
+    linear: Vec<f32> = []
+    image: optics.Image
+    prepare: u64 = 0
+    total: u64 = 0
+}
+
+priv fn newly_prepared(cfg: optics.RenderSettings,mut view: optics.View,mut frame: Display,xyz: [f32],h: f32)
+        needs { std.sys.Clock,std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let start = std.time.Timer.start()
+    cfg.refresh_parallel(mut frame.work,mut view,xyz,[],h)?
+    frame.prepare = start.elapsed_ns()
+    frame.linear = cfg.render_parallel_with(view,Backdrop {})
+    frame.image = optics.develop_with_parallel(frame.linear,WIDTH,HEIGHT,.Aces)
+    frame.total = start.elapsed_ns()
+}
+
+priv fn cached(cfg: optics.RenderSettings,view: optics.View,mut frame: Display)
+        needs { std.sys.Clock,std.tasks.Tasks } fails { optics.Error } {
+    let start = std.time.Timer.start()
+    cfg.render_parallel_into_with(mut frame.work,view,mut frame.linear,Backdrop {})?
+    frame.image.develop_parallel(frame.linear,WIDTH,HEIGHT,.Aces)
+    frame.total = start.elapsed_ns()
+}
+
+priv fn measure(shot: str,mode: str,h: f32,xyz: [f32])
+        needs { std.sys.Stdio,std.sys.Clock,std.tasks.Tasks }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
+    let cfg = parameters(WIDTH,shot,3,mode)?
+    let live = cfg.prepare(xyz,h,liquid(shot),studio(shot),[])?
+    let still = cfg.prepare(xyz,h,liquid(shot),studio(shot),[])?
+    let fresh = Display { work:optics.RenderWorkspace.new(),image:optics.Image.black(1,1,3) }
+    let reuse = Display { work:optics.RenderWorkspace.new(),image:optics.Image.black(1,1,3) }
+    let workers = std.tasks.Tasks.width()
+    let hashes = [[0u32;2];5]
+    for k in 0..12u64 {
+        let pose = if k < 2 { 2u64 } else if k < 7 { k-2 } else { 11-k }
+        let lens = position(shot,pose)
+        live.scene.projection.lens = lens
+        still.scene.projection.lens = lens
+        if k < 7 {
+            newly_prepared(cfg,mut live,mut fresh,xyz,h)?
+            cached(cfg,still,mut reuse)?
+        } else {
+            cached(cfg,still,mut reuse)?
+            newly_prepared(cfg,mut live,mut fresh,xyz,h)?
+        }
+        let pfm = optics.encode_pfm(reuse.linear,WIDTH,HEIGHT)
+        assert pfm == optics.encode_pfm(fresh.linear,WIDTH,HEIGHT) && fresh.image.pixels == reuse.image.pixels
+        let code = [std.hash.crc32(pfm),std.hash.crc32(reuse.image.pixels)]
+        if k < 2 { continue }
+        if k < 7 { hashes[pose] = code }
+        else { assert hashes[pose] == code }
+        let order = if k < 7 { "fresh" } else { "cached" }
+        std.sys.Stdio.write_out("$shot\t$mode\t$pose\t$order\t$workers\t${fresh.total}\t${fresh.total-fresh.prepare}\t${reuse.total}\t${code[0]}\t${code[1]}\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio,std.sys.Clock }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "buffers" {
+        provide { std.tasks.PoolTasks } { buffer_pairs(args[1])? }
+        return
+    }
+    if args.len() != 3 || (args[0] != "quality" && args[0] != "timing") { fail std.Malformed { at:0 } }
+    let timing = args[0] == "timing"
+    if timing { std.sys.Stdio.write_out("scene\tsetting\tpose\tfirst\tworkers\trefresh_ns\ttrace_ns\tcached_ns\tcrc_pfm\tcrc_rgb\n")? }
+    else { std.sys.Stdio.write_out("scene\tsetting\tpose\tlinear_rms\trgb_rms\tedge_rms\tchange_rms\tcrc_pfm\tcrc_rgb\n")? }
+    for shot in ["break","twist"] {
+        let (h,xyz) = coordinates("${args[1]}/$shot-3.xyz")?
+        provide { std.tasks.PoolTasks } {
+            if timing {
+                for mode in SETS { measure(shot,mode,h,xyz)? }
+            } else { scoring(shot,h,xyz,args[2])? }
+        }
+    }
+}

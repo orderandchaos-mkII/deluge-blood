@@ -1,0 +1,51 @@
+namespace guide
+
+priv fn error_bar(kind: str,x: f64) -> str fails { std.Malformed } {
+    // Use one fixed range on all panels. Refuse a clipped bar.
+    if x > 0.12 { fail std.Malformed { at:0 } }
+    let width = fixed(100.0*x/0.12,3)
+    let pct = fixed(x*100.0,2)
+    "<span class='errorBar $kind'><i aria-hidden='true'><b style='width:$width%'></b></i><strong>$pct%</strong></span>"
+}
+
+priv fn schedules(data: str) -> str fails { std.Malformed } {
+    let lines = std.text.lines(data)
+    if lines.len() != 41 || lines[0] != "n\tnu\tschedule\texact\tmarker_l2\tface_l2\tabs_gap\tretained\tspeed_l2\tdirection_l2" {
+        fail std.Malformed { at:0 }
+    }
+    let modes = ["fixed","block_sl","block_ls","alt_sl","alt_ls"]
+    let labels = ["Fixed","Blocks · short first","Blocks · long first","Alternate · short first","Alternate · long first"]
+    let out = choices("cells","Cells across",["16","32"],1)
+    out.push(choices("rate","Viscosity · m²/s",["Off","1/1024","1/256","1/128"],2))
+    out.push(choices("where","Velocity error",["Markers","Grid faces"],0))
+    for g in 0..2u64 {
+        let n = 16u64*(g+1)
+        let steps = n*8
+        for v in 0..4u64 {
+            let nu = [0.0f64,1.0,4.0,8.0][v]/1024.0
+            let goal = std.f64.exp(-8.0*std.f64.PI*std.f64.PI*nu)
+            let pct = fixed(goal*100.0,2)
+            out.push("<div class='runSet grid$g rate$v'><p><strong>$steps steps</strong> · 2 s · Energy target <strong>$pct%</strong></p>")
+            out.push("<div class='run head'><span>Step order</span><span>Energy left</span><span>Error</span></div>")
+            for m in 0..5u64 {
+                let i = 1+20*g+5*v+m
+                let r = std.text.split(lines[i],"\t")
+                if r.len() != 10 || r[0] != "$n" || number(r[1])? != nu || r[2] != modes[m] ||
+                   std.f64.abs(number(r[3])?-goal) > 1.0e-9 { fail std.Malformed { at:i } }
+                let left = fixed(100.0*number(r[7])?,2)
+                let marker = error_bar("atMarker",number(r[4])?)?
+                let grid = error_bar("atFace",number(r[5])?)?
+                let restarts = if m == 0 { "No resets" } else if m <= 2 { "${n-1} resets" } else { "${steps-1} resets" }
+                out.push("<div class='run'><span>${labels[m]}<small>$restarts</small></span><span>$left%</span>$marker$grid</div>")
+            }
+            out.push("</div>")
+        }
+    }
+    out
+}
+
+test "the time step comparison needs all five schedules and a common error scale" {
+    assert (try schedules("")).is_err()
+    assert (try error_bar("atFace",0.12)).is_ok()
+    assert (try error_bar("atFace",0.12001)).is_err()
+}

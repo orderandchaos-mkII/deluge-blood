@@ -1,0 +1,176 @@
+namespace deluge
+
+priv fn closed_roll(g: Grid,nu: f32) -> EnclosedFlow fails { Error } {
+    EnclosedFlow.new(g,EnclosedOptions { viscosity:nu }) { _,y,z =>
+        let (sy,cy) = std.f32.sin_cos(std.f32.PI*y)
+        let (sz,cz) = std.f32.sin_cos(std.f32.PI*z)
+        [0.0f32,sy*cz,-cy*sz]
+    }?
+}
+
+test "enclosed state enforces marker count and rejects bad velocities or time steps before drift" {
+    let g = Grid.new(0.25,1.0,1.0,0.125)
+    let flow = closed_roll(g,0.0)?
+    assert flow.state().particles.len() == 1024 && flow.last_step() == 0.0 && flow.projection_step() == 0.0
+    let bad = std.f32.from_bits(0x7fc00000u32)
+    let dt = g.h/4.0
+    for _ in 0..2u64 {
+        let before = flow.save_checkpoint()?
+        for value in [bad,-1.0f32,0.0,3.0,std.f32.from_bits(1u32)] {
+            assert (try flow.step(value)) is .Err(Error { kind:.InvalidStep })
+            assert flow.save_checkpoint()? == before
+        }
+        assert dt < flow.step_bound(0.60)
+        flow.step(dt)?
+        assert flow.state().wet == 128 && flow.state().stats.sealed_regions == 1
+    }
+    assert flow.state().time == 2.0*dt.to_f64() && flow.last_step() == dt
+    assert (try closed_roll(g,-0.1)) is .Err(Error { kind:.InvalidOptions })
+    let v = try EnclosedFlow.new(g,EnclosedOptions {}) { _,_,_ => [0.0f32,bad,0.0] }
+    assert v is .Err(Error { kind:.InvalidOptions })
+    let invalid = g
+    invalid.size += 1
+    assert (try closed_roll(invalid,0.0)) is .Err(Error { kind:.InvalidGrid })
+}
+
+test "enclosed checkpoint covers APIC, pressure, changing the interval and pending volume correction" {
+    let g = Grid.new(0.25,1.0,1.0,0.125)
+    let flow = closed_roll(g,0.00390625)?
+    let init = flow.save_checkpoint()?
+    assert init[..4] == ENC1_MAGIC
+    let dt = g.h/4.0
+    let from_zero = EnclosedFlow.from_checkpoint(init)?
+    for _ in 0..5u64 { flow.step(dt)?; from_zero.step(dt)? }
+    let bytes = flow.save_checkpoint()?
+    assert bytes == from_zero.save_checkpoint()?
+    let other = EnclosedFlow.from_checkpoint(bytes)?
+    assert other.save_checkpoint()? == bytes && other.last_step() == dt
+    assert other.projection_step() == dt*(2.0/3.0)
+    assert other.state().wet == 0 && other.state().particles.len() == 1024
+    assert other.last.len() == 12*1024 && other.solver.gradients.len() == 9*1024
+    let nonzero = false
+    for x in other.solver.surface_pressure.defect { if x != 0.0 { nonzero = true } }
+    assert nonzero
+    for step in [dt,dt,dt*0.5,dt*0.5,dt,dt] {
+        let impulse = if step == other.last_step() { step*(2.0/3.0) } else { step }
+        flow.step(step)?
+        other.step(step)?
+        assert other.projection_step() == impulse && flow.projection_step() == impulse
+        assert EnclosedFlow.from_checkpoint(flow.save_checkpoint()?)?.projection_step() == impulse
+        assert other.last_step() == step && other.state().velocity == flow.state().velocity
+        assert flow.save_checkpoint()? == other.save_checkpoint()?
+    }
+}
+
+test "enclosed boot on a step change ignores both history stencils and the old displacement field" {
+    let flow = closed_roll(Grid.new(0.25,1.0,1.0,0.125),0.0)?
+    flow.step(0.03125)?
+    let other = EnclosedFlow.from_checkpoint(flow.save_checkpoint()?)?
+    std.slice.fill(mut other.last,10.0)
+    std.slice.fill(mut other.solver.surface_pressure.defect,0.0)
+    // A constant-step attempt must check the extrapolation, before any mutation.
+    let before = other.save_checkpoint()?
+    assert (try other.step(0.03125)) is .Err(Error { kind:.InvalidStep })
+    assert before == other.save_checkpoint()?
+    flow.step(0.015625)?
+    other.step(0.015625)?
+    assert flow.save_checkpoint()? == other.save_checkpoint()?
+}
+
+test "enclosed rest and lattice jitter remain stationary with stable marker labels" {
+    let g = Grid.new(0.5,0.5,0.5,0.0625)
+    for seed in [Seeding.Lattice,Seeding.Stratified { seed:7,jitter:0.72 }] {
+        let flow = EnclosedFlow.new(g,EnclosedOptions { seeding:seed }) { _,_,_ => [0.0f32;3] }?
+        let frame = flow.state().snapshot()
+        for _ in 0..5u64 { flow.step(0.005)? }
+        assert flow.state().speed() == 0.0 && frame.xyz == flow.state().snapshot().xyz
+        assert flow.state().wet == 512 && flow.state().stats.final_rms == 0.0
+        let closed = EnclosedFlow.from_checkpoint(flow.save_checkpoint()?)?
+        assert closed.save_checkpoint()? == flow.save_checkpoint()?
+    }
+}
+
+test "enclosed pooled and serial steps match even after a restart" {
+    // At the cutoffs for both the banded transfer (65,536 markers)
+    // and the multigrid projection (8,192 cells).
+    let g = Grid.new(0.25,1.0,1.0,0.03125)
+    let a = closed_roll(g,0.00390625)?
+    let b = closed_roll(g,0.00390625)?
+    let dt = g.h/4.0
+    assert a.state().particles.len() == 65536
+    for _ in 0..3u64 {
+        a.step(dt)?
+        assert a.state().wet == 8192
+        provide { std.tasks.PoolTasks } { b.step_parallel(dt)? }
+        assert a.state().velocity == b.state().velocity
+        assert a.state().pressure == b.state().pressure && a.solver.gradients == b.solver.gradients
+        assert a.state().snapshot().xyz == b.state().snapshot().xyz && a.last == b.last
+    }
+    let c = EnclosedFlow.from_checkpoint(b.save_checkpoint()?)?
+    provide { std.tasks.PoolTasks } { c.step_parallel(dt)? }
+    a.step(dt)?
+    assert c.state().snapshot().xyz == a.state().snapshot().xyz && c.state().velocity == a.state().velocity
+    assert c.state().pressure == a.state().pressure && c.solver.gradients == a.solver.gradients && c.last == a.last
+}
+
+test "enclosed restart rejects a regular checkpoint and checks the history beyond its checksum" {
+    let g = Grid.new(0.25,1.0,1.0,0.125)
+    let a = closed_roll(g,0.0)?
+    a.step(0.015625)?
+    assert (try EnclosedFlow.from_checkpoint(a.state().save_checkpoint())).is_err()
+    let bytes = a.save_checkpoint()?
+    let old = Solver.new(g,0,Options {})
+    assert (try old.load_checkpoint(bytes)).is_err()
+    for n in [0u64,4,12,bytes.len()-1] {
+        assert (try EnclosedFlow.from_checkpoint(bytes[..n])).is_err()
+    }
+    let raw = unpack_checkpoint(bytes)?
+    let base = 68+60*a.state().particles.len()+4*g.size
+    for pos in [0u64,8,16,24,32,40,44,52,60,68,base,base+4,base+8,base+12,base+24,base+36,base+40,base+44,raw.len()-4] {
+        let bad = raw.clone()
+        let count = if pos == 0 || pos == 8 || pos == 16 || pos == 24 || pos == 32 { 8u64 } else { 4u64 }
+        std.slice.fill(mut bad.slice_mut(pos,pos+count),255u8)
+        assert (try EnclosedFlow.from_checkpoint(pack_checkpoint(ENC1_MAGIC,bad))).is_err()
+    }
+    assert (try EnclosedFlow.from_checkpoint(pack_checkpoint(ENC1_MAGIC,raw[..raw.len()-1]))).is_err()
+}
+
+// A motion test as well as restart and layout checks. This is the
+// inviscid one-roll solution in docs/ACCURACY.md, sampled where the
+// particles actually arrived. The period at the centre is two seconds.
+test "enclosed rotation keeps velocity close to the analytic field after one central period" {
+    // The analytic field is independent of x. Use the thinnest slab
+    // and keep all 16 × 16 cells in the plane of rotation.
+    let g = Grid.new(0.125,1.0,1.0,0.0625)
+    let flow = closed_roll(g,0.0)?
+    for _ in 0..128u64 { flow.step(0.015625)? }
+    let s = flow.state()
+    assert s.time == 2.0 && s.particles.len() == 4096 && s.wet == 512
+    let err = 0.0f64
+    let ref = 0.0f64
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        let (sy,cy) = std.f64.sin_cos(std.f64.PI*p.y.to_f64())
+        let (sz,cz) = std.f64.sin_cos(std.f64.PI*p.z.to_f64())
+        let u = p.vx.to_f64()
+        let v = p.vy.to_f64()-sy*cz
+        let w = p.vz.to_f64()+cy*sz
+        err += u*u+v*v+w*w
+        ref += sy*sy*cz*cz+cy*cy*sz*sz
+    }
+    assert ref > 0.0 && err < 0.03*0.03*ref
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_enclosed(mut flow: EnclosedFlow,dt: f32) fails { Error } {
+    let tick = flow.state().tick
+    assert dt < flow.step_bound(0.65)
+    flow.step(dt)?
+    assert flow.state().tick == tick+1
+}
+
+test "enclosed step reuses the marker history and pressure workspace after warmup" {
+    let flow = closed_roll(Grid.new(0.25,1.0,1.0,0.0625),0.0)?
+    for _ in 0..3u64 { flow.step(0.00390625)? }
+    warmed_enclosed(mut flow,0.00390625)?
+}

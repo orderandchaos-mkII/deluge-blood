@@ -1,0 +1,91 @@
+// Sensitivity to controls exposed by the current release. Paired by
+// flow and seed for step/grid changes, by group for layout changes.
+namespace scores
+
+priv fn layout_rotation(rows: [Row],arm: u64,k: u64,mut base: Vec<f64>,mut alt: Vec<f64>) {
+    for i in 0..rows.len()/4 {
+        let a = rows[4*i+arm]
+        if a.seed != 0 { continue }
+        let seeds = Vec.new<f64>()
+        for j in 0..rows.len()/4 {
+            let b = rows[4*j+arm]
+            if b.n == a.n && b.flow == a.flow && b.rate == a.rate && b.seed != 0 {
+                seeds.push(metric(b,k))
+            }
+        }
+        assert seeds.len() == 4
+        base.push(metric(a,k))
+        alt.push(median(mut seeds))
+    }
+    assert base.len() == 12
+}
+
+priv fn layout_wave(rows: [WavePair],arm: u64,k: u64,mut base: Vec<f64>,mut alt: Vec<f64>) {
+    for a in rows {
+        if a.key.seed != 0 { continue }
+        let seeds = Vec.new<f64>()
+        for b in rows {
+            if b.key.n == a.key.n && b.key.kind == a.key.kind && b.key.layers == a.key.layers && b.key.seed != 0 {
+                seeds.push(if arm == 0 { b.base[k] } else { b.trial[k] })
+            }
+        }
+        assert seeds.len() == 2
+        base.push(if arm == 0 { a.base[k] } else { a.trial[k] })
+        alt.push(median(mut seeds))
+    }
+    assert base.len() == 12
+}
+
+priv fn resolution(rows: [Row],arm: u64,which: u64,jitter: bool,k: u64,mut base: Vec<f64>,mut alt: Vec<f64>) {
+    let left_n = if which == 2 { 40u64 } else { 24u64 }
+    let right_n = if which == 1 { 40u64 } else { 24u64 }
+    let right_rate = if which == 0 { 8u64 } else { 4u64 }
+    let other = if which == 2 { 3u64 } else { arm }
+    for i in 0..rows.len()/4 {
+        let a = rows[4*i+arm]
+        if a.n != left_n || a.rate != 4 || (a.seed != 0) != jitter { continue }
+        base.push(metric(a,k))
+        for j in 0..rows.len()/4 {
+            let b = rows[4*j+other]
+            if b.n == right_n && b.rate == right_rate && b.flow == a.flow && b.seed == a.seed {
+                alt.push(metric(b,k))
+            }
+        }
+        assert alt.len() == base.len()
+    }
+    assert base.len() == (if jitter { 16u64 } else { 4u64 })
+}
+
+priv fn settings(rows: [Row],water: [WavePair]) -> str {
+    let out = "test\tsolver\tplacement\tleft\tright\tmetric\tpairs\tlower\thigher\tleft_median\tright_median\tmedian_paired_reduction\tleft_max\tright_max\n"
+    for arm in [0u64,3] {
+        let solver = if arm == 0 { "release" } else { "trial" }
+        let key = "$solver\tpaired\tlattice\tjitter_median"
+        for k in [0u64,1,2,7] {
+            let base = Vec.new<f64>()
+            let alt = Vec.new<f64>()
+            layout_wave(water,arm,k,mut base,mut alt)
+            compare(mut out,"wave\t$key\t${WAVE_METRICS[k]}",mut base,mut alt)
+        }
+        for k in 0..5u64 {
+            let base = Vec.new<f64>()
+            let alt = Vec.new<f64>()
+            layout_rotation(rows,arm,k,mut base,mut alt)
+            compare(mut out,"vortex\t$key\t${METRICS[k]}",mut base,mut alt)
+            for which in 0..3u64 {
+                if which == 2 && arm != 0 { continue }
+                let name = if which == 2 { "release_to_trial" } else { solver }
+                let left = if which == 2 { "40_h/4" } else { "24_h/4" }
+                let right = ["24_h/8","40_h/4","24_h/4"][which]
+                for jitter in [false,true] {
+                    let group = if jitter { "jitter" } else { "lattice" }
+                    let a = Vec.new<f64>()
+                    let b = Vec.new<f64>()
+                    resolution(rows,arm,which,jitter,k,mut a,mut b)
+                    compare(mut out,"vortex\t$name\t$group\t$left\t$right\t${METRICS[k]}",mut a,mut b)
+                }
+            }
+        }
+    }
+    out
+}

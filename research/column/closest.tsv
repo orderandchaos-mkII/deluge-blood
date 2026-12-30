@@ -1,0 +1,7 @@
+domain	cells	benchmark_closest	alternative_closest	omissions_apic	omissions_flip98	omissions_filtered	omissions_tied
+slice	12	APIC	FLIP98	5	1	3	0
+slice	24	filtered	filtered	0	0	9	0
+slice	48	APIC	APIC	9	0	0	0
+square	12	FLIP98	APIC	2	3	4	0
+square	24	filtered	filtered	0	0	9	0
+square	48	APIC	APIC	9	0	0	0

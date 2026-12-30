@@ -1,0 +1,13 @@
+scene	setting	linear_rms	rgb_rms	edge_rms	change_rms	below_preview	below_standard	below_final
+break	A-B	0.0232	6.1575	8.7391	8.7431	-	-	-
+break	preview	0.2679	47.6331	45.5383	50.9014	0	0	0
+break	fast	0.1639	30.8306	31.9918	37.3245	4	0	0
+break	standard	0.1150	26.8010	29.0985	32.8646	4	0	0
+break	final	0.0521	14.3133	18.5552	19.6835	4	4	0
+break	detail	0.0276	7.9663	11.0368	11.1311	4	4	4
+twist	A-B	0.0093	3.4561	4.9027	4.6661	-	-	-
+twist	preview	0.1289	33.1534	34.1573	41.4699	0	0	0
+twist	fast	0.0712	18.9614	21.1376	24.9515	4	0	0
+twist	standard	0.0595	17.2011	19.3232	22.9059	4	0	0
+twist	final	0.0234	9.2142	11.8729	12.3846	4	4	0
+twist	detail	0.0115	4.8861	6.7470	6.5565	4	4	4

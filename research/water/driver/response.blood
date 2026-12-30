@@ -1,0 +1,189 @@
+// A standing wave starts from the flat crossing. Set initial velocities
+// only after all position changes, using the same potential for every arm.
+namespace waves
+
+priv const RESPONSE_HEADER: str = "n\twidth\tseed\tlayout\tforce\tamplitude\tmarkers\tperiod\tintervals\tcycle\tstrength\tlead\theight_error\tphase_error\trms\tmaximum\tpeak\tclock_error\n"
+
+priv fn force_settings(kind: str) -> Physics {
+    assert kind == "gravity" || kind == "capillary" || kind == "both"
+    Physics { gravity:kind != "capillary",tension:kind != "gravity",viscosity:false,tight:true }
+}
+
+priv fn pool_mode(physics: Physics,amp: f64) -> TankMode {
+    let length = L.to_f64()
+    let depth = length*0.5
+    let k = std.f64.PI/length
+    let g = if physics.gravity { 9.81f32 } else { 0.0f32 }
+    let sigma = if physics.tension { SIGMA } else { 0.0f32 }
+    let e = std.f64.exp(k*depth)
+    let th = (e-1.0/e)/(e+1.0/e)
+    let omega = std.f64.sqrt((g.to_f64()+sigma.to_f64()*k*k)*k*th)
+    let a = amp*length
+    TankMode { kx:0.0,ky:k,k,depth,amplitude:a,omega,scale:a*omega/(e-1.0/e),fastest:a*omega/th }
+}
+
+priv fn launch_pool(mut s: deluge.Solver,m: TankMode,sign: f32) {
+    for j in 0..s.particles.len() {
+        let p = s.particles.at(j)
+        let v = tank_velocity(m,p.x.to_f64(),p.y.to_f64(),p.z.to_f64())
+        p.vx = sign*v[0]
+        p.vy = sign*v[1]
+        p.vz = sign*v[2]
+        s.particles.put(j,p)
+    }
+    assert s.speed().to_f64() <= m.fastest*1.000001 && (s.speed() > 0.0) == (sign != 0.0)
+}
+
+priv struct WaveTrial {
+    seed: u64
+    design: str
+    kind: str
+    amp: f64
+    n: u64 = 16
+    width: u64 = 4
+    rate: u64 = 1
+}
+
+priv struct WaveTrace {
+    history: History
+    count: u64
+    period: f64
+    start: f64
+    peaks: [f64;4] = [0.0;4]
+    clocks: [f64;4] = [0.0;4]
+}
+
+priv fn trial_id(run: WaveTrial,h: WaveTrace) -> str {
+    let box = "${run.n}\t${run.width}\t${run.seed}\t${run.design}\t${run.kind}\t${run.amp}"
+    "$box\t${h.count}\t${h.period}\t${h.history.intervals}"
+}
+
+priv fn velocity_signal(s: deluge.Solver,m: TankMode) -> f64 {
+    let p = s.particles.view_of()
+    let sum = 0.0f64
+    for i in 0..p.y.len() {
+        sum += std.f64.sin(m.ky*p.y[i].to_f64())*p.vy[i].to_f64()
+    }
+    -2.0*m.depth*m.ky*sum/(m.amplitude*m.omega*p.y.len().to_f64())
+}
+
+priv fn wave_trace(run: WaveTrial,sign: f32,measure_velocity: bool) -> WaveTrace {
+    assert sign == 1.0 || sign == -1.0 || sign == 0.0
+    let box = PoolBox { n:run.n,width:run.width,layers:run.n }
+    let f = force_settings(run.kind)
+    let s = start_layout(box,run.seed,f,run.design)
+    let fit = s.fit_initial(updates(run.design))
+    assert std.f64.is_finite(fit.after)
+    let m = pool_mode(f,run.amp)
+    launch_pool(mut s,m,sign)
+    let period = 2.0*std.f64.PI/m.omega
+    let bound = s.step_bound(m.fastest.to_f32(),0.75).to_f64()
+    let intervals = run.rate*std.num.max(192u64,std.f64.ceil(2.2*period/bound).to_u64())
+    let peak = s.speed()
+    let volume = s.volume()
+    let count = s.particles.len()
+    let start = tank_moment(s,m)
+    let h = WaveTrace { count,period,start,history:empty_history(intervals,4) }
+    if measure_velocity { h.history.series[0] = [0.0,velocity_signal(s,m)] }
+    let clock = 0.0f64
+    for step in 1..=4*intervals {
+        let t = step.to_f64()/intervals.to_f64()
+        let target = t*period
+        let dt = (target-s.time).to_f32()
+        assert dt > 0.0 && dt <= 0.5*s.step_bound(peak,0.75)
+        s.step(dt)
+        clock = std.num.max(clock,std.f64.abs(target-s.time)/period)
+        let v = tank_moment(s,m)-start
+        let u = if measure_velocity { velocity_signal(s,m) } else { 0.0 }
+        h.history.series.push([v,u])
+        peak = std.num.max(peak,s.speed())
+        assert s.particles.len() == count && s.tick == step && std.f64.is_finite(v) && std.f64.is_finite(u)
+        if step%intervals == 0 {
+            assert s.volume() == volume && clock < 1.0e-9 && std.f32.is_finite(peak)
+            h.peaks[step/intervals-1] = peak.to_f64()/m.fastest
+            h.clocks[step/intervals-1] = clock
+        }
+    }
+    h
+}
+
+priv fn linear_trace(intervals: u64) -> History {
+    let h = empty_history(intervals,4)
+    h.series[0] = [0.0,1.0]
+    for step in 1..=4*intervals {
+        let t = step.to_f64()/intervals.to_f64()
+        let a = 2.0*std.f64.PI*t
+        h.series.push([std.f64.sin(a),std.f64.cos(a)])
+    }
+    h
+}
+
+priv fn wave_response(run: WaveTrial) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(RESPONSE_HEADER)?
+    let h = wave_trace(run,1.0,false)
+    let id = trial_id(run,h)
+    let intervals = h.history.intervals
+    let exact = linear_trace(intervals)
+    for cycle in 1..=4u64 {
+        let w = project_band(h.history,cycle,0,1.0,intervals)
+        let difference = compare_series(h.history,exact,0,cycle)
+        let height = std.f64.abs(w.amplitude-1.0)
+        let phase = std.f64.abs(w.phase)
+        let velocity = h.peaks[cycle-1]
+        let clock = h.clocks[cycle-1]
+        let values = "$cycle\t${w.amplitude}\t${w.phase}\t$height\t$phase\t${difference.rms}\t${difference.maximum}"
+        std.sys.Stdio.write_out("$id\t$values\t$velocity\t$clock\n")?
+    }
+}
+
+priv fn response_run(args: [str]) needs { std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let refine = args[0] == "refine"
+    if (refine && args.len() != 7) || (!refine && args.len() != 5) { fail std.Malformed { at:args.len() } }
+    let seed = std.num.parse_u64(args[1])?
+    let design = args[2]
+    let kind = args[3]
+    if (seed == 0) != (design == "lattice") || seed >= 2147483646 { fail std.Malformed { at:1 } }
+    if design != "plain" && design != "lattice" && design != "half" && design != "fit1"
+        && design != "fit4" && design != "fit16" && design != "fit64" { fail std.Malformed { at:2 } }
+    if kind != "gravity" && kind != "capillary" && kind != "both" { fail std.Malformed { at:3 } }
+    if args[4] != "5" && args[4] != "15" { fail std.Malformed { at:4 } }
+    let amp = if args[4] == "5" { 0.005f64 } else { 0.015f64 }
+    let run = WaveTrial { seed,design:design.clone(),kind:kind.clone(),amp }
+    if args[0] != "response" && design != "lattice" && design != "fit4" && design != "plain" {
+        fail std.Malformed { at:2 }
+    }
+    if refine {
+        if args[5] != "16" && args[5] != "24" { fail std.Malformed { at:5 } }
+        if args[6] != "1" && args[6] != "2" { fail std.Malformed { at:6 } }
+        run.n = std.num.parse_u64(args[5])?
+        run.width = run.n/4
+        run.rate = std.num.parse_u64(args[6])?
+    }
+    if args[0] == "reversal" {
+        reversal(run)?
+    } else {
+        wave_response(run)?
+    }
+}
+
+test "pool study characterises the reference and the sign of phase" {
+    for force in ["gravity","capillary","both"] {
+        let f = force_settings(force)
+        let m = pool_mode(f,0.005)
+        let opt = pool_options(42,f)
+        let original = frequency(opt.gravity,opt.surface_tension).to_f64()
+        assert std.f64.abs(m.omega/original-1.0) < 1.0e-6
+        assert tank_velocity(m,0.0,0.0005,0.0)[2] == 0.0
+        assert std.f64.abs(tank_velocity(m,0.0,0.0,m.depth)[2].to_f64()/(m.amplitude*m.omega)-1.0) < 1.0e-6
+    }
+    let h = empty_history(192,4)
+    h.series[0] = [1.0,0.0]
+    for j in 1..=768u64 {
+        let a = 2.0*std.f64.PI*(j.to_f64()/192.0)
+        h.series.push([std.f64.cos(a),std.f64.sin(a)])
+    }
+    let q = project_band(h,4,0,1.0,192)
+    assert std.f64.abs(q.phase-0.25) < 1.0e-12
+    assert std.f64.abs(q.amplitude-1.0) < 0.0001
+    assert compare_series(h,h,0,4).rms == 0.0
+}

@@ -1,0 +1,117 @@
+namespace vortex
+
+// y,z in [0,1] for the short-x geometry. A positive wave number
+// multiplies each coordinate. Peak analytic speed at t=0 is one.
+@derive(Copy)
+priv struct Flow {
+    p: f64 = 1.0
+    q: f64 = 1.0
+    sign: f64 = 1.0
+    nu: f64 = 0.0
+}
+
+priv fn decay(a: Flow,t: f64) -> f64 {
+    let pi = std.f64.PI
+    std.f64.exp(-pi*pi*(a.p*a.p+a.q*a.q)*a.nu*t)
+}
+
+// The third output is a streamline label for each tracked marker.
+priv fn field(a: Flow,y: f64,z: f64,scale: f64) -> [f64;3] {
+    let (sy,cy) = std.f64.sin_cos(std.f64.PI*a.p*y)
+    let (sz,cz) = std.f64.sin_cos(std.f64.PI*a.q*z)
+    let m = scale*a.sign/std.num.max(a.p,a.q)
+    [m*a.q*sy*cz,-m*a.p*cy*sz,sy*sz]
+}
+
+@derive(Copy)
+priv struct Measures {
+    energy: f64 = 0.0
+    error: f64 = 0.0
+    previous: f64 = 0.0
+    maximum: f64 = 0.0
+    cross: f64 = 0.0
+    stream: f64 = 0.0
+    grid: f64 = 0.0
+    divergence: f64 = 0.0
+}
+
+// Include every interior staggered face, including unsupported ones.
+// Restricting this measurement to liquid-classified cells would hide
+// errors in the classification. Do not use ghost or wall values.
+priv fn face_error(s: deluge.Solver,a: Flow,scale: f64) -> (f64,f64) {
+    let g = s.grid
+    let h = g.h.to_f64()
+    let square = 0.0f64
+    let loss = 0.0f64
+    let div = 0.0f64
+    let count = 0u64
+    for k in 2..g.nz-2 {
+        let z = (k-2).to_f64()*h
+        for j in 2..g.ny-2 {
+            let y = (j-2).to_f64()*h
+            let v = field(a,y,z+h*0.5,scale)[0]
+            let w = field(a,y+h*0.5,z,scale)[1]
+            for i in 2..g.nx-2 {
+                let f = 3*(i+j*g.nx+k*g.slab)
+                let u0 = s.velocity[f].to_f64()
+                let v0 = s.velocity[f+1].to_f64()
+                let w0 = s.velocity[f+2].to_f64()
+                if i > 2 { loss += u0*u0 }
+                if j > 2 { loss += (v0-v)*(v0-v); square += v*v }
+                if k > 2 { loss += (w0-w)*(w0-w); square += w*w }
+                let net = s.velocity[f+3].to_f64()-u0 + s.velocity[f+3*g.nx+1].to_f64()-v0 +
+                          s.velocity[f+3*g.slab+2].to_f64()-w0
+                div += net*net
+                count += 1
+            }
+        }
+    }
+    assert square > 0.0 && count > 0
+    (std.f64.sqrt(loss/square),std.f64.sqrt(div/count.to_f64())/h)
+}
+
+priv fn measure(s: deluge.Solver,a: Flow,label: [f64],before: [f32]) -> Measures {
+    let m = Measures {}
+    let square = 0.0f64
+    let prior = 0.0f64
+    let p = s.particles.view_of()
+    let scale = decay(a,s.time)
+    assert label.len() == s.particles.len() && before.len() == 3*label.len()
+    for i in 0..label.len() {
+        let y = p.y[i].to_f64()
+        let z = p.z[i].to_f64()
+        let u = p.vx[i].to_f64()
+        let v = p.vy[i].to_f64()
+        let w = p.vz[i].to_f64()
+        let e = field(a,y,z,scale)
+        let old = field(a,before[3*i+1].to_f64(),before[3*i+2].to_f64(),scale)
+        let dy = v-e[0]
+        let dz = w-e[1]
+        let loss = u*u+dy*dy+dz*dz
+        let diff = e[2]-label[i]
+        m.energy += 0.5*(u*u+v*v+w*w)
+        m.error += loss
+        m.previous += u*u+(v-old[0])*(v-old[0])+(w-old[1])*(w-old[1])
+        m.maximum = std.num.max(m.maximum,loss)
+        m.cross += u*u
+        m.stream += diff*diff
+        square += e[0]*e[0]+e[1]*e[1]
+        prior += old[0]*old[0]+old[1]*old[1]
+    }
+    let n = label.len().to_f64()
+    m.energy /= n
+    m.error = std.f64.sqrt(m.error/square)
+    m.previous = std.f64.sqrt(m.previous/prior)
+    m.maximum = std.f64.sqrt(m.maximum)
+    m.cross = std.f64.sqrt(m.cross/n)
+    m.stream = std.f64.sqrt(m.stream/n)
+    if s.tick > 0 {
+        let (grid,div) = face_error(s,a,scale)
+        m.grid = grid
+        m.divergence = div
+    }
+    for x in [m.energy,m.error,m.previous,m.maximum,m.cross,m.stream,m.grid,m.divergence] {
+        assert std.f64.is_finite(x)
+    }
+    m
+}

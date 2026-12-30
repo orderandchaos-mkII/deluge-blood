@@ -1,0 +1,7 @@
+# Interpreting the gates
+
+The [initial plan](PLAN.md) used “group median increase” and “worst-case normalized signal error”. We spell out the reduction here while the first moving run is in progress, after seeing the 0.005 wave for seed 42. No group of eight has yet been compared. The four-pass update was selected by the rest rule. The other counts and half-jitter control are sensitivity tests.
+
+For each of the six force and amplitude combinations separately, compare group medians of absolute amplitude error, absolute phase error and cumulative RMS signal error. Use the difference of medians for these three limits and show median paired differences as well. The maximum is the largest absolute single-sample signal discrepancy in the group, over all seeds and times. Also report the largest worsening within a matched pair and whether the worst seed by accumulated RMS changed. A lower median cannot rule out individual losses. The time integral for RMS is a trapezoidal sum of squared errors at all saved instants. All outputs are relative to unit nominal displacement. Phase is wrapped in cycles and becomes unreliable for a vanishing harmonic.
+
+Reject the selected update if any group misses any of the four limits. Keep the same rules for the additional seeds, including the worst-case check. Extra treatments that do better in this screen remain exploratory unless separately selected and confirmed on new data. The unchanged flow field is the reference only for the rest controls. Moving-wave errors use a physical wave solution.

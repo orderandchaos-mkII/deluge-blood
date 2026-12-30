@@ -101,7 +101,7 @@ priv fn ensure_kernels(mut v: Vec<Kernel>, len: u64) {
     } else if v.len() > len {
         v.truncate(len)
     }
-    std.slice.fill(mut v, Kernel {})
+    // fit writes all fields, including an empty kernel for a detached marker.
 }
 
 pub fn Field.empty() -> Field {

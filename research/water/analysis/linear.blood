@@ -1,0 +1,167 @@
+// Linear response of the aligned lattice in real arithmetic. This file
+// has no dependency on Deluge or on measured pressure or velocity data.
+namespace balance
+
+priv const NEW_GRIDS: [u64;5] = [32,40,48,56,64]
+priv const NEW_MODES: [u64;2] = [3,5]
+priv const IMPOSED: [str;3] = ["prescribed","potential","columns"]
+
+// One Fourier mode in y. In z, retain the whole unperturbed column and
+// its first variation. Samples are at z = .25, .75, 1.25, ... from the floor.
+priv fn profile(n: u64,q: f64,columns: bool) -> Vec<[f64;2]> {
+    let height = 0.5*n.to_f64()
+    let h = std.f64.sin(0.25*q)+std.f64.sin(0.75*q)
+    let v = 0.75*std.f64.cos(0.25*q)+0.25*std.f64.cos(0.75*q)
+    let w = std.f64.exp(q*height)
+    let col = Vec.filled<[f64;2]>(n,[0.0,0.0])
+    for j in 0..n {
+        let z = 0.5*j.to_f64()+0.25
+        let e = std.f64.exp(q*z)
+        let along = if columns { 1.0/(q*height) } else { (e+1.0/e)/(w-1.0/w) }
+        let up = if columns { z/height } else { (e-1.0/e)/(w-1.0/w) }
+        for i in 0..=n/2 {
+            let gap = z-i.to_f64()-0.5
+            if abs(gap) >= 1.0 { continue }
+            let weight = 1.0-abs(gap)
+            let derivative = if gap > 0.0 { -1.0f64 } else { 1.0f64 }
+            if i == 0 && j == 0 { weight = 1.0; derivative = 0.0 }
+            col[i][0] += 0.5*weight
+            col[i][1] += 0.5*(weight*h*along+derivative*v*up)
+        }
+    }
+    col
+}
+
+// Even reflection at the two walls. A single 13-point binomial replaces
+// the two 7-point passes. For extra smoothing use a triangular convolution.
+priv fn symmetric_filter(c: [[f64;2]],radius: u64) -> Vec<[f64;2]> {
+    let n = c.len()
+    let r = if radius == 0 { 6u64 } else { 2*radius }
+    assert n > r
+    let v = Vec.filled<[f64;2]>(n,[0.0,0.0])
+    let choose = 1.0f64
+    for i in 0..=2*r {
+        let width = (r+1).to_f64()
+        let wt = if radius == 0 { choose/4096.0 } else { (width-abs(i.to_f64()-r.to_f64()))/(width*width) }
+        for j in 0..n {
+            let pos = j+i
+            let index = if pos < r { r-1-pos } else if pos >= r+n { 2*n+r-1-pos } else { pos-r }
+            for k in 0..2u64 { v[j][k] += wt*c[index][k] }
+        }
+        choose *= (2*r-i).to_f64()/(i+1).to_f64()
+    }
+    v
+}
+
+priv fn normal_slope(c: [[f64;2]]) -> f64 {
+    let i = c.len()/2-1
+    (8.0*(c[i-1][0]-c[i+1][0])-c[i-2][0]+c[i+2][0])/12.0
+}
+
+priv fn plane_factor(c: [[f64;2]],tangent: f64,variance: f64) -> f64 {
+    let i = c.len()/2-1
+    let g = normal_slope(c)
+    let length = std.f64.sqrt(2.0*std.f64.PI*variance)
+    // These bounds put the planar slope and offset tests in the
+    // fully trusted range. No adjacent second sheet is present.
+    assert g*length > 0.88 && abs((c[i][0]-0.5)*length-0.5) < 0.1
+    tangent*c[i][1]/g
+}
+
+// Evaluate the 48-term polynomial directly. Jackson coefficients are
+// the normalized autocorrelation of a positive half-sine window.
+priv fn graph_factor(q: f64) -> f64 {
+    let s = std.f64.sin(0.5*q)
+    let x = 1.0-(8.0/7.0)*s*s
+    let angle = std.f64.atan2(std.f64.sqrt(1.0-x*x),x)
+    let r = std.f64.PI/49.0
+    let total = 1.0f64
+    let sum = 1.0f64
+    for j in 1..48u64 {
+        let window = 0.0f64
+        for l in 1..=48-j {
+            window += std.f64.sin(r*l.to_f64())*std.f64.sin(r*(l+j).to_f64())
+        }
+        let a = 2.0*std.f64.PI*j.to_f64()/17.0
+        let coeff = (4.0/49.0)*window*std.f64.sin(a)/a
+        total += coeff
+        sum += coeff*std.f64.cos(j.to_f64()*angle)
+    }
+    sum/total*(1.0+(133.0/24.0)*(1.0-x))
+}
+
+// Eliminate rows from the reflecting bottom to the half-cell Dirichlet cut.
+priv fn pressure_ratio(n: u64,q: f64) -> f64 {
+    let l = 2.0-2.0*std.f64.cos(q)
+    let d = 1.0+l
+    for j in 1..n/2 { d = (if j+1 == n/2 { 3.0f64 } else { 2.0f64 })+l-1.0/d }
+    let e = std.f64.exp(-n.to_f64()*q)
+    2.0*(1.0-2.0/d)/(q*(1.0-e)/(1.0+e))
+}
+
+@derive(Copy)
+priv struct Prediction {
+    grid: f64
+    base: f64
+    mixed: f64
+    graph: f64
+    jump: f64
+    face: f64
+}
+
+priv fn predict(n: u64,order: u64,layout: u64,stages: u64) -> Prediction {
+    let q = std.f64.PI*order.to_f64()/n.to_f64()
+    let grid = pressure_ratio(n,q)
+    if layout == 0 { return Prediction { grid,base:1.0,mixed:1.0,graph:1.0,jump:1.0,face:grid } }
+    let c = symmetric_filter(profile(n,q,layout == 2),0)
+    let tangent = 1.0f64
+    for _ in 0..12u64 { tangent *= std.f64.cos(0.5*q) }
+    let variance = 3.0f64+1.0/6.0
+    let base = plane_factor(c,tangent,variance)
+    let mixed = base
+    if n > 32 && stages > 0 {
+        // For these grids the patch area ramps are saturated.
+        assert n*n/4 >= 288
+        let t = std.num.min(1.0f64,n.to_f64()/16.0-2.0)
+        let inner = 0.5*t*t*(3.0-2.0*t)
+        for radius in [3u64,7] {
+            if stages == 1 && radius == 7 { break }
+            let r = radius.to_f64()
+            let span = 2.0*r+1.0
+            let box = std.f64.sin(span*q*0.5)/(span*std.f64.sin(q*0.5))
+            tangent *= box*box
+            variance += (2.0/3.0)*r*(r+1.0)
+            c = symmetric_filter(c,radius)
+            let w = if radius == 3 { inner } else { inner*(3.0/14.0) }
+            mixed += w*(plane_factor(c,tangent,variance)-mixed)
+        }
+    }
+    let graph = graph_factor(q)
+    let d = (8.0*std.f64.sin(q)-std.f64.sin(2.0*q))/(6.0*q)
+    let jump = d*d*mixed*graph
+    Prediction { grid,base,mixed,graph,jump,face:jump*grid }
+}
+
+priv fn predictions() -> str {
+    let lines = "n\tmode\tmap\tgrid\tbase\tmixed\tgraph\tjump\tface\n"
+    for n in NEW_GRIDS {
+        for j in NEW_MODES {
+            for k in 0..3u64 {
+                let z = predict(n,j,k,2)
+                lines.push("$n\t$j\t${IMPOSED[k]}\t${z.grid}\t${z.base}\t${z.mixed}\t${z.graph}\t${z.jump}\t${z.face}\n")
+            }
+        }
+    }
+    lines
+}
+
+test "linearized column shift and fourth order slope give distinct exact fractions" {
+    let c = Vec.filled<[f64;2]>(32,[0.0,0.0])
+    for i in 0..15u64 { c[i][0] = 1.0 }
+    c[15] = [0.875,0.5]
+    c[16] = [0.125,0.5]
+    let b = symmetric_filter(c,0)
+    assert close(b[15][1],429.0/2048.0)
+    assert close(b[15][1]/normal_slope(b),144.0/145.0)
+    assert close(graph_factor(0.0),1.0)
+}

@@ -65,7 +65,13 @@ priv fn fair_surface(mut ws: SurfaceWorkspace,mut f: Field,passes: u64) {
         smooth_band(ws.filter_a,f.density,f.nx,f.plane,f.iso,0,mut ws.filter_b)
         std.mem.swap(mut ws.filter_a,mut ws.filter_b)
     }
-    finish_fairing(mut f,mut ws.filter_a)
+    let target = cut_volume(f.density,f.nx,f.plane,f.iso)
+    if target == 0.0 || !std.f32.is_finite(f.iso*1.46) { return }
+    let search = bracket(f.iso,target)
+    for step in 0..24u64 {
+        let volume = cut_volume(ws.filter_a,f.nx,f.plane,search.level)
+        if accept_level(mut search,step,volume,mut f,mut ws.filter_a) { return }
+    }
 }
 
 priv fn fair_surface_parallel(mut ws: SurfaceWorkspace,mut f: Field,passes: u64) needs { std.tasks.Tasks } {
@@ -77,7 +83,13 @@ priv fn fair_surface_parallel(mut ws: SurfaceWorkspace,mut f: Field,passes: u64)
         smooth_parallel(ws.filter_a,f.density,f.nx,f.plane,f.iso,mut ws.filter_b)
         std.mem.swap(mut ws.filter_a,mut ws.filter_b)
     }
-    finish_fairing(mut f,mut ws.filter_a)
+    let target = measure_level(f.density,f.nx,f.plane,f.iso,mut ws.filter_b)
+    if target == 0.0 || !std.f32.is_finite(f.iso*1.46) { return }
+    let search = bracket(f.iso,target)
+    for step in 0..24u64 {
+        let volume = measure_level(ws.filter_a,f.nx,f.plane,search.level,mut ws.filter_b)
+        if accept_level(mut search,step,volume,mut f,mut ws.filter_a) { return }
+    }
 }
 
 // Fraction of one linear tetrahedron at or above the level. A single
@@ -106,37 +118,115 @@ priv fn clipped_tet(v0: f32,v1: f32,v2: f32,v3: f32) -> f32 {
     ac*ad + ac*(1.0-ad)*bd + (1.0-ac)*bc*bd
 }
 
-// Use the exact tetrahedral decomposition from extract_mesh. Accumulate
-// in double precision to retain small cut cells in large domains.
+// Keep every clipped fraction in the original z/y/x/tetrahedron order.
+// Integer full-cell counts can be added separately without rounding.
+@derive(Copy)
+priv struct CutSum {
+    full: u64 = 0
+    partial: f64 = 0.0
+}
+
+@inline(always)
 @overflow(wrap)
-priv fn cut_volume(d: [f32],nx: u64,slab: u64,iso: f32) -> f64 {
-    let total = 0.0f64
-    let full = 0u64
-    for k in 0..d.len()/slab-1 {
-        for j in 0..slab/nx-1 {
-            let row = k*slab+j*nx
-            for q in row..row+nx-1 {
-                let a = d[q]-iso
-                let b = d[q+1]-iso
-                let c = d[q+nx]-iso
-                let e = d[q+nx+1]-iso
-                let f = d[q+slab]-iso
-                let g = d[q+slab+1]-iso
-                let h = d[q+slab+nx]-iso
-                let i = d[q+slab+nx+1]-iso
-                if a < 0.0 && b < 0.0 && c < 0.0 && e < 0.0 && f < 0.0 && g < 0.0 && h < 0.0 && i < 0.0 { continue }
-                if a >= 0.0 && b >= 0.0 && c >= 0.0 && e >= 0.0 && f >= 0.0 && g >= 0.0 && h >= 0.0 && i >= 0.0 {
-                    full += 1
-                    continue
+priv fn cut_masks(d: [f32],i: u64,n: u64,z: u64,iso: f32) -> (u64,u64) {
+    let level = std.simd.f32x4.splat(iso)
+    let a = std.simd.f32x4.load_slice(d,i) >= level
+    let b = std.simd.f32x4.load_slice(d,i+1) >= level
+    let c = std.simd.f32x4.load_slice(d,i+n) >= level
+    let e = std.simd.f32x4.load_slice(d,i+n+1) >= level
+    let f = std.simd.f32x4.load_slice(d,i+z) >= level
+    let g = std.simd.f32x4.load_slice(d,i+z+1) >= level
+    let h = std.simd.f32x4.load_slice(d,i+z+n) >= level
+    let j = std.simd.f32x4.load_slice(d,i+z+n+1) >= level
+    let any = std.simd.boolx4.bitmask(a|b|c|e|f|g|h|j)
+    let all = std.simd.boolx4.bitmask(a&b&c&e&f&g&h&j)
+    (any.to_u64(),all.to_u64())
+}
+
+// A worker can use the spare smoothing buffer to record individual f32
+// fractions. If a highly fragmented band would fill that space, mark it
+// for a direct pass. No extra bytes per voxel and no parallel reassociation.
+@overflow(wrap)
+priv fn sum_rows(d: [f32],nx: u64,slab: u64,iso: f32,first: u64,end: u64,
+                 mut sum: CutSum,mut store: [f32]) {
+    let count = 2u64
+    let ny = slab/nx
+    for y in first..end {
+        if y%ny+1 == ny { continue }
+        let row = nx*y
+        let i = row
+        let stop = row+nx-1
+        while i < stop {
+            let group = i+4 <= stop
+            let lanes = if group { 4u64 } else { 1u64 }
+            let (any,all) = if group { cut_masks(d,i,nx,slab,iso) } else { (1u64,0u64) }
+            if any == 0 { i += 4; continue }
+            if all == 15 { sum.full += 4; i += 4; continue }
+            for a in 0..lanes {
+                if (any & (1u64<<a)) == 0 { continue }
+                if (all & (1u64<<a)) != 0 { sum.full += 1; continue }
+                let q = i+a
+                let values = [d[q]-iso,d[q+1]-iso,d[q+nx]-iso,d[q+nx+1]-iso,
+                              d[q+slab]-iso,d[q+slab+1]-iso,d[q+slab+nx]-iso,d[q+slab+nx+1]-iso]
+                if !group {
+                    let above = 0u64
+                    for v in values { if v >= 0.0 { above += 1 } }
+                    if above == 0 { continue }
+                    if above == 8 { sum.full += 1; continue }
                 }
-                let values = [a,b,c,e,f,g,h,i]
+                if !store.is_empty() && count+6 > store.len() {
+                    store[0] = -1.0
+                    return
+                }
                 for tet in TETS {
-                    total += clipped_tet(values[tet[0]],values[tet[1]],values[tet[2]],values[tet[3]]).to_f64()
+                    let v = clipped_tet(values[tet[0]],values[tet[1]],values[tet[2]],values[tet[3]])
+                    if store.is_empty() { sum.partial += v.to_f64() }
+                    else { store[count] = v; count += 1 }
                 }
             }
+            i += lanes
         }
     }
-    full.to_f64()+total/6.0
+    if !store.is_empty() {
+        store[0] = count.to_f32()
+        store[1] = sum.full.to_f32()
+    }
+}
+
+priv fn direct_rows(d: [f32],nx: u64,slab: u64,iso: f32,first: u64,end: u64,mut sum: CutSum) {
+    let empty = Vec.new<f32>()
+    sum_rows(d,nx,slab,iso,first,end,mut sum,mut empty)
+}
+
+priv fn cut_volume(d: [f32],nx: u64,slab: u64,iso: f32) -> f64 {
+    let sum = CutSum {}
+    direct_rows(d,nx,slab,iso,0,(d.len()-slab)/nx,mut sum)
+    sum.full.to_f64()+sum.partial/6.0
+}
+
+priv fn measure_level(d: [f32],nx: u64,slab: u64,iso: f32,mut scratch: [f32]) -> f64 needs { std.tasks.Tasks } {
+    if d.len() < 131072 || std.tasks.Tasks.width() < 2 { return cut_volume(d,nx,slab,iso) }
+    // A planned row has 2..100001 samples. Each band therefore has
+    // fewer than 2^24 entries and its counts are exact in f32.
+    let rows = std.num.max(1u64,32768/nx)
+    let size = rows*nx
+    let limit = d.len()-slab
+    std.tasks.par_for_chunks_mut(mut scratch[..limit],size) { j,mut part =>
+        let block = CutSum {}
+        sum_rows(d,nx,slab,iso,j*rows,j*rows+part.len()/nx,mut block,mut part)
+    }
+    let sum = CutSum {}
+    let start = 0u64
+    while start < limit {
+        if scratch[start] < 0.0 {
+            direct_rows(d,nx,slab,iso,start/nx,std.num.min(start+size,limit)/nx,mut sum)
+        } else {
+            sum.full += scratch[start+1].to_u64()
+            for i in start+2..start+scratch[start].to_u64() { sum.partial += scratch[i].to_f64() }
+        }
+        start += size
+    }
+    sum.full.to_f64()+sum.partial/6.0
 }
 
 /// Volume in cubic metres of the piecewise linear tetrahedral model
@@ -153,31 +243,37 @@ pub fn Field.mesh_volume(f: Field) -> f64 {
 // [0.54,1.46]*iso brackets the original enclosed volume. Safeguarded
 // secant iteration usually takes 3–5 evaluations. Keep the original
 // field for a discontinuous plateau that cannot attain this volume.
-priv fn finish_fairing(mut f: Field,mut filtered: Vec<f32>) {
-    let target = cut_volume(f.density,f.nx,f.plane,f.iso)
-    if target == 0.0 || !std.f32.is_finite(f.iso*1.46) { return }
-    let lo = f.iso*0.54
-    let hi = f.iso*1.46
-    let level = f.iso
-    let last = level
-    let prev = 0.0f64
-    for step in 0..24u64 {
-        let err = cut_volume(filtered,f.nx,f.plane,level)-target
-        if std.f64.abs(err) <= 0.000005*target {
-            std.mem.swap(mut f.density,mut filtered)
-            f.iso = level
-            return
-        }
-        if err > 0.0 { lo = level } else { hi = level }
-        let next = (lo+hi)*0.5
-        if step == 0 {
-            next = level * (if err > 0.0 { 1.02f32 } else { 0.98f32 })
-        } else if err != prev {
-            let estimate = level - (err/(err-prev)).to_f32()*(level-last)
-            if estimate > lo && estimate < hi { next = estimate }
-        }
-        last = level
-        prev = err
-        level = next
+@derive(Copy)
+priv struct LevelSearch {
+    target: f64
+    lo: f32
+    hi: f32
+    level: f32
+    last: f32
+    prev: f64 = 0.0
+}
+
+priv fn bracket(iso: f32,target: f64) -> LevelSearch {
+    LevelSearch { target,lo:iso*0.54,hi:iso*1.46,level:iso,last:iso }
+}
+
+priv fn accept_level(mut s: LevelSearch,step: u64,volume: f64,mut f: Field,mut filtered: Vec<f32>) -> bool {
+    let err = volume-s.target
+    if std.f64.abs(err) <= 0.000005*s.target {
+        std.mem.swap(mut f.density,mut filtered)
+        f.iso = s.level
+        return true
     }
+    if err > 0.0 { s.lo = s.level } else { s.hi = s.level }
+    let next = (s.lo+s.hi)*0.5
+    if step == 0 {
+        next = s.level * (if err > 0.0 { 1.02f32 } else { 0.98f32 })
+    } else if err != s.prev {
+        let estimate = s.level - (err/(err-s.prev)).to_f32()*(s.level-s.last)
+        if estimate > s.lo && estimate < s.hi { next = estimate }
+    }
+    s.last = s.level
+    s.prev = err
+    s.level = next
+    false
 }

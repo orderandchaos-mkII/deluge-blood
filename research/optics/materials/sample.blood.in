@@ -1,0 +1,88 @@
+// Staged alongside the unmodified scene functions and the shared metrics.
+namespace materials
+
+priv fn settings_for(name: str) -> optics.RenderSettings fails { std.Malformed } {
+    let q: optics.Quality = if name == "preview" { .Preview }
+        else if name == "standard" || name == "fast" { .Standard } else { .Final }
+    let p = optics.RenderSettings.new(q,640,400)
+    if name == "fast" { tune(mut p,"f-2")? }
+    if name == "detail" { tune(mut p,"d-6")? }
+    if name == "fine" { tune(mut p,"d-8")? }
+    if name == "target" || name == "check" {
+        p.exposure.samples = 128
+        p.exposure.seed = if name == "target" { 97177u64 } else { 167124u64 }
+        p.exposure.noise_limit = 0.0
+        p.denoise_passes = 0
+    }
+    p.surface.floor = true
+    if name != "preview" { p.surface.smoothing = 10 }
+    p.surface.radius = 1.18
+    p.surface.centering = 0.52
+    p.transport.shadow_floor = 0.73
+    p
+}
+
+priv fn setup_frame(name: str,frame: deluge.Frame,m: u64) -> optics.View
+        needs { std.tasks.Tasks } fails { std.Malformed,deluge.SurfaceError,optics.Error } {
+    let p = settings_for(name)?
+    let view = p.prepare(frame.xyz,frame.h,liquid(m),studio(),[])?
+    if name != "preview" {
+        view.build_floor_lighting_parallel(optics.FloorSettings {
+            center:optics.v3(0.0,0.48,0.0),radius:1.35,resolution:224,samples:56
+        })?
+    }
+    view
+}
+
+priv fn developed(move rgb: Vec<f32>) -> Picture {
+    let image = optics.develop_with(rgb,640,400,.Clamp)
+    Picture { rgb,code:image.pixels }
+}
+
+priv fn exposure(view: optics.View,name: str) -> Picture needs { std.tasks.Tasks } fails { std.Malformed } {
+    let p = settings_for(name)?
+    developed(p.render_parallel_with(view,Tile {}))
+}
+
+priv fn score(name: str,setting: str,p: Picture,ref: Picture,a: Picture,b: Picture,dest: str)
+        needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let old = Vec.new<f64>()
+    let d = compare(p,ref,640,mut old)
+    let da = compare(p,a,640,mut old)
+    let db = compare(p,b,640,mut old)
+    let bytes = optics.Image { width:640,height:400,channels:3,pixels:p.code.clone() }.png()
+    for x in p.rgb { assert std.f32.is_finite(x) }
+    if setting != "A-B" { std.sys.Fs.write_atomic("$dest/$name-$setting.png",bytes)? }
+    std.sys.Stdio.write_out("$name\t$setting\t${d.linear}\t${d.display}\t${d.edge}\t${d.large}\t${da.display}\t${db.display}\t${std.hash.crc32(bytes)}\n")?
+}
+
+priv fn one(frame: deluge.Frame,m: u64,name: str,dest: str)
+        needs { std.sys.Fs,std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
+    let view = setup_frame("final",frame,m)?
+    let a = exposure(view,"target")?
+    let b = exposure(view,"check")?
+    let mean = Vec.with_capacity<f32>(a.rgb.len())
+    for i in 0..a.rgb.len() { mean.push(0.5*a.rgb[i]+0.5*b.rgb[i]) }
+    let ref = developed(mean)
+    score(name,"A-B",a,b,a,b,dest)?
+    for mode in ["final","fine","detail"] {
+        score(name,mode,exposure(view,mode)?,ref,a,b,dest)?
+    }
+    for mode in ["standard","preview"] {
+        let alt = setup_frame(mode,frame,m)?
+        score(name,mode,exposure(alt,mode)?,ref,a,b,dest)?
+        if mode == "standard" { score(name,"fast",exposure(alt,"fast")?,ref,a,b,dest)? }
+    }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
+    let args = std.os.args()
+    if args.len() != 1 { fail std.Malformed { at:0 } }
+    let rates = [0.000001f32,0.007,0.087]
+    let names = ["water","amber","oil"]
+    std.sys.Stdio.write_out("material\tsetting\tlinear_rms\trgb_rms\tedge_rms\tlarge_pct\trgb_vs_A\trgb_vs_B\tcrc_png\n")?
+    provide { std.tasks.PoolTasks } {
+        for m in 0..3u64 { one(release(rates[m]),m,names[m],args[0])? }
+    }
+}

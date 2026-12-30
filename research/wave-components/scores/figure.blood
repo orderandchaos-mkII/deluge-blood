@@ -1,0 +1,155 @@
+namespace response
+
+// Each observation refers to a pair of opposite launches. A curve
+// follows the same physical comparison through all 64 observation times.
+priv struct WaveTrace {
+    measured: [f64;64] = [0.0;64]
+    predicted: [f64;64] = [0.0;64]
+}
+
+priv struct Ribbon {
+    low: [f64;65] = [0.0;65]
+    high: [f64;65] = [0.0;65]
+    centre: [f64;65] = [0.0;65]
+    model: [f64;65] = [0.0;65]
+    change: f64 = 0.0
+    left: f64 = 0.0
+}
+
+priv fn band(traces: [WaveTrace],pairs: [ModeContrast],force: u64,clock: u64,stage: u64) -> Ribbon {
+    let ids = Vec.new<u64>()
+    for g in 0..24u64 {
+        if g/2%3 == force { ids.push(6*g+3*clock+stage) }
+    }
+    assert ids.len() == 8
+    let y = Ribbon {}
+    let a = [0.0f64;8]
+    let b = [0.0f64;8]
+    for i in 0..8u64 {
+        a[i] = pairs[ids[i]].signal
+        b[i] = pairs[ids[i]].remaining
+    }
+    y.change = 100.0*median(mut a)
+    y.left = 100.0*median(mut b)
+    // The two schemes start at exactly the same height at time zero.
+    for k in 0..64u64 {
+        for i in 0..8u64 {
+            a[i] = 100.0*traces[ids[i]].measured[k]
+            b[i] = 100.0*traces[ids[i]].predicted[k]
+        }
+        y.centre[k+1] = median(mut a)
+        y.model[k+1] = median(mut b)
+        y.low[k+1] = a[0]
+        y.high[k+1] = a[7]
+        assert y.low[k+1] <= y.centre[k+1] && y.centre[k+1] <= y.high[k+1]
+    }
+    y
+}
+
+priv fn point(i: u64,v: f64,limit: f64) -> str {
+    let x = 84+9*i
+    let y = std.text.fmt_f64_fixed(94.0-70.0*v/limit,2)
+    "$x,$y "
+}
+
+priv fn panel(y: Ribbon,stage: u64,limit: f64,narrow: bool) -> str {
+    let title = ["1 · Extrapolate position","2 · Add velocity history and shorten the grid step","3 · Add history of the local velocity slopes"][stage]
+    let top = if narrow { 126+stage*260 } else { 132+stage*216 }
+    let size = if narrow { 14u64 } else { 18u64 }
+    let margin = if narrow { 15u64 } else { 29u64 }
+    let first = if narrow { 56u64 } else { 84u64 }
+    let stride = if narrow { 78u64 } else { 144u64 }
+    let span = stride*4
+    let s = "<g transform='translate(0,$top)'>\n"
+    s.push("<text x='$margin' y='0' font-size='$size' font-weight='bold'>$title</text>\n")
+    for k in 0..5u64 {
+        let x = first+k*stride
+        s.push("<path stroke='#283841' d='M$x 24v140'/>")
+        let t = ["0","¼","½","¾","1"][k]
+        s.push("<text x='$x' y='182' font-size='13' fill='#b3c2cc' text-anchor='middle'>$t</text>")
+    }
+    let m = std.text.fmt_f64_fixed(limit,1)
+    let left_axis = first-8
+    s.push("<g fill='#a9bec8' text-anchor='end' font-size='13'><text x='$left_axis' y='29'>+$m%</text><text x='$left_axis' y='99'>0</text><text x='$left_axis' y='169'>−$m%</text></g>")
+    s.push("<path stroke='#31424c' d='M$first 24h$span M$first 164h$span'/><path stroke='#50636d' d='M$first 94h$span'/>")
+    if narrow { s.push("<g transform='translate(56 0) scale(0.541666667 1) translate(-84 0)'>") }
+    let envelope = ""
+    let centre = ""
+    let model = ""
+    for i in 0..65u64 {
+        envelope.push(point(i,y.high[i],limit))
+        centre.push(point(i,y.centre[i],limit))
+        model.push(point(i,y.model[i],limit))
+    }
+    for i in 0..65u64 { envelope.push(point(64-i,y.low[64-i],limit)) }
+    s.push("<polygon points='$envelope' fill='#1c535e'/>")
+    s.push("<polyline points='$centre' fill='none' stroke='#84ecdf' stroke-width='3'/>")
+    s.push("<polyline points='$model' fill='none' stroke='#ffbc75' stroke-width='2.5' stroke-dasharray='7 5'/>")
+    if narrow { s.push("</g>") }
+    let change = std.text.fmt_f64_fixed(y.change,3)
+    let left = std.text.fmt_f64_fixed(y.left,3)
+    if narrow {
+        s.push("<g font-size='13'><text x='18' y='215' fill='#b3c2cc'>RMS change</text><text x='105' y='215'>$change%</text>")
+        s.push("<text x='198' y='215' fill='#b3c2cc'>RMS left over</text><text x='290' y='215'>$left%</text></g></g>\n")
+    } else {
+        s.push("<g transform='translate(695,36)'><text font-size='14' fill='#b3c2cc'>RMS change</text><text y='29' font-size='25'>$change%</text>")
+        s.push("<text y='77' font-size='14' fill='#b3c2cc'>RMS left over</text><text y='106' font-size='25'>$left%</text></g>\n</g>\n")
+    }
+    s
+}
+
+priv fn chart(force: u64,clock: u64,data: [Ribbon],limit: f64,narrow: bool) -> str {
+    let name = ["Gravity","Surface tension","Gravity and surface tension"][force]
+    let interval = if clock == 0 { "Original interval" } else { "Half interval" }
+    let width = if narrow { 384u64 } else { 860u64 }
+    let height = if narrow { 922u64 } else { 817u64 }
+    let axis = if narrow { 212u64 } else { 372u64 }
+    let s = "<svg xmlns='http://www.w3.org/2000/svg' width='$width' height='$height' viewBox='0 0 $width $height' role='img' aria-label='$name. $interval. Height changes relative to moving first with the current velocity.'>\n"
+    s.push("<title>$name · $interval</title><desc>The model follows most of the first change. It misses changes when the velocity update uses history. All three panels share a scale.</desc>")
+    s.push("<rect width='$width' height='$height' rx='8' fill='#0b141b'/><g fill='#f4f6ef' font-family='Helvetica,Arial,sans-serif'>")
+    if narrow {
+        s.push("<text x='15' y='29' font-size='19' font-weight='bold'>$name</text><text x='15' y='51' fill='#b3c2cc' font-size='14'>$interval · 8 cases</text>")
+        s.push("<g font-size='13'><rect x='16' y='70' width='18' height='11' fill='#1c535e'/><text x='42' y='80'>Range</text>")
+        s.push("<path stroke='#84ecdf' stroke-width='3' d='M97 75h22'/><text x='126' y='80'>Measured median</text>")
+        s.push("<path stroke='#ffbc75' stroke-width='2.5' stroke-dasharray='5 4' d='M249 75h27'/><text x='284' y='80'>Model</text></g>")
+        s.push("<path d='M16 96h352' stroke='#31424c'/>")
+    } else {
+        s.push("<text x='29' y='40' font-size='24' font-weight='bold'>$name</text><text x='831' y='39' text-anchor='end' fill='#b3c2cc' font-size='16'>$interval · 8 cases</text>")
+        s.push("<g font-size='15'><rect x='30' y='63' width='29' height='13' fill='#1c535e'/><text x='70' y='75'>Measured range</text>")
+        s.push("<path stroke='#84ecdf' stroke-width='3' d='M256 69h36'/><text x='302' y='75'>Measured median</text>")
+        s.push("<path stroke='#ffbc75' stroke-width='2.5' stroke-dasharray='7 5' d='M515 69h44'/><text x='568' y='75'>Oscillator median</text></g>")
+        s.push("<path d='M29 95h802' stroke='#31424c'/>\n")
+    }
+    for k in 0..3u64 { s.push(panel(data[clock*3+k],k,limit,narrow)) }
+    s.push("<text x='$axis' y='${height-20}' font-size='15' text-anchor='middle' fill='#b3c2cc'>Fraction of a wave period</text></g>\n</svg>\n")
+    s
+}
+
+priv fn figures(traces: [WaveTrace],pairs: [ModeContrast],page: str,dst: str)
+        needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert traces.len() == 144 && pairs.len() == 144
+    let parts = std.text.split(page,"@@FIGURES@@")
+    assert parts.len() == 2
+    let body = parts[0].clone()
+    for force in 0..3u64 {
+        let rows = Vec.new<Ribbon>()
+        let max_height = 0.0f64
+        for i in 0..6u64 {
+            let row = band(traces,pairs,force,i/3,i%3)
+            for j in 0..65u64 {
+                let measured = std.num.max(-row.low[j],row.high[j])
+                max_height = std.num.max(max_height,std.num.max(measured,std.f64.abs(row.model[j])))
+            }
+            rows.push(row)
+        }
+        let limit = std.num.max(0.5f64,std.f64.ceil(2.0*max_height)/2.0)
+        for clock in 0..2u64 {
+            let svg = chart(force,clock,rows,limit,false)
+            let small = chart(force,clock,rows,limit,true)
+            if force == 2 && clock == 0 { save("$dst/oscillator.svg",svg)? }
+            body.push("<figure class='f$force t$clock'>$svg$small</figure>\n")
+        }
+    }
+    body.push(parts[1])
+    save("$dst/wave-comparison.html",body)?
+}

@@ -1,0 +1,125 @@
+namespace scores
+
+priv const PATH_HEADER: str = "n\tseed\tmethod\thalf\tsteps\ttime\tmarkers\tmax_missing\tparticle_l2\tface_l2\tstream_rms\tenergy\tmax_error\tempty_cells\tpeak_occupancy\ttraces\ttrajectory_rms\ttrajectory_max\treference_max\tmax_residual\tpeak_cfl"
+priv const DYE_COLUMNS: str = "\tlinear_rms\tlinear_max\tcubic_rms\tcubic_max\tideal_linear_rms\tideal_linear_max\tideal_cubic_rms\tideal_cubic_max"
+
+priv struct Path {
+    n: u64
+    seed: u64
+    half: u64
+    base: [f64;29]
+    trial: [f64;29]
+    off: [f64;29]
+}
+
+priv fn path_sample(line: str,n: u64,seed: u64,half: u64,method: str,dye: bool) -> [f64;29] fails { std.Malformed } {
+    let count = if dye { 29u64 } else { 21u64 }
+    let r = sample(line,count,method)?
+    let steps = 2*n*half
+    let cells = n*n*n/4
+    if r[0] != n.to_f64() || r[1] != seed.to_f64() || r[3] != half.to_f64() || r[4] != steps.to_f64() ||
+       std.f64.abs(r[5]-clock(n,steps)) > 1.0e-12 || r[6] != (8*cells).to_f64() || !integer(r[7],cells) ||
+       !integer(r[13],cells) || !integer(r[14],8*cells) || r[14] < 8.0 || r[15] != 1009.0 ||
+       r[16] > r[17] || r[18] >= 1.0e-6 || r[20] > 0.93 { fail std.Malformed { at:steps } }
+    if dye {
+        for i in [21u64,23,25,27] {
+            if r[i] > r[i+1] { fail std.Malformed { at:i } }
+        }
+    }
+    r
+}
+
+priv fn paths(primary: str,unshifted: str,tracked: str) -> Vec<Path> fails { std.Malformed } {
+    let rows = table(primary,PATH_HEADER,288)?
+    let control = table(unshifted,PATH_HEADER,144)?
+    let dye = table(tracked,"$PATH_HEADER$DYE_COLUMNS",144)?
+    let out = Vec.with_capacity<Path>(144)
+    let k = 0u64
+    for n in [16u64,32,48] {
+        for seed in [0u64,67121,232939] {
+            for h in 1..17u64 {
+                let a = path_sample(rows[k*32+h],n,seed,h,"release",false)?
+                let b = path_sample(rows[k*32+h+16],n,seed,h,"history",false)?
+                let c = path_sample(control[k*16+h],n,seed,h,"history",false)?
+                let t = path_sample(dye[k*16+h],n,seed,h,"history",true)?
+                for i in 0..21u64 { if t[i] != b[i] { fail std.Malformed { at:k*16+h } } }
+                if a[18] != b[18] || a[18] != c[18] { fail std.Malformed { at:k*16+h } }
+                out.push(Path { n,seed,half:h,base:a,trial:t,off:c })
+            }
+            k += 1
+        }
+    }
+    out
+}
+
+priv fn path_detail(rows: [Path]) -> str {
+    let out = "n,seed,time"
+    for mode in ["release","trial","no_shift"] {
+        out.push(",${mode}_particle_l2,${mode}_face_l2,${mode}_energy_ratio,${mode}_empty_cells,${mode}_peak_occupancy,${mode}_rms,${mode}_max")
+    }
+    out.push(",linear_rms,linear_max,cubic_rms,cubic_max,ideal_linear_rms,ideal_linear_max,ideal_cubic_rms,ideal_cubic_max,reference_gap\n")
+    for row in rows {
+        out.push("${row.n},${row.seed},${row.base[5]}")
+        for x in [row.base,row.trial,row.off] {
+            for j in [8u64,9,11,13,14,16,17] { out.push(",${x[j]}") }
+        }
+        for j in 21..29u64 { out.push(",${row.trial[j]}") }
+        out.push(",${row.trial[18]}\n")
+    }
+    out
+}
+
+priv fn path_metric(x: [f64;29],j: u64) -> f64 {
+    if j == 11 { return std.f64.abs(x[j]-1.0) }
+    x[j]
+}
+
+priv fn path_report(rows: [Path]) -> str {
+    let out = "n\ttime\tbaseline\talternative\tmetric\t$TOTALS"
+    let fields = [8u64,9,10,11,12,13,14,16,17]
+    let names = ["particle_l2","face_l2","stream_rms","energy_error","max_error","empty_cells","peak_occupancy",
+                 "trajectory_rms","trajectory_max"]
+    for n in [0u64,16,32,48] {
+        for time in [2u64,8] {
+            for stage in 0..2u64 {
+                let label = if stage == 0 { "release\ttrial" } else { "trial\tno_shift" }
+                for k in 0..fields.len() {
+                    let base = Vec.new<f64>()
+                    let alt = Vec.new<f64>()
+                    for r in rows {
+                        if (n == 0 || r.n == n) && r.half == 2*time {
+                            let a = if stage == 0 { r.base } else { r.trial }
+                            let b = if stage == 0 { r.trial } else { r.off }
+                            base.push(path_metric(a,fields[k]))
+                            alt.push(path_metric(b,fields[k]))
+                        }
+                    }
+                    compare(mut out,"$n\t$time\t$label\t${names[k]}",mut base,mut alt)
+                }
+            }
+            for key in [[16u64,21],[16,23],[21,23],[25,27]] {
+                let left = if key[0] == 16 { "trial" } else if key[0] == 21 { "linear" } else { "ideal_linear" }
+                let right = if key[1] == 21 { "linear" } else if key[1] == 23 { "cubic" } else { "ideal_cubic" }
+                for k in 0..2u64 {
+                    let base = Vec.new<f64>()
+                    let alt = Vec.new<f64>()
+                    for r in rows {
+                        if (n == 0 || r.n == n) && r.half == 2*time {
+                            base.push(r.trial[key[0]+k])
+                            alt.push(r.trial[key[1]+k])
+                        }
+                    }
+                    compare(mut out,"$n\t$time\t$left\t$right\t${names[7+k]}",mut base,mut alt)
+                }
+            }
+        }
+    }
+    out
+}
+
+test "a passive track cannot have a smaller maximum error than RMS" {
+    let sample = "16\t0\thistory\t1\t32\t0.5\t8192\t0\t0.01\t0.01\t0\t1\t0.04\t2\t20\t1009\t0.02\t0.05\t0\t0\t0.25"
+    assert (try path_sample(sample,16,0,1,"history",false)).is_ok()
+    let bad = "$sample\t0.03\t0.01\t0.01\t0.03\t0.01\t0.03\t0.01\t0.03"
+    assert (try path_sample(bad,16,0,1,"history",true)).is_err()
+}

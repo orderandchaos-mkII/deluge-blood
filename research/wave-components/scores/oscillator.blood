@@ -1,0 +1,214 @@
+// Test the temporal update on a normalized standing-wave mode. The
+// model sees frequency and time only. Compare paired signals directly.
+namespace response
+
+priv const ORDERS: [str;4] = ["drift","ab","velocity","affine"]
+
+priv struct ModeWave {
+    steps: u64
+    phase: f64
+    signed: [f64;64] = [0.0;64]
+}
+
+priv fn oscillator(steps: u64,phase: f64,order: u64) -> ModeWave {
+    assert steps >= 64 && steps%64 == 0 && order < 4
+    let a = phase/steps.to_f64()
+    let q = 0.0f64
+    let u = 1.0f64
+    let old = u
+    let out = ModeWave { steps,phase }
+    let stride = steps/64
+    for i in 0..steps {
+        let v = if order == 0 || i == 0 { u } else { 1.5*u-0.5*old }
+        q += a*v
+        let next = if order < 2 || i == 0 { u-a*q } else { (4.0*u-old-2.0*a*q)/3.0 }
+        old = u
+        u = next
+        if (i+1)%stride == 0 { out.signed[(i+1)/stride-1] = q }
+    }
+    out
+}
+
+priv fn measured(lines: [str],group: u64,clock: u64,order: u64) -> ModeWave fails { std.Malformed,std.Overflow } {
+    let n = if group < 12 { 16u64 } else { 24u64 }
+    let layers = n+2+group/6%2
+    let force = FORCES[group/2%3]
+    let seed = if group%2 == 0 { "0" } else { "104729" }
+    let first = 1+group*1536
+    let base = first+clock*768
+    let start = base+order*192
+    let header = std.text.split(lines[first],"\t")
+    assert header.len() == 22
+    let nominal = std.num.parse_u64(header[6])?
+    let steps = nominal*(clock+1)
+    let last = std.text.split(lines[start+63],"\t")
+    let dt = read(last,12)?/steps.to_f64()
+    let phase = read(last,9)?*read(last,12)?
+    assert nominal >= 192 && nominal%64 == 0 && std.f64.abs(phase-2.0*std.f64.PI) < 1.0e-6
+    let sample = ModeWave { steps,phase }
+    for launch in 0..3u64 {
+        let sign = [1.0f64,-1.0,0.0][launch]
+        for j in 0..64u64 {
+            let i = 64*launch+j
+            let row = std.text.split(lines[start+i],"\t")
+            let ref = std.text.split(lines[first+i],"\t")
+            let control = std.text.split(lines[base+i],"\t")
+            assert row.len() == 22 && ref.len() == 22 && control.len() == 22
+            assert row[0] == "$n" && row[1] == "$layers" && row[2] == force && row[3] == seed
+            assert row[4] == ORDERS[order] && read(row,5)? == sign && row[6] == "$steps" && row[7] == "${n*n*layers}"
+            assert row[11] == "${j+1}" && row[8] == control[8] && row[12] == control[12]
+            assert row[9] == header[9] && row[10] == header[10] && row[19] == ref[19] && row[12] == ref[12]
+            assert std.f64.abs(read(row,8)?/dt-1.0) < 1.0e-6
+            assert std.f64.abs(read(row,12)?/dt-(j+1).to_f64()*(steps/64).to_f64()) < 1.0e-9
+            let height = read(row,13)?
+            let peak = read(row,16)?
+            let initial = read(row,19)?
+            assert peak >= initial && initial >= 0.0 && (launch == 2) == (initial == 0.0)
+            let cfl = read(row,18)?
+            let _ = read(row,14)?
+            assert read(row,15)? >= 0.0 && read(row,20)? > 0.0
+            assert read(row,20)? <= read(row,21)? && read(row,21)? <= (n*n*n/4).to_f64()
+            assert read(row,17)? >= 0.0 && cfl >= 0.0 && cfl <= 0.75
+            if launch == 0 { sample.signed[j] = height }
+            else if launch == 1 { sample.signed[j] = 0.5*(sample.signed[j]-height) }
+        }
+    }
+    sample
+}
+
+@derive(Copy)
+priv struct ModeContrast {
+    sine: f64 = 0.0
+    predicted: f64 = 0.0
+    cosine: f64 = 0.0
+    predicted_cos: f64 = 0.0
+    signal: f64 = 0.0
+    remaining: f64 = 0.0
+}
+
+priv fn difference(base: ModeWave,sample: ModeWave,order: u64,mut trace: WaveTrace) -> ModeContrast {
+    assert base.steps == sample.steps && base.phase == sample.phase
+    let first = oscillator(base.steps,base.phase,0)
+    let second = oscillator(base.steps,base.phase,order)
+    let p = ModeContrast {}
+    for j in 0..64u64 {
+        let (sn,cs) = std.f64.sin_cos(base.phase*(j+1).to_f64()/64.0)
+        let d = sample.signed[j]-base.signed[j]
+        let estimate = second.signed[j]-first.signed[j]
+        trace.measured[j] = d
+        trace.predicted[j] = estimate
+        p.sine += d*sn/32.0
+        p.predicted += estimate*sn/32.0
+        p.cosine += d*cs/32.0
+        p.predicted_cos += estimate*cs/32.0
+        p.signal += d*d/64.0
+        p.remaining += (d-estimate)*(d-estimate)/64.0
+    }
+    p.signal = std.f64.sqrt(p.signal)
+    p.remaining = std.f64.sqrt(p.remaining)
+    p
+}
+
+priv fn mode_summary(pairs: [ModeContrast]) -> str {
+    let out = "force\tfactor\tmethod\tn\tsine\tpredicted_sine\tcosine\tpredicted_cosine\trms\tresidual_rms\tsame_sign\tmedian_fractional_error\tpass\n"
+    for f in 0..3u64 {
+        for clock in 0..2u64 {
+            for arm in 0..3u64 {
+                let data = [[0.0f64;8];7]
+                let n = 0u64
+                let signs = 0u64
+                let valid = true
+                for g in 0..24u64 {
+                    if g/2%3 != f { continue }
+                    let p = pairs[6*g+3*clock+arm]
+                    data[0][n] = p.sine
+                    data[1][n] = p.predicted
+                    data[2][n] = p.cosine
+                    data[3][n] = p.predicted_cos
+                    data[4][n] = p.signal
+                    data[5][n] = p.remaining
+                    if p.sine*p.predicted > 0.0 { signs += 1 }
+                    if p.predicted == 0.0 { valid = false }
+                    else { data[6][n] = std.f64.abs((p.sine-p.predicted)/p.predicted) }
+                    n += 1
+                }
+                assert n == 8
+                out.push("${FORCES[f]}\t${clock+1}\t${ORDERS[arm+1]}\t$n")
+                for k in 0..6u64 { out.push("\t${median(mut data[k])}") }
+                if arm == 0 {
+                    if valid {
+                        let err = median(mut data[6])
+                        out.push("\t$signs\t$err\t${signs>=7 && err<=0.25}\n")
+                    } else { out.push("\t$signs\t-\tfalse\n") }
+                } else { out.push("\t-\t-\t-\n") }
+            }
+        }
+    }
+    out
+}
+
+priv fn scaling(pairs: [ModeContrast]) -> str {
+    let out = "force\tn\tmedian_fine_over_coarse\tpass\n"
+    for f in 0..3u64 {
+        let ratios = Vec.new<f64>()
+        for g in 0..24u64 {
+            if g/2%3 == f && pairs[6*g].sine != 0.0 {
+                ratios.push(pairs[6*g+3].sine/pairs[6*g].sine)
+            }
+        }
+        out.push("${FORCES[f]}\t${ratios.len()}\t")
+        if ratios.len() == 8 {
+            let r = median(mut ratios)
+            out.push("$r\t${r>=0.375 && r<=0.625}\n")
+        } else { out.push("-\tfalse\n") }
+    }
+    out
+}
+
+priv fn mode_report(path: str,dst: str,template: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let lines = std.text.lines(std.sys.Fs.read_text(path)?)
+    assert lines.len() == 36865 && lines[0] == HEADER
+    let rows = "n\thalf_layers\tforce\tseed\tfactor\tsteps\tmethod\tsine\tpredicted_sine\tcosine\tpredicted_cosine\trms\tresidual_rms\n"
+    let pairs = Vec.new<ModeContrast>()
+    let traces = Vec.new<WaveTrace>()
+    for g in 0..24u64 {
+        let a = std.text.split(lines[1+1536*g],"\t")
+        for c in 0..2u64 {
+            let base = measured(lines,g,c,0)?
+            for arm in 1..4u64 {
+                let sample = measured(lines,g,c,arm)?
+                let trace = WaveTrace {}
+                let p = difference(base,sample,arm,mut trace)
+                traces.push(trace)
+                rows.push("${a[0]}\t${a[1]}\t${a[2]}\t${a[3]}\t${c+1}\t${base.steps}\t${ORDERS[arm]}")
+                rows.push("\t${p.sine}\t${p.predicted}\t${p.cosine}\t${p.predicted_cos}\t${p.signal}\t${p.remaining}\n")
+                pairs.push(p)
+            }
+        }
+    }
+    assert pairs.len() == 144
+    save("$dst/mode-pairs.tsv",rows)?
+    save("$dst/mode-summary.tsv",mode_summary(pairs))?
+    save("$dst/scaling.tsv",scaling(pairs))?
+    if !template.is_empty() { figures(traces,pairs,std.sys.Fs.read_text(template)?,dst)? }
+}
+
+test "oscillator velocity steps agree with the independently eliminated height recurrences" {
+    for n in [192u64,320,576,1792] {
+        for arm in 0..4u64 {
+            let result = oscillator(n,2.0*std.f64.PI,arm)
+            let a = result.phase/n.to_f64()
+            let prev = 0.0f64
+            let x = a
+            for j in 1..n {
+                let extra = if arm == 1 || (arm > 1 && j == 1) { 0.5*a*a } else { 0.0f64 }
+                let next = (2.0-a*a-extra)*x-(1.0-extra)*prev
+                if (j+1)%(n/64) == 0 {
+                    assert std.f64.abs(result.signed[(j+1)/(n/64)-1]-next) < 1.0e-9
+                }
+                prev = x
+                x = next
+            }
+        }
+    }
+}

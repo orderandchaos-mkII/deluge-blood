@@ -1,0 +1,14 @@
+namespace surface
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    assert args.len() == 3
+    write(args[2],"harmonic.tsv",harmonics())?
+    let raw = args[0]
+    let waves = std.text.lines(std.sys.Fs.read_text("$raw/waves.tsv")?)
+    let values = targets(waves,args[2])?
+    let matched = match_runs(raw,args[1],waves,values)?
+    assert matched.len() == 120
+    write(args[2],"pairs.tsv",detail(matched))?
+    write(args[2],"summary.tsv",summaries(matched))?
+}

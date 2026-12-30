@@ -1,0 +1,283 @@
+// Fixed rectangular tanks. Coefficients and the comparison with the
+// released solver are documented in research/enclosed/README.md.
+namespace deluge
+
+/// A full, stationary, free-slip tank with one constant-density liquid.
+/// The defaults match the stratified rotating-tank study.
+@derive(Copy, std.Json)
+pub struct EnclosedOptions {
+    pub seeding: Seeding = .Stratified { seed:42,jitter:0.72 }
+    pub viscosity: f32 = 0.0
+    pub relative_tolerance: f32 = 1.0e-5
+    pub absolute_tolerance: f32 = 1.0e-9
+    pub max_iterations: u64 = 160
+}
+
+priv fn enclosed_config(opt: EnclosedOptions) -> Options fails { Error } {
+    if opt.max_iterations == 0 {
+        fail Error { kind:.InvalidOptions,field:"max_iterations",detail:"expected a positive pressure iteration budget" }
+    }
+    let config = Options { gravity:0.0,transfer:.Apic,advection:.Midpoint,ghost_surface:true,
+        preconditioner:.Multigrid,seeding:opt.seeding,viscosity:opt.viscosity,max_iterations:opt.max_iterations,
+        relative_tolerance:opt.relative_tolerance,absolute_tolerance:opt.absolute_tolerance }
+    config.validate()?
+    config
+}
+
+priv fn enclosed_count(g: Grid) -> u64 fails { Error } {
+    g.validate()?
+    let n = 8*(g.nx-4)*(g.ny-4)*(g.nz-4)
+    if n > 4_294_967_295u64 {
+        fail Error { kind:.InvalidGrid,field:"size",detail:"eight markers per cell exceed u32 particle indexing" }
+    }
+    n
+}
+
+priv struct EnclosedFaces {
+    enabled: bool = false
+    voids: Vec<u64> = []
+    next: Vec<f32> = []
+}
+
+/// Owns the marker ordering, fixed walls and APIC history together.
+/// Use Solver for free surfaces, moving objects, sources and outflows.
+pub struct EnclosedFlow {
+    priv solver: Solver
+    priv last: Vec<f32> = []
+    priv interval: f32 = 0.0
+    priv projection_dt: f32 = 0.0
+    priv faces: EnclosedFaces = EnclosedFaces { enabled:true }
+}
+
+/// Supply the starting velocity in m/s at each marker. A partially filled
+/// box cannot be represented. The grid includes two solid guard layers.
+pub fn EnclosedFlow.new(grid: Grid,opt: EnclosedOptions,initial: (f32,f32,f32) -> [f32;3])
+                       -> EnclosedFlow fails { Error } {
+    let n = enclosed_count(grid)?
+    let s = Solver.new(grid,n,enclosed_config(opt)?)
+    s.seed { x,y,z =>
+        let v = initial(x,y,z)
+        if interior_point(grid,x,y,z) && std.f32.is_finite(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]) {
+            .Some(v)
+        } else { .None }
+    }
+    if s.particles.len() != n {
+        fail Error { kind:.InvalidOptions,field:"initial",detail:"expected representable marker positions and finite speeds" }
+    }
+    EnclosedFlow { solver:s }
+}
+
+/// Read the current markers and clock directly. Face velocities and
+/// residuals describe the last projection and rebuild after a restart.
+pub fn EnclosedFlow.state(flow: EnclosedFlow) -> view Solver from { flow } { flow.solver }
+
+/// Zero before the first step. A different step size starts a new
+/// one-step interval and discards the previous time stencil.
+pub fn EnclosedFlow.last_step(flow: EnclosedFlow) -> f32 { flow.interval }
+
+/// Interval for interpreting the last pressure impulse. This is zero
+/// initially, dt at startup or after a change and 2dt/3 on a continued
+/// step. The clock always advances by the full physical interval.
+pub fn EnclosedFlow.projection_step(flow: EnclosedFlow) -> f32 { flow.projection_dt }
+
+priv fn fill_enclosed_cells(mut s: Solver) {
+    for i in 0..s.grid.size {
+        if s.solid[i] == 0 { s.occupied[i] = 1u8 }
+    }
+}
+
+// Extend supported velocities only into missing liquid-liquid faces.
+// A face next to the wall in its own normal direction sees zero there.
+// Free slip in each tangential direction gives a reflected neighbour,
+// which drops out of the discrete Laplace equation.
+@overflow(wrap)
+priv fn extend_enclosed_faces(mut s: Solver,mut box: EnclosedFaces) {
+    let g = s.grid
+    let strides = [1u64,g.nx,g.slab]
+    box.voids.clear()
+    for i in g.slab..g.size-g.slab {
+        if s.solid[i] != 0 || s.occupied[i] == 0 { continue }
+        for a in 0..3u64 {
+            let f = 3*i+a
+            if s.mass[f] <= FACE_EPSILON && s.occupied[i-strides[a]] != 0 { box.voids.push(f) }
+        }
+    }
+    let n = box.voids.len()
+    if n == 0 { return }
+    if box.next.len() < n { box.next = Vec.filled<f32>(n,0.0) }
+    for _ in 0..96u64 {
+        let change = 0.0f32
+        for k in 0..n {
+            let f = box.voids[k]
+            let i = f/3
+            let a = f%3
+            let normal = strides[a]
+            let sum = 0.0f32
+            let count = 0u64
+            for d in strides {
+                for j in [i-d,i+d] {
+                    if s.solid[j] != 0 || s.solid[j-normal] != 0 {
+                        if d == normal { count += 1 }
+                        continue
+                    }
+                    sum += s.velocity[3*j+a]
+                    count += 1
+                }
+            }
+            let guess = if count == 0 { s.velocity[f] } else { sum/count.to_f32() }
+            box.next[k] = guess
+            change = std.num.max(change,std.f32.abs(guess-s.velocity[f]))
+        }
+        for k in 0..n { s.velocity[box.voids[k]] = box.next[k] }
+        if change <= 1.0e-7 { break }
+    }
+}
+
+// The wall test crosses at most one cell on any axis. Include the
+// extrapolated motion for a continued step and the current velocity for
+// a possible first step. The marker correction adds at most h/32 per axis.
+@overflow(wrap)
+priv fn enclosed_peak(p: Particle.SoA,last: [f32]) -> f32 {
+    let peak = 0.0f32
+    for i in 0..p.len() {
+        let u = p.vx[i]
+        let v = p.vy[i]
+        let w = p.vz[i]
+        let current = std.num.max(std.f32.abs(u),std.num.max(std.f32.abs(v),std.f32.abs(w)))
+        peak = std.num.max(peak,current)
+        if !last.is_empty() {
+            let x = u+0.5*(u-last[12*i])
+            let y = v+0.5*(v-last[12*i+1])
+            let z = w+0.5*(w-last[12*i+2])
+            peak = std.num.max(peak,std.num.max(std.f32.abs(x),std.num.max(std.f32.abs(y),std.f32.abs(z))))
+        }
+    }
+    peak
+}
+
+/// An advective limit based on the largest velocity component. Hold dt
+/// fixed where possible. Changing it on every step disables history.
+pub fn EnclosedFlow.step_bound(flow: EnclosedFlow,cfl: f32) -> f32 {
+    let speed = enclosed_peak(flow.solver.particles,flow.last)
+    cap(cfl,0.0,0.93)*flow.solver.grid.h/std.num.max(0.00001f32,speed)
+}
+
+// Move using the particle velocity (or its extrapolation) at the start
+// of the step. The previous pressure solve deposited its indicator at
+// precisely these positions. Use its correction for this move.
+@overflow(wrap)
+priv fn enclosed_drift(mut last: [f32],mut p: Particle.SoA,mut c: [f32],solid: [u8],defect: [f32],
+                       g: Grid,dt: f32,boot: bool) {
+    let n = p.len()
+    let nx = g.nx
+    let inv = 1.0/g.h
+    let half = 0.5*nx.to_f32()
+    let limit = 0.97/(dt*inv)
+    assert last.len() == n*12 && c.len() == n*9
+    for i in 0..n {
+        let r = 12*i
+        let x = p.x[i]*inv+half
+        let y = p.y[i]*inv+2.0
+        let z = p.z[i]*inv+2.0
+        let u = p.vx[i]
+        let v = p.vy[i]
+        let w = p.vz[i]
+        let du = if !boot { u-last[r] } else { 0.0f32 }
+        let dv = if !boot { v-last[r+1] } else { 0.0f32 }
+        let dw = if !boot { w-last[r+2] } else { 0.0f32 }
+        last[r] = u
+        last[r+1] = v
+        last[r+2] = w
+        if !boot {
+            p.vx[i] = u+du/3.0
+            p.vy[i] = v+dv/3.0
+            p.vz[i] = w+dw/3.0
+        }
+        for j in 0..9u64 {
+            let k = i*9+j
+            let q = r+3+j
+            let a = c[k]
+            if !boot { c[k] = a+(a-last[q])/3.0 }
+            last[q] = a
+        }
+        u += 0.5*du
+        v += 0.5*dv
+        w += 0.5*dw
+
+        step_particle_soa(mut p.x,mut p.y,mut p.z,mut p.vx,mut p.vy,mut p.vz,i,solid,defect,
+                          nx,g.slab,half,inv,dt,limit,0.165/inv,0.0,[0.0f32;3],x,y,z,u,v,w)
+    }
+}
+
+// Grid velocity and particle velocity refer to the same spatial state.
+// Retain the released first sample at the original marker, without
+// advancing the position a second time.
+@overflow(wrap)
+priv fn enclosed_collect(mut pts: Particle.SoA,grid: Grid,v: [f32],dt: f32) {
+    let inv = 1.0/grid.h
+    let half = grid.nx.to_f32()*0.5
+    let row = 3*grid.nx
+    let slab = 3*grid.slab
+    let limit = 0.97/(dt*inv)
+    for i in 0..pts.len() {
+        let x = pts.x[i]*inv+half
+        let y = pts.y[i]*inv+2.0
+        let z = pts.z[i]*inv+2.0
+        pts.vx[i] = cap(sample_field(v,0,row,slab,x,y-0.5,z-0.5),-limit,limit)
+        pts.vy[i] = cap(sample_field(v,1,row,slab,x-0.5,y,z-0.5),-limit,limit)
+        pts.vz[i] = cap(sample_field(v,2,row,slab,x-0.5,y-0.5,z),-limit,limit)
+    }
+}
+
+// With a constant dt, advance positions by AB2 and deposit the BDF2
+// intermediate for both velocity and the nine affine coefficients.
+// Use the physical step for transport, 2dt/3 only for the grid update.
+priv fn start_enclosed(mut flow: EnclosedFlow,dt: f32) -> f32 fails { Error } {
+    check_interval(flow.solver,dt)?
+    let g = flow.solver.grid
+    let boot = flow.interval != dt
+    let effective = if boot { dt } else { dt*(2.0/3.0) }
+    let size = if boot { 0u64 } else { flow.last.len() }
+    let speed = enclosed_peak(flow.solver.particles,flow.last[..size])
+    let scale = dt*(1.0/g.h)
+    if !(effective > 0.0 && std.f32.is_finite(scale) && std.f32.is_finite(0.97f32/scale) &&
+         std.f32.is_finite(speed) && (speed == 0.0 || dt <= 0.93*g.h/speed)) {
+        fail Error { kind:.InvalidStep,field:"dt",detail:"step exceeds the enclosed transport limit or is unrepresentable" }
+    }
+    let n = flow.solver.particles.len()
+    if flow.last.is_empty() { flow.last = Vec.filled<f32>(12*n,0.0) }
+    align_affine(mut flow.solver)
+    let cells = if boot { 0u64 } else { g.size }
+    enclosed_drift(mut flow.last,mut flow.solver.particles,mut flow.solver.gradients,flow.solver.solid,
+                   flow.solver.surface_pressure.defect[..cells],g,dt,boot)
+    flow.interval = dt
+    flow.projection_dt = effective
+    effective
+}
+
+/// One checked step. Invalid intervals are rejected before moving markers.
+pub fn EnclosedFlow.step(mut flow: EnclosedFlow,dt: f32) fails { Error } {
+    let end = flow.solver.time+dt.to_f64()
+    let effective = start_enclosed(mut flow,dt)?
+    solve_grid_in(mut flow.solver,effective,mut flow.faces)
+    flow.solver.time = end
+    affine_gradients(flow.solver.particles,flow.solver.velocity,flow.solver.air_faces,
+                     mut flow.solver.gradients,flow.solver.grid)
+    enclosed_collect(mut flow.solver.particles,flow.solver.grid,flow.solver.velocity,dt)
+}
+
+/// Pooled grid transfer, pressure solve and affine reconstruction. The
+/// predictor and final samples keep stable marker order.
+pub fn EnclosedFlow.step_parallel(mut flow: EnclosedFlow,dt: f32) needs { std.tasks.Tasks } fails { Error } {
+    if flow.solver.particles.len() < 16384 || std.tasks.Tasks.width() < 2 {
+        flow.step(dt)?
+        return
+    }
+    let end = flow.solver.time+dt.to_f64()
+    let effective = start_enclosed(mut flow,dt)?
+    solve_grid_parallel(mut flow.solver,effective,mut flow.faces)
+    flow.solver.time = end
+    gradients_parallel(flow.solver.particles,flow.solver.velocity,flow.solver.air_faces,
+                       mut flow.solver.gradients,flow.solver.grid)
+    enclosed_collect(mut flow.solver.particles,flow.solver.grid,flow.solver.velocity,dt)
+}

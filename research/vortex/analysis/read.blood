@@ -1,0 +1,105 @@
+namespace scores
+
+priv const HEADER: str = "n\tseed\tmethod\tdomain\tflow\tdivisor\tquarter\tsteps\ttime\tmarkers\tmax_missing\tparticle_l2\tface_l2\tprevious_l2\tmax_error\tcross_rms\tstream_rms\tenergy\texact_energy\tdiv_rms\tmax_residual\tmax_speed\tpeak_cfl"
+priv const FLOWS: [str;4] = ["unit","stretch","decay","reverse"]
+priv const SEEDS: [u64;5] = [0,8209,71059,511903,1801999]
+priv const ARMS: [str;4] = ["release volume","release laplace","history volume","history laplace"]
+
+// Independent enumeration of the reserved Cartesian product.
+priv fn expected() -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in [24u64,40] {
+        for rate in [4u64,8] {
+            if n == 40 && rate == 8 { continue }
+            for flow in FLOWS {
+                for seed in SEEDS {
+                    for arm in ARMS { out.push("$n $seed $arm $flow $rate") }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv struct Row {
+    n: u64
+    seed: u64
+    flow: u64
+    rate: u64
+    values: [f64;23]
+}
+
+priv fn valid(r: Row,q: u64) -> bool {
+    let n = r.n
+    let x = r.values
+    let cells = n*n*n/4
+    let count = n*r.rate*q/2
+    let h = 1.0f32/n.to_f32()
+    let t = count.to_f64()*(h/r.rate.to_f32()).to_f64()
+    let decay = if r.flow == 2 { std.f64.exp(-4.0*std.f64.PI*std.f64.PI*t/256.0) } else { 1.0f64 }
+    x[6] == q.to_f64() && x[7] == count.to_f64() && std.f64.abs(x[8]-t) < 1.0e-12 &&
+        x[9] == (cells*8).to_f64() && x[10] <= cells.to_f64() && x[10].to_u64().to_f64() == x[10] &&
+        std.f64.abs(x[18]-decay) < 1.0e-12 && x[15] <= x[14] && x[16] <= 2.0 &&
+        x[21] > 0.0 && x[22]+1.0e-6 >= x[21]/r.rate.to_f64()
+}
+
+// Each row must independently identify its case and observation time.
+// Reject incomplete trajectories, even if the terminal numbers look valid.
+priv fn trajectory(data: str,keys: [str]) -> Vec<Row> fails { std.Malformed,std.Overflow } {
+    let lines = std.text.lines(data)
+    if keys.is_empty() || lines.len() != 4*keys.len()+1 || lines[0] != HEADER { fail std.Malformed { at:0 } }
+    let rows = Vec.with_capacity<Row>(4*keys.len())
+    for i in 0..keys.len() {
+        for j in 0..i { if keys[j] == keys[i] { fail std.Malformed { at:i } } }
+        let previous = [0.0f64;23]
+        for q in 1..5u64 {
+            let line = i*4+q
+            let col = std.text.split(lines[line],"\t")
+            if col.len() != 23 { fail std.Malformed { at:line } }
+            let key = "${col[0]} ${col[1]} ${col[2]} ${col[3]} ${col[4]} ${col[5]}"
+            if key != keys[i] { fail std.Malformed { at:line } }
+            let n = std.num.parse_u64(col[0])?
+            let seed = std.num.parse_u64(col[1])?
+            let rate = std.num.parse_u64(col[5])?
+            let flow = 0u64
+            while flow < FLOWS.len() && FLOWS[flow] != col[4] { flow += 1 }
+            if n < 16 || n > 128 || n%8 != 0 || flow >= FLOWS.len() || (rate != 4 && rate != 8 && rate != 16) {
+                fail std.Malformed { at:line }
+            }
+            let values = [0.0f64;23]
+            for j in 6..23u64 {
+                let x = std.num.parse_f64(col[j])?
+                if !std.f64.is_finite(x) || x < 0.0 { fail std.Malformed { at:line } }
+                values[j] = x
+            }
+            let r = Row { n,seed,flow,rate,values }
+            if !valid(r,q) { fail std.Malformed { at:line } }
+            for j in [10u64,20,21,22] {
+                if values[j] < previous[j] { fail std.Malformed { at:line } }
+            }
+            previous = values
+            rows.push(r)
+        }
+    }
+    rows
+}
+
+priv fn endpoints(series: [Row]) -> Vec<Row> {
+    assert series.len()%4 == 0
+    let rows = Vec.with_capacity<Row>(series.len()/4)
+    for i in 0..series.len()/4 {
+        let r = series[i*4+3]
+        rows.push(Row { n:r.n,seed:r.seed,flow:r.flow,rate:r.rate,values:r.values })
+    }
+    rows
+}
+
+priv fn parse(data: str,keys: [str]) -> Vec<Row> fails { std.Malformed,std.Overflow } {
+    endpoints(trajectory(data,keys)?)
+}
+
+priv fn write(root: str,file: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    std.sys.Fs.write_atomic("$root/$file",bytes)?
+}

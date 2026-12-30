@@ -106,3 +106,64 @@ test "surface options from 1.0 retain their original unfiltered geometry" {
     let opt = std.json.decode<SurfaceOptions>(old)?
     assert opt.smoothing == 0 && opt.samples_per_cell == 2.0
 }
+
+// Original scalar cell walk, with no band selection or vector masks.
+priv fn cut_reference(d: [f32],nx: u64,slab: u64,iso: f32) -> f64 {
+    let total = 0.0f64
+    let full = 0u64
+    for k in 0..d.len()/slab-1 {
+        for j in 0..slab/nx-1 {
+            let row = k*slab+j*nx
+            for q in row..row+nx-1 {
+                let a = d[q]-iso
+                let b = d[q+1]-iso
+                let c = d[q+nx]-iso
+                let e = d[q+nx+1]-iso
+                let f = d[q+slab]-iso
+                let g = d[q+slab+1]-iso
+                let h = d[q+slab+nx]-iso
+                let i = d[q+slab+nx+1]-iso
+                if a < 0.0 && b < 0.0 && c < 0.0 && e < 0.0 && f < 0.0 && g < 0.0 && h < 0.0 && i < 0.0 { continue }
+                if a >= 0.0 && b >= 0.0 && c >= 0.0 && e >= 0.0 && f >= 0.0 && g >= 0.0 && h >= 0.0 && i >= 0.0 {
+                    full += 1
+                    continue
+                }
+                let values = [a,b,c,e,f,g,h,i]
+                for tet in TETS {
+                    total += clipped_tet(values[tet[0]],values[tet[1]],values[tet[2]],values[tet[3]]).to_f64()
+                }
+            }
+        }
+    }
+    full.to_f64()+total/6.0
+}
+
+test "SIMD cut volumes match each scalar tetrahedron in order through tails and scratch overflow" {
+    for nx in [2u64,3,4,5,7,8,9,11,19,101] {
+        let slab = nx*(if nx == 101 { 43u64 } else { 5u64 })
+        let depth = if nx == 101 { 37u64 } else { 7u64 }
+        let d = Vec.filled<f32>(slab*depth,0.0)
+        let scratch = Vec.filled<f32>(d.len(),-15.0)
+        for test_case in 0..5u64 {
+            for i in 0..d.len() {
+                d[i] = match test_case {
+                    0 => -1.0,
+                    1 => 0.5,
+                    2 => (i%nx).to_f32()/nx.to_f32(),
+                    3 => if i%2 == 0 { 0.0f32 } else { 0.5f32 },
+                    _ => ((i*5693+31)%811).to_f32()/778.0,
+                }
+            }
+            let expected = cut_reference(d,nx,slab,0.5)
+            assert cut_volume(d,nx,slab,0.5) == expected
+            provide { std.tasks.PoolTasks } {
+                let pooled = measure_level(d,nx,slab,0.5,mut scratch)
+                assert pooled == expected
+                if d.len() > 131072 && std.tasks.Tasks.width() > 1 {
+                    if test_case == 2 { assert scratch[0] > 2.0 }
+                    if test_case == 3 { assert scratch[0] == -1.0 }
+                }
+            }
+        }
+    }
+}

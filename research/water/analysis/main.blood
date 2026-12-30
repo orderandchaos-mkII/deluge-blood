@@ -1,0 +1,65 @@
+namespace balance
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "--compare" { compare_report(args[1],args[2])?; return }
+    if args.len() == 3 && args[0] == "--public" { study_faces(args[1],args[2])?; return }
+    if args.len() == 3 && args[0] == "--motion" { study_motion(args[1],args[2])?; return }
+    if args.len() == 3 && args[0] == "--compare-motion" {
+        let a = std.sys.Fs.read_text(args[1])?
+        let b = std.sys.Fs.read_text(args[2])?
+        if !close_tables(a,b,14,17)? { fail std.Malformed { at:0 } }
+        return
+    }
+    assert args.len() == 2
+    write(args[1],"predictions.tsv",predictions())?
+    if args[0] == "--predict" { return }
+    let root = args[0]
+    study_impulse(root,args[1])?
+    let out = HEADER.clone()
+    let d = rest_order("matrix")
+    let base = load(root,"base",d)?
+    check_rest(base,false)
+    for variant in ["no-jump","no-shift","no-limit"] {
+        let v = load(root,variant,d)?
+        check_rest(v,false)
+        variant_effect(mut out,base,v,variant)
+    }
+    let p = load(root,"placement",rest_order("placement"))?
+    let t = load(root,"transfer",rest_order("transfer"))?
+    check_rest(p,true)
+    check_rest(t,true)
+    let water = REST_HEADER.clone()
+    let pressure = PRESSURE_HEADER.clone()
+    for depth in [16u64,17] {
+        let box = Tank { n:16,depth }
+        matrix_controls(mut out,base,p,box)
+        pressure_effect(mut out,mut pressure,base,box)
+        for layout in [0u64,2,3,4,5,6] { rest_decision(mut out,mut water,p,box,layout) }
+    }
+    for shape in SIZES {
+        let n = shape[1]
+        for depth in [n,n+1] {
+            for rate in [1u64,2] {
+                let box = Tank { n,depth,rate,held:true }
+                pressure_effect(mut out,mut pressure,t,box)
+                rest_decision(mut out,mut water,t,box,4)
+            }
+        }
+    }
+    write(args[1],"rest.tsv",water)?
+    write(args[1],"pressure.tsv",pressure)?
+    let w = load(root,"response",wave_order("response"))?
+    let h = load(root,"refine",wave_order("refine"))?
+    let r = load(root,"reversal",wave_order("reversal"))?
+    check_waves(w)
+    check_waves(h)
+    check_split(r)
+    let decisions = WAVE_HEADER.clone()
+    let signs = SYMMETRY_HEADER.clone()
+    summarize_waves(mut out,mut decisions,mut signs,w,h,r)
+    write(args[1],"waves.tsv",decisions)?
+    write(args[1],"signs.tsv",signs)?
+    write(args[1],"background.svg",split_chart(r))?
+    write(args[1],"summary.tsv",out)?
+}

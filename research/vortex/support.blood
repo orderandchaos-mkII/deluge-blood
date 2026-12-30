@@ -1,0 +1,174 @@
+// Pressure-mask experiments for a stationary box with no sources,
+// topology edits, changing walls or particle creation.
+namespace deluge
+
+// These switches exist only in the research workspace. Modes compare
+// different information available to the pressure solve on a closed box.
+@derive(Copy)
+pub enum DomainProbe {
+    Volume, Full, Known, Prior, Core, Patched, Filled,
+    Advected, Repair, Exact, Memory, Laplace, Weak
+}
+
+@derive(Copy)
+pub enum TransferProbe { Linear, Quadratic, Tent }
+
+priv struct VortexBuffers {
+    last: Vec<u8> = []
+    voids: Vec<u64> = []
+    next: Vec<f32> = []
+}
+
+priv fn remembers(d: DomainProbe) -> bool {
+    match d {
+        .Full | .Known | .Exact | .Volume | .Filled => false,
+        _ => true,
+    }
+}
+
+priv fn mark_box(mut s: Solver) {
+    for i in 0..s.grid.size {
+        if s.solid[i] == 0 { s.occupied[i] = 1u8 }
+    }
+}
+
+priv fn trial_faces(mut s: Solver) {
+    match s.config.probe {
+        .Full => mark_box(mut s),
+        .Patched | .Filled | .Repair | .Exact => replenish(mut s),
+        .Laplace | .Weak => extend_faces(mut s),
+        _ => {},
+    }
+}
+
+priv fn remember_liquid(mut s: Solver) {
+    if !remembers(s.config.probe) { return }
+    if s.study.last.len() != s.grid.size { s.study.last = Vec.filled<u8>(s.grid.size,0u8) }
+    let _ = std.slice.copy_from(mut s.study.last.slice_mut(0,s.grid.size),s.occupied)
+}
+
+@overflow(wrap)
+priv fn behind_interface(old: [u8],solid: [u8],i: u64,g: Grid) -> bool {
+    if old[i] == 0 || solid[i] != 0 { return false }
+    for a in [i-g.slab,i,i+g.slab] {
+        for b in [a-g.nx,a,a+g.nx] {
+            for j in b-1..b+2 {
+                if solid[j] == 0 && old[j] == 0 { return false }
+            }
+        }
+    }
+    true
+}
+
+// Broad present support avoids reliance on the centre alone. Exclude
+// solid cells from both sums. This is only used in the old liquid core.
+@overflow(wrap)
+priv fn near_volume(c: [f32],solid: [u8],i: u64,g: Grid,strict: bool) -> bool {
+    let volume = 0.0f32
+    let n = 0u64
+    for a in [i-g.slab,i,i+g.slab] {
+        for b in [a-g.nx,a,a+g.nx] {
+            for j in b-1..b+2 {
+                if solid[j] == 0 {
+                    volume += c[j]
+                    n += 1
+                }
+            }
+        }
+    }
+    if strict { volume >= n.to_f32()*0.5 } else { volume > 0.0 }
+}
+
+priv fn prior_support(mut s: Solver) {
+    let g = s.grid
+    let mode = s.config.probe
+    if mode is .Known || mode is .Exact { mark_box(mut s); return }
+    if !remembers(mode) { return }
+    for i in g.slab..g.size-g.slab {
+        if s.occupied[i] != 0 || !behind_interface(s.study.last,s.solid,i,g) { continue }
+        let supported = match mode {
+            .Prior => s.surface_pressure.color[i] > 0.0,
+            .Core | .Patched => near_volume(s.surface_pressure.color,s.solid,i,g,true),
+            .Advected | .Repair => near_volume(s.surface_pressure.color,s.solid,i,g,false),
+            .Memory | .Laplace | .Weak => true,
+            _ => false,
+        }
+        if supported { s.occupied[i] = 1u8 }
+    }
+}
+
+// If both parallel neighbours have data, the linear interpolant at
+// their midpoint is exact on affine flows. Use all such axes symmetrically.
+// Read only faces that received mass so fills cannot cascade in scan order.
+@overflow(wrap)
+priv fn replenish(mut s: Solver) {
+    let g = s.grid
+    let steps = [1u64,g.nx,g.slab]
+    for i in g.slab..g.size-g.slab {
+        if s.solid[i] != 0 || s.occupied[i] == 0 { continue }
+        for a in 0..3u64 {
+            let f = 3*i+a
+            if s.mass[f] > FACE_EPSILON || s.occupied[i-steps[a]] == 0 { continue }
+            let total = 0.0f32
+            let count = 0u64
+            for d in steps {
+                let l = i-d
+                let r = i+d
+                if s.mass[3*l+a] <= FACE_EPSILON || s.mass[3*r+a] <= FACE_EPSILON { continue }
+                if d != steps[a] && (s.solid[l] != 0 || s.solid[r] != 0) { continue }
+                total += s.velocity[3*l+a]+s.velocity[3*r+a]
+                count += 2
+            }
+            if count > 0 { s.velocity[f] = total/count.to_f32() }
+        }
+    }
+}
+
+// Extend supported velocities only into missing liquid-liquid faces.
+// A face next to the wall in its own normal direction sees zero there.
+// Free slip in each tangential direction gives a reflected neighbour,
+// which drops out of the discrete Laplace equation.
+@overflow(wrap)
+priv fn extend_faces(mut s: Solver) {
+    let g = s.grid
+    let strides = [1u64,g.nx,g.slab]
+    let threshold = if s.config.probe is .Weak { 1.0f32 } else { FACE_EPSILON }
+    s.study.voids.clear()
+    for i in g.slab..g.size-g.slab {
+        if s.solid[i] != 0 || s.occupied[i] == 0 { continue }
+        for a in 0..3u64 {
+            let f = 3*i+a
+            if s.mass[f] <= threshold && s.occupied[i-strides[a]] != 0 { s.study.voids.push(f) }
+        }
+    }
+    let n = s.study.voids.len()
+    if n == 0 { return }
+    if s.study.next.len() < n { s.study.next = Vec.filled<f32>(n,0.0) }
+    for _ in 0..96u64 {
+        let change = 0.0f32
+        for k in 0..n {
+            let f = s.study.voids[k]
+            let i = f/3
+            let a = f%3
+            let normal = strides[a]
+            let sum = 0.0f32
+            let count = 0u64
+            for d in strides {
+                for j in [i-d,i+d] {
+                    if s.solid[j] != 0 || s.solid[j-normal] != 0 {
+                        if d == normal { count += 1 }
+                        continue
+                    }
+                    if s.occupied[j] == 0 && s.occupied[j-normal] == 0 { continue }
+                    sum += s.velocity[3*j+a]
+                    count += 1
+                }
+            }
+            let guess = if count == 0 { s.velocity[f] } else { sum/count.to_f32() }
+            s.study.next[k] = guess
+            change = std.num.max(change,std.f32.abs(guess-s.velocity[f]))
+        }
+        for k in 0..n { s.velocity[s.study.voids[k]] = s.study.next[k] }
+        if change <= 1.0e-7 { break }
+    }
+}

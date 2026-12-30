@@ -15,27 +15,7 @@ pub fn Solver.save_checkpoint(s: Solver) -> Vec<u8> {
     let mp = weighted || !s.phases.is_empty() || !s.particle_color.is_empty()
     let extra = if mp { 12 + s.phases.len() * 21 + s.particle_phase.len() + s.particle_color.len() * 12 } else { 0 }
     if weighted { extra += 4*s.particles.len() }
-    let raw = Vec.with_capacity<u8>(68 + s.particles.len() * 24 + s.gradients.len() * 4 + s.pressure.len() * 4 + extra)
-    raw.push_u64_le(s.tick)
-    raw.push_u64_le(std.f64.to_bits(s.time))
-    raw.push_u64_le(s.grid.nx)
-    raw.push_u64_le(s.grid.ny)
-    raw.push_u64_le(s.grid.nz)
-    raw.push_u32_le(std.f32.to_bits(s.grid.h))
-    raw.push_u64_le(s.particles.len())
-    raw.push_u64_le(s.gradients.len())
-    raw.push_u64_le(s.pressure.len())
-    let pv = s.particles.view_of()
-    for i in 0..pv.x.len() {
-        raw.push_u32_le(std.f32.to_bits(pv.x[i]))
-        raw.push_u32_le(std.f32.to_bits(pv.y[i]))
-        raw.push_u32_le(std.f32.to_bits(pv.z[i]))
-        raw.push_u32_le(std.f32.to_bits(pv.vx[i]))
-        raw.push_u32_le(std.f32.to_bits(pv.vy[i]))
-        raw.push_u32_le(std.f32.to_bits(pv.vz[i]))
-    }
-    for g in s.gradients { raw.push_u32_le(std.f32.to_bits(g)) }
-    for p in s.pressure { raw.push_u32_le(std.f32.to_bits(p)) }
+    let raw = checkpoint_core(s,extra)
     if mp {
         raw.push_u32_le(s.phases.len().to_u32())
         raw.push_u32_le(s.particle_phase.len().to_u32())
@@ -58,10 +38,41 @@ pub fn Solver.save_checkpoint(s: Solver) -> Vec<u8> {
     if weighted {
         for i in 0..s.particles.len() { raw.push_u32_le(std.f32.to_bits(s.particle_weight(i))) }
     }
+    let magic = if weighted { CKP3_MAGIC } else if mp { CKP2_MAGIC } else { CKP1_MAGIC }
+    pack_checkpoint(magic,raw)
+}
+
+// The single-liquid core is also the prefix of an enclosed restart.
+priv fn checkpoint_core(s: Solver,extra: u64) -> Vec<u8> {
+    let raw = Vec.with_capacity<u8>(68 + s.particles.len() * 24 + s.gradients.len() * 4 + s.pressure.len() * 4 + extra)
+    raw.push_u64_le(s.tick)
+    raw.push_u64_le(std.f64.to_bits(s.time))
+    raw.push_u64_le(s.grid.nx)
+    raw.push_u64_le(s.grid.ny)
+    raw.push_u64_le(s.grid.nz)
+    raw.push_u32_le(std.f32.to_bits(s.grid.h))
+    raw.push_u64_le(s.particles.len())
+    raw.push_u64_le(s.gradients.len())
+    raw.push_u64_le(s.pressure.len())
+    let pv = s.particles.view_of()
+    for i in 0..pv.x.len() {
+        raw.push_u32_le(std.f32.to_bits(pv.x[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.y[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.z[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.vx[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.vy[i]))
+        raw.push_u32_le(std.f32.to_bits(pv.vz[i]))
+    }
+    for g in s.gradients { raw.push_u32_le(std.f32.to_bits(g)) }
+    for p in s.pressure { raw.push_u32_le(std.f32.to_bits(p)) }
+    raw
+}
+
+priv fn pack_checkpoint(magic: [u8;4],raw: [u8]) -> Vec<u8> {
     let crc = std.hash.crc32(raw)
     let packed = std.compress.zstd.compress(raw)
     let out = Vec.with_capacity<u8>(12 + packed.len())
-    out.push_bytes(if weighted { CKP3_MAGIC } else if mp { CKP2_MAGIC } else { CKP1_MAGIC })
+    out.push_bytes(magic)
     out.push_u32_le(crc)
     out.push_u32_le(raw.len().to_u32())
     out.push_bytes(packed)
@@ -154,6 +165,13 @@ pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
     if data.len() < 12 || data[0] != 67 || data[1] != 75 || data[2] != 80 || data[3] < 49 || data[3] > 51 {
         fail Error { kind:.InvalidOptions, field:"checkpoint", detail:"bad CKP1/CKP2/CKP3 header" }
     }
+    let raw = unpack_checkpoint(data)?
+    validate_checkpoint(raw,s.grid,data[3])?
+    restore_checkpoint(mut s,raw,data[3])
+}
+
+priv fn unpack_checkpoint(data: [u8]) -> Vec<u8> fails { Error } {
+    assert data.len() >= 12
     let want_crc = std.bytes.load_u32_le(data, 4)
     let raw_len = std.bytes.load_u32_le(data, 8).to_u64()
     if raw_len < 68 || raw_len > 536_870_912 {
@@ -166,7 +184,10 @@ pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
     if std.hash.crc32(raw) != want_crc || raw.len() != raw_len {
         fail Error { kind: .InvalidOptions, field: "checkpoint", detail: "CRC32 mismatch or truncated payload" }
     }
-    validate_checkpoint(raw,s.grid,data[3])?
+    raw
+}
+
+priv fn restore_checkpoint(mut s: Solver,raw: [u8],version: u8) {
     s.tick = std.bytes.load_u64_le(raw,0)
     s.time = std.f64.from_bits(std.bytes.load_u64_le(raw,8))
     let np = std.bytes.load_u64_le(raw,44)
@@ -197,7 +218,7 @@ pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
     s.particle_phase.clear()
     s.particle_color.clear()
     s.particle_weights.clear()
-    if data[3] != 49 {
+    if version != 49 {
         let nph = (r.u32_le() ?? 0).to_u64()
         let npp = (r.u32_le() ?? 0).to_u64()
         let npc = (r.u32_le() ?? 0).to_u64()
@@ -218,7 +239,7 @@ pub fn Solver.load_checkpoint(mut s: Solver, data: [u8]) fails { Error } {
             s.particle_color.push([cr, cg, cb])
         }
     }
-    if data[3] == 51 {
+    if version == 51 {
         s.particle_weights.reserve(np)
         for _ in 0..np { s.particle_weights.push(std.f32.from_bits(r.u32_le() ?? 0)) }
     }

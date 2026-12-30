@@ -1,0 +1,13 @@
+namespace deluge
+
+// Only in the isolated client build. The normal startup branch handles
+// a missing last interval. The clock, APIC gradients and pressure stay.
+pub fn EnclosedFlow.probe_startup(mut flow: EnclosedFlow,reset: bool) {
+    assert flow.interval > 0.0 && flow.solver.tick > 0
+    assert flow.solver.surface_pressure.defect.len() == flow.solver.grid.size
+    if reset {
+        flow.interval = 0.0
+    } else {
+        for i in 0..flow.solver.grid.size { flow.solver.surface_pressure.defect[i] = 0.0 }
+    }
+}

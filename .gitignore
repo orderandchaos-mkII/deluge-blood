@@ -23,6 +23,13 @@
 !/docs/water.png
 !/docs/amber.png
 !/docs/oil.png
+!/research/optics/examples/crown-fast.png
+!/research/optics/examples/crown-detail.png
+!/research/optics/examples/collision-fast.png
+!/research/optics/examples/collision-detail.png
+!/research/optics/examples/aquarium-fast.png
+!/research/optics/examples/aquarium-detail.png
+!/research/optics/examples/aquarium-mean.png
 *.zip
 reference/
 output/

@@ -1,0 +1,91 @@
+namespace comparison
+
+priv fn power_gate(mode: str,paired: f64,wins: u64,filter: f64) -> bool {
+    if mode == "standard" { return paired <= 0.95 && wins >= 4 && filter < 1.0 }
+    paired <= 1.05
+}
+
+priv fn pair_times(r: [str],i: u64) -> [u64;3] fails { std.Malformed,std.Overflow } {
+    let a = std.num.parse_u64(r[i])?
+    let b = std.num.parse_u64(r[i+1])?
+    let c = std.num.parse_u64(r[i+2])?
+    if a == 0 || b == 0 || a >= c || c-a != b { fail std.Malformed { at:i } }
+    [a,b,c]
+}
+
+// Each row combines two captures. Rep 0 warms both paths. The other
+// two rows reverse their order while keeping the same image.
+priv fn power_rows(input: str,stage: str,reference: [Sample],mut out: str)
+        fails { std.Malformed,std.Overflow } {
+    let lines = std.text.lines(input)
+    let screen = stage == "screen"
+    let groups = if screen { 1u64 } else { 4u64 }
+    let modes = [1u64,2,3,5]
+    if lines.len() != 1+18*groups || lines[0] != "scene\tframe\tsetting\trep\tfirst\tworkers\tpow_trace_ns\tpow_filter_ns\tpow_camera_ns\tsquare_trace_ns\tsquare_filter_ns\tsquare_camera_ns\tcrc_pfm" {
+        fail std.Malformed { at:0 }
+    }
+    for s in 0..2u64 {
+        for j in 0..groups {
+            let k = if screen { 2u64 } else { modes[j] }
+            let ratios = Vec.new<f64>()
+            let traces = Vec.new<f64>()
+            let filters = Vec.new<f64>()
+            let old = Vec.new<f64>()
+            let new_time = Vec.new<f64>()
+            let wins = 0u64
+            let faster = 0u64
+            let crc = 0u64
+            for i in 0..9u64 {
+                let rep = i%3
+                let frame = (i/3)*2+(if screen { 0u64 } else { 1u64 })
+                let order = if rep%2 == s { "square" } else { "pow" }
+                let n = 1+9*(s*groups+j)+i
+                let row = std.text.split(lines[n],"\t")
+                if row.len() != 13 || row[0] != SHOTS[s] || row[1] != "$frame" || row[2] != JOBS[k] ||
+                    row[3] != "$rep" || row[4] != order || row[5] != "12" { fail std.Malformed { at:n } }
+                let a = pair_times(row,6)?
+                let b = pair_times(row,9)?
+                let sum = std.num.parse_u64(row[12])?
+                if sum > 4294967295 || (!screen && sum != reference[s*216+k*24+(i/3)*8].pfm) {
+                    fail std.Malformed { at:n }
+                }
+                if rep == 0 { crc = sum; continue }
+                if sum != crc { fail std.Malformed { at:n } }
+                old.push(a[1].to_f64()/1.0e6)
+                new_time.push(b[1].to_f64()/1.0e6)
+                traces.push(b[0].to_f64()/a[0].to_f64())
+                filters.push(b[1].to_f64()/a[1].to_f64())
+                ratios.push(b[2].to_f64()/a[2].to_f64())
+                if b[2] < a[2] { wins += 1 }
+                if b[1] < a[1] { faster += 1 }
+            }
+            let camera = median(mut ratios)
+            let filter = median(mut filters)
+            let pass = power_gate(JOBS[k],camera,wins,filter)
+            out.push("$stage\t${SHOTS[s]}\t${JOBS[k]}\t${fixed(median(mut old))}\t${fixed(median(mut new_time))}")
+            out.push("\t${fixed(median(mut traces))}\t${fixed(filter)}\t$faster\t${fixed(camera)}\t$wins\t$pass\n")
+        }
+    }
+}
+
+priv fn power_report(root: str,src: str,dst: str)
+        needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let reference = timings(std.sys.Fs.read_text("$root/results/timing-repeat.tsv")?)?
+    let out = "stage\tscene\tsetting\tpow_filter_ms\tsquare_filter_ms\ttrace_ratio\tfilter_ratio\tfilter_wins\tcamera_ratio\tcamera_wins\tpass\n"
+    for stage in ["screen","check"] {
+        power_rows(std.sys.Fs.read_text("$src/$stage.tsv")?,stage,reference,mut out)?
+    }
+    save("$dst/weights.tsv",out)?
+}
+
+test "normal weight comparisons use the full camera and the local filter" {
+    assert power_gate("standard",0.95,4,0.8)
+    assert !power_gate("standard",0.9501,5,0.8)
+    assert !power_gate("standard",0.93,3,0.8)
+    assert !power_gate("standard",0.90,6,1.0)
+    assert power_gate("detail",1.05,2,0.6)
+    assert !power_gate("detail",1.0501,3,0.6)
+    let good: Option<[u64;3]> = try pair_times(["100","2","102"],0)
+    let bad: Option<[u64;3]> = try pair_times(["100","2","103"],0)
+    assert good.is_some() && bad.is_none()
+}

@@ -1,0 +1,135 @@
+// Research only. Inserted into a disposable Deluge build so we use
+// exactly the volume stencil and its derivative from the release.
+namespace deluge
+
+@derive(Copy)
+pub struct PlacementStats {
+    pub before: f64 = 0.0
+    pub after: f64 = 0.0
+    pub shift: f64 = 0.0
+    pub scatter: f64 = 0.0
+    pub clipped: u64 = 0
+}
+
+@inline(always)
+priv fn mid_stratum(x: f32) -> f32 {
+    0.5*(2.0*x).to_u64().to_f32()+0.25
+}
+
+@inline(always)
+priv fn cell_units(g: Grid,p: Particle) -> [f32;3] {
+    let inv = 1.0/g.h
+    [p.x*inv+0.5*g.nx.to_f32(),p.y*inv+2.0,p.z*inv+2.0]
+}
+
+// The integral of the trilinear tent over a half-cell stratum equals
+// the weight at the midpoint times its volume. A solid face folds its
+// missing weight back into the same stratum.
+priv fn midpoint_target(s: Solver) -> Vec<f32> {
+    let g = s.grid
+    let target = Vec.filled<f32>(g.size,0.0)
+    for j in 0..s.particles.len() {
+        let r = cell_units(g,s.particles.at(j))
+        let (ids,t) = volume_stencil(s.solid,g.nx,g.slab,mid_stratum(r[0]),mid_stratum(r[1]),mid_stratum(r[2]))
+        for u in 0..8u64 {
+            let w = 0.125f32
+            for a in 0..3u64 {
+                w *= if ((u >> a)&1) == 0 { 1.0-t[a] } else { t[a] }
+            }
+            target[ids[u]] += w
+        }
+    }
+    target
+}
+
+priv fn deposition_error(s: Solver,target: [f32],mut error: [f32]) -> f64 {
+    deposit_indicator(mut error,s.particles,[],s.solid,s.grid)
+    let norm = 0.0f64
+    for i in 0..target.len() {
+        error[i] -= target[i]
+        let r = error[i].to_f64()
+        norm += r*r
+    }
+    norm
+}
+
+// For this experiment all markers have equal volume, one eighth cell.
+// marker_shift is minus the gradient of sum_i(error_i * weight_i) at
+// the particle with the error held fixed. Multiply by 1/8 for its volume.
+// A simultaneous update uses the same deposited field for every marker.
+pub fn Solver.fit_initial(mut s: Solver,passes: u64) -> PlacementStats {
+    assert s.tick == 0 && s.speed() == 0.0 && !s.particles.is_empty() && s.particle_weights.is_empty()
+    let g = s.grid
+    let count = s.particles.len()
+    let cells = ((g.nx-4)*(g.ny-4)*(g.nz-4)).to_f64()
+    let coords = Vec.with_capacity<[f32;3]>(count)
+    for j in 0..count { coords.push(cell_units(g,s.particles.at(j))) }
+    let target = midpoint_target(s)
+    let error = Vec.filled<f32>(g.size,0.0)
+    let norm = deposition_error(s,target,mut error)
+    let stats = PlacementStats { before:std.f64.sqrt(norm/cells) }
+    for _ in 0..passes {
+        for j in 0..count {
+            let p = s.particles.at(j)
+            let r = cell_units(g,p)
+            let d = marker_shift(error,s.solid,g.nx,g.slab,r[0],r[1],r[2])
+            let delta = [0.0f32;3]
+            for a in 0..3u64 {
+                let offset = r[a]-mid_stratum(coords[j][a])
+                let next = offset+0.125*d[a]
+                let bounded = cap(next,-0.24,0.24)
+                if next != bounded { stats.clipped += 1 }
+                delta[a] = (bounded-offset)*g.h
+            }
+            p.x += delta[0]
+            p.y += delta[1]
+            p.z += delta[2]
+            s.particles.put(j,p)
+        }
+        norm = deposition_error(s,target,mut error)
+    }
+    stats.after = std.f64.sqrt(norm/cells)
+    for j in 0..count {
+        let r = cell_units(g,s.particles.at(j))
+        for a in 0..3u64 {
+            let q = mid_stratum(coords[j][a])
+            assert mid_stratum(r[a]) == q
+            let offset = (r[a]-q).to_f64()
+            let travel = (r[a]-coords[j][a]).to_f64()
+            stats.scatter += offset*offset
+            stats.shift += travel*travel
+        }
+    }
+    stats.shift = std.f64.sqrt(stats.shift/count.to_f64())
+    stats.scatter = std.f64.sqrt(stats.scatter/count.to_f64())
+    stats
+}
+
+test "pool study reproduces the analytic full and half-layer target including walls" {
+    for level in [3.0f32,3.5] {
+        let g = Grid.new(4.0,4.0,6.0,1.0)
+        let s = Solver.new(g,0,Options.water())
+        s.seed { _,_,z => if z < level { .Some([0.0,0.0,0.0]) } else { .None } }
+        let target = midpoint_target(s)
+        for i in 0..g.size {
+            let z = i/g.slab
+            let value = if s.solid[i] != 0 { 0.0f32 }
+                else if z < 4 { 1.0f32 }
+                else if z == 4 { if level == 3.0 { 0.875f32 } else { 1.0f32 } }
+                else if z == 5 { if level == 3.0 { 0.125f32 } else { 0.5f32 } }
+                else { 0.0f32 }
+            assert target[i] == value
+        }
+        let count = s.particles.len()
+        let m = s.fit_initial(4)
+        assert s.particles.len() == count && m.after < m.before && m.scatter > 0.0 && m.shift > 0.0
+    }
+}
+
+test "pool study exact lattice is stationary under the initial fit" {
+    let g = Grid.new(4.0,4.0,6.0,1.0)
+    let s = Solver.new(g,0,Options {})
+    s.seed { _,_,z => if z < 3.5 { .Some([0.0,0.0,0.0]) } else { .None } }
+    let m = s.fit_initial(4)
+    assert m.after == 0.0 && m.before == 0.0 && m.shift == 0.0 && m.scatter == 0.0
+}

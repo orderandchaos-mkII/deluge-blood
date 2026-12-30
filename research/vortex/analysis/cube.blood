@@ -1,0 +1,103 @@
+namespace scores
+
+priv const CUBE_SIZES: [u64;4] = [16,24,32,48]
+
+priv fn check_reference(data: str) fails { std.Malformed } {
+    let header = "n\teighths\tlow\tmiddle\thigh\tall_lo_mid\tall_mid_hi\tz_lo_mid\tz_mid_hi\tenergy\tcurl_squared\tdirect_max\tparity_max\tsolenoidal_max\tall_12_18\tall_18_24\tz_12_18\tz_18_24"
+    let lines = table(data,header,8)?
+    let row = 1u64
+    for m in [1u64,2] {
+        for n in CUBE_SIZES {
+            let x = sample(lines[row],18,"")?
+            if x[0] != n.to_f64() || x[1] != m.to_f64() || x[2] != 24.0 || x[3] != 32.0 || x[4] != 40.0 ||
+               x[6] >= 1.0e-7 || x[8] >= 1.0e-7 || std.f64.abs(x[9]-0.125) >= 1.0e-11 ||
+               x[10] <= 0.75 || x[11] >= 1.0e-12 || x[12] >= 1.0e-11 || x[13] >= 1.0e-12 ||
+               (m == 2 && (x[6] >= x[5] || x[8] >= x[7])) { fail std.Malformed { at:row } }
+            row += 1
+        }
+    }
+}
+
+priv fn cube_row(line: str,n: u64,seed: u64,method: str,m: u64,extra: u64) -> [f64;29] fails { std.Malformed } {
+    let r = sample(line,17,method)?
+    let steps = m*n/2+extra
+    let cells = n*n*n
+    if r[0] != n.to_f64() || r[1] != seed.to_f64() || r[3] != m.to_f64() || r[4] != extra.to_f64() ||
+       r[5] != steps.to_f64() || std.f64.abs(r[6]-clock(n,steps)) > 1.0e-12 || r[7] != (8*cells).to_f64() ||
+       r[8] != (3*(n-1)*n*n).to_f64() || !integer(r[9],cells) || r[13] <= 0.0 ||
+       std.f64.abs(r[14]-r[13]) > r[11]*r[13]+1.0e-12 || r[16] > 0.93 { fail std.Malformed { at:steps } }
+    r
+}
+
+priv struct Cube {
+    n: u64
+    m: u64
+    nominal: [f64;2]
+    next: [f64;2]
+    release: [f64;3]
+    history: [f64;3]
+}
+
+priv fn cube_pairs(data: str,mut out: str) -> Vec<Cube> fails { std.Malformed } {
+    let header = "n\tseed\tmethod\teighths\textra\tsteps\ttime\tmarkers\tfaces\tmax_missing\tface_l2\tvertical_l2\tmax_error\treference_z_rms\tcomputed_z_rms\tmax_residual\tpeak_cfl"
+    let lines = table(data,header,72)?
+    let first = 1u64
+    let rows = Vec.new<Cube>()
+    out.push("n,seed,time")
+    for key in ["face_l2","vertical_l2","max_error"] {
+        out.push(",nominal_$key,next_$key,best_$key,trial_$key")
+    }
+    out.push(",reference_z_rms,nominal_z_rms,next_z_rms,trial_z_rms\n")
+    for n in CUBE_SIZES {
+        for seed in [0u64,67489,637201] {
+            for j in 0..2u64 {
+                let m = j+1
+                let a = cube_row(lines[first+2*j],n,seed,"release",m,0)?
+                let b = cube_row(lines[first+2*j+1],n,seed,"release",m,1)?
+                let c = cube_row(lines[first+4+j],n,seed,"history",m,0)?
+                if a[13] != b[13] || a[13] != c[13] { fail std.Malformed { at:first } }
+                out.push("$n,$seed,${m.to_f64()/8.0}")
+                let base = [0.0f64;3]
+                let alt = [0.0f64;3]
+                for i in 0..3u64 {
+                    let k = i+10
+                    base[i] = std.num.min(a[k],b[k])
+                    alt[i] = c[k]
+                    out.push(",${a[k]},${b[k]},${base[i]},${alt[i]}")
+                }
+                out.push(",${a[13]},${a[14]},${b[14]},${c[14]}\n")
+                rows.push(Cube { n,m,nominal:[a[10],a[11]],next:[b[10],b[11]],release:base,history:alt })
+            }
+            first += 6
+        }
+    }
+    rows
+}
+
+priv fn cube_report(rows: [Cube]) -> str {
+    let out = "n\teighths\tmetric\t$TOTALS"
+    for n in [0u64,16,24,32,48] {
+        for m in [0u64,1,2] {
+            for i in 0..3u64 {
+                let base = Vec.new<f64>()
+                let alt = Vec.new<f64>()
+                for r in rows {
+                    if (n == 0 || r.n == n) && (m == 0 || m == r.m) {
+                        base.push(r.release[i])
+                        alt.push(r.history[i])
+                    }
+                }
+                let key = ["face_l2","vertical_l2","max_error"][i]
+                compare(mut out,"$n\t$m\t$key",mut base,mut alt)
+            }
+        }
+    }
+    out
+}
+
+test "the later projection must still be scored against the same physical target" {
+    let line = "16\t0\trelease\t1\t1\t9\t0.140625\t32768\t11520\t0\t0.02\t0.05\t0.03\t0.04\t0.039\t0\t0.25"
+    assert (try cube_row(line,16,0,"release",1,1)).is_ok()
+    assert (try cube_row(line,16,0,"release",1,0)).is_err()
+    assert (try cube_row(line,16,0,"release",2,1)).is_err()
+}

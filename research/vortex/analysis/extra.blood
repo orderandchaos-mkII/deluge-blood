@@ -1,0 +1,122 @@
+namespace scores
+
+// The follow-ups use different schedules and columns to the selection
+// experiment. Validate them against independently enumerated clocks.
+priv fn table(data: str,header: str,size: u64) -> Vec<str> fails { std.Malformed } {
+    let lines = std.text.lines(data)
+    if lines.len() != size+1 || lines[0] != header { fail std.Malformed { at:0 } }
+    lines
+}
+
+priv fn value(s: str) -> f64 fails { std.Malformed } {
+    let x = std.num.parse_f64(s)?
+    if !std.f64.is_finite(x) || x < 0.0 { fail std.Malformed { at:0 } }
+    x
+}
+
+priv fn sample(line: str,count: u64,name: str) -> [f64;29] fails { std.Malformed } {
+    let col = std.text.split(line,"\t")
+    if col.len() != count || count > 29 { fail std.Malformed { at:0 } }
+    let x = [0.0f64;29]
+    for j in 0..count {
+        if j == 2 && name != "" {
+            if name != col[j] { fail std.Malformed { at:2 } }
+        } else {
+            x[j] = value(col[j])?
+        }
+    }
+    x
+}
+
+priv fn integer(x: f64,max: u64) -> bool {
+    x >= 0.0 && x <= max.to_f64() && x.to_u64().to_f64() == x
+}
+
+priv fn clock(n: u64,steps: u64) -> f64 {
+    steps.to_f64()*(0.25f32/n.to_f32()).to_f64()
+}
+
+priv fn compare(mut out: str,label: str,mut base: [f64],mut alt: [f64]) {
+    assert !base.is_empty() && base.len() == alt.len()
+    let better = 0u64
+    let worse = 0u64
+    let changes = Vec.new<f64>()
+    let n = base.len()
+    for i in 0..n {
+        if base[i] > alt[i] { better += 1 }
+        if base[i] < alt[i] { worse += 1 }
+        if base[i] > 0.0 { changes.push(1.0-alt[i]/base[i]) }
+    }
+    let before = median(mut base)
+    let after = median(mut alt)
+    let reduction = if changes.len() == n { median(mut changes) } else { 0.0f64 }
+    let result = if changes.len() == n { "$reduction" } else { "-" }
+    out.push("$label\t$n\t$better\t$worse\t$before\t$after\t$result\t${base[n-1]}\t${alt[n-1]}\n")
+}
+
+priv const TOTALS: str = "pairs\tlower\thigher\tbase_median\ttrial_median\tmedian_paired_reduction\tbase_max\ttrial_max\n"
+
+priv fn timings(data: str) -> str fails { std.Malformed } {
+    let header = "cells\tseed\tpair\torder\tmethod\tdomain\twall_seconds\tuser_seconds\tsystem_seconds"
+    let lines = table(data,header,32)?
+    let report = "n\tseed\tmetric\t$TOTALS"
+    let line = 1u64
+    for n in ["32","48"] {
+        for seed in ["0","93871"] {
+            let base = Vec.new<f64>()
+            let alt = Vec.new<f64>()
+            for pair in 1..5u64 {
+                let release_first = (seed == "0") == (pair == 1 || pair == 4)
+                for slot in [1u64,2] {
+                    let release = (slot == 1) == release_first
+                    let a = if release { "release" } else { "history" }
+                    let b = if release { "volume" } else { "laplace" }
+                    let row = std.text.split(lines[line],"\t")
+                    if row.len() != 9 || row[0] != n || row[1] != seed || row[2] != "$pair" ||
+                       row[3] != "$slot" || row[4] != a || row[5] != b { fail std.Malformed { at:line } }
+                    let seconds = value(row[6])?
+                    let user = value(row[7])?
+                    let system = value(row[8])?
+                    if seconds <= 0.0 || user <= 0.0 || system < 0.0 { fail std.Malformed { at:line } }
+                    if release { base.push(seconds) } else { alt.push(seconds) }
+                    line += 1
+                }
+            }
+            compare(mut report,"$n\t$seed\tseconds",mut base,mut alt)
+        }
+    }
+    report
+}
+
+test "invalid sample counts, nonfinite values and incorrect methods cannot enter medians" {
+    assert (try table("head\nrow","head",2)).is_err()
+    assert (try table("bad\nrow","head",1)).is_err()
+    assert (try sample("1\t2\twrong",3,"history")).is_err()
+    assert (try sample("1\t2\t3",4,"")).is_err()
+    for v in ["nan","NaN","inf","1e999","-0.2"] {
+        assert (try value(v)).is_err()
+    }
+}
+
+test "the reducer rejects changed keys and malformed clock, energy and pressure data" {
+    let samples = ""
+    for j in 1..5u64 {
+        let t = j.to_f64()*0.5
+        samples.push("16\t0\trelease\tvolume\tunit\t4\t$j\t${32*j}\t$t\t8192\t0\t0.1\t0.1\t0.1\t0.3\t0\t0.01\t0.98\t1\t0\t0\t1\t0.25\n")
+    }
+    let key = "16 0 release volume unit 4"
+    let ok = "$HEADER\n$samples"
+    let changed: Option<Vec<Row>> = try parse(ok,["16 1 release volume unit 4"])
+    let missing: Option<Vec<Row>> = try parse(ok,[key.clone(),key.clone()])
+    let duplicate: Option<Vec<Row>> = try parse("$ok$samples",[key.clone(),key.clone()])
+    assert changed is .None && missing is .None && duplicate is .None
+    let parsed: Option<Vec<Row>> = try parse(ok,[key])
+    let .Some(rows) = parsed else { assert false; return }
+    let r = rows[0]
+    assert !valid(r,3)
+    r.values[18] = 0.0
+    assert !valid(r,4)
+    r.values[18] = 1.0
+    r.values[10] = 0.25
+    assert !valid(r,4)
+}

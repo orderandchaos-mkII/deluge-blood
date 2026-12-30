@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Deluge · The height of a wave</title>
+<style>
+*{box-sizing:border-box}html{color-scheme:dark;background:#080e13;color:#f4f6ef;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+body,h1,h2,p,fieldset,figure{margin:0}main{max-width:1420px;margin:auto;padding:24px clamp(18px,4vw,56px) 60px}header,.brand{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{border-bottom:1px solid #29353c;padding-bottom:18px}.brand{font-size:15px;font-weight:650;letter-spacing:.17em}header svg{color:#84ecdf}
+.tag,legend,footer{font:500 11px/1.6 ui-monospace,"SFMono-Regular",monospace;text-transform:uppercase;letter-spacing:.12em;color:#b3c2cc}
+.grid{display:grid;grid-template-columns:minmax(295px,0.86fr) minmax(570px,2fr);gap:clamp(24px,3.2vw,54px);align-items:start;margin-top:32px}
+h1,h2{font-weight:550;letter-spacing:-.04em;line-height:1.1}h1{font-size:clamp(35px,3.8vw,52px);margin:6px 0 18px;text-wrap:balance}h2{font-size:24px;margin-bottom:10px}
+p{color:#c1cbd2;margin:0 0 16px}strong{font-weight:610;color:#f4f6ef}
+fieldset{border:0;padding:0;min-width:0;margin:15px 0}legend{margin:0 0 7px;padding:0}.buttons{display:flex;flex-wrap:wrap;gap:5px}
+label{cursor:pointer;position:relative;display:flex;align-items:center;font-size:14px;border:1px solid #354550;border-radius:23px;padding:7px 13px}
+input{position:absolute;width:1px;height:1px;opacity:0;left:0}label:has(:checked){border-color:#84ecdf;background:#84ecdf;color:#0b141b;font-weight:600}label:has(:focus-visible){outline:3px solid #efb97c;outline-offset:2px}label:hover{border-color:#84ecdf}
+.rail{border-top:1px solid #29353c;margin-top:30px;padding-top:25px}
+figure{display:none}figure svg{display:block;width:100%;height:auto}
+main:has(#g:checked):has(#a:checked) .f0.t0,main:has(#g:checked):has(#b:checked) .f0.t1,
+main:has(#s:checked):has(#a:checked) .f1.t0,main:has(#s:checked):has(#b:checked) .f1.t1,
+main:has(#c:checked):has(#a:checked) .f2.t0,main:has(#c:checked):has(#b:checked) .f2.t1{display:block}
+figcaption,.note{font-size:14px;color:#b3c2cc;margin-top:12px}
+.method{display:grid;grid-template-columns:1fr 1fr;gap:42px;border-top:1px solid #29353c;margin-top:32px;padding-top:28px}
+footer{border-top:1px solid #29353c;margin-top:22px;padding-top:18px}
+figure svg+svg{display:none}
+@media(max-width:990px){.grid{display:block;margin-top:24px}.rail{margin:24px 0 16px;padding-top:18px}.options{display:flex;gap:25px;flex-wrap:wrap}.options fieldset{margin:6px 0}.rail{display:none}article{margin-top:12px}.method{gap:22px}}
+@media(max-width:660px){.method{display:block}.method h2{margin-top:20px}.method{padding-top:1px}.options{gap:4px}label{padding:8px 11px}.tag{font-size:10px;text-align:right}figure svg:first-child{display:none}figure svg+svg{display:block}article{margin-top:15px}.brand{font-size:13px}.tag{max-width:153px}}
+
+</style>
+</head>
+<body>
+<main>
+<header><span class="brand"><svg width="31" height="23" viewBox="0 0 31 23" aria-hidden="true"><path d="M1 5q4-5 10 0t10 0 9 0M1 11q4-5 10 0t10 0 9 0M1 17q4-5 10 0t10 0 9 0" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>DELUGE</span><span class="tag">Small waves &nbsp; / &nbsp; 576 trajectories</span></header>
+<div class="grid">
+<aside>
+<h1>What changes the wave?</h1>
+<p>Compare the height predicted by a simple oscillator with the height measured in a simulated tank. Each curve shows the <strong>change from the same baseline</strong> as a percentage of the launch amplitude.</p>
+<div class="options">
+<fieldset><legend>Forces</legend><div class="buttons">
+<label><input type="radio" name="force" id="g">Gravity</label>
+<label><input type="radio" name="force" id="s">Surface tension</label>
+<label><input type="radio" name="force" id="c" checked>Both</label>
+</div></fieldset>
+<fieldset><legend>Time step</legend><div class="buttons">
+<label><input type="radio" name="time" id="a" checked>Original</label>
+<label><input type="radio" name="time" id="b">Half</label>
+</div></fieldset>
+</div>
+<div class="rail">
+<h2>Try halving the step</h2>
+<p>The first pair of curves stays close as the change shrinks. The other updates produce differences the oscillator misses.</p>
+<p class="note">Each force keeps the same vertical scale at both intervals. The shaded range covers all eight measured cases at each instant.</p>
+</div>
+</aside>
+<article aria-label="Wave measurements">
+@@FIGURES@@
+<p class="note">RMS change measures the size of the difference from the baseline. RMS left over measures what remains after subtracting the prediction. Smaller means a closer prediction. Both values are medians over eight cases.</p>
+</article>
+</div>
+<div class="method">
+<section><h2>Reading the curves</h2><p>The baseline moves each marker with its current velocity, then updates velocity from the grid. The three rows add changes in sequence. Each row compares the resulting method with that original baseline.</p><p>We ran opposite pushes and kept half the difference in height. This isolates the part that reverses when the push reverses. A separate run started from rest. The scale covers all eight cases for a given force and both time steps.</p></section>
+<section><h2>Where the model stops</h2><p>The oscillator follows one standing wave. It has no pressure grid, marker distribution or local velocity slopes. Its prediction is the same for the last two rows. The simulations distinguish them.</p><p>The experiment covers two grids, two depths and two initial marker layouts per force. It checks a time update over one period. A match cannot establish the accuracy of the entire fluid solver.</p></section>
+</div>
+<footer>Deluge &nbsp; / &nbsp; Blood 0.0.22 &nbsp; / &nbsp; research/wave-components/mode</footer>
+</main>
+</body>
+</html>

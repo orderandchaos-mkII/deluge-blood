@@ -1,0 +1,84 @@
+// Reverse the imposed velocity and leave the particle positions untouched.
+namespace waves
+
+priv const REVERSAL_HEADER: str = "n\twidth\tseed\tlayout\tforce\tamplitude\tmarkers\tperiod\tintervals\tplus\tminus\todd\teven\tzero\tremainder\tcombined\tsubtracted\tstrength\tlead\tvelocity\tvelocity_initial\tpeak\tclock_error\n"
+
+priv struct Symmetry {
+    odd: History
+    even: History
+    negative: History
+    null_trace: History
+}
+
+priv fn split_response(a: History,b: History) -> Symmetry {
+    let n = a.intervals
+    assert n == b.intervals && a.series.len() == 4*n+1 && b.series.len() == a.series.len()
+    let h = Symmetry { odd:empty_history(n,4),even:empty_history(n,4),
+                       negative:empty_history(n,4),null_trace:empty_history(n,4) }
+    for j in 0..=4*n {
+        let p = a.series[j]
+        let q = b.series[j]
+        let odd = [0.5*(p[0]-q[0]),0.5*(p[1]-q[1])]
+        let even = [0.5*(p[0]+q[0]),0.5*(p[1]+q[1])]
+        let neg = [-q[0],-q[1]]
+        if j == 0 {
+            h.odd.series[0] = odd
+            h.even.series[0] = even
+            h.negative.series[0] = neg
+        } else {
+            h.odd.series.push(odd)
+            h.even.series.push(even)
+            h.negative.series.push(neg)
+            h.null_trace.series.push([0.0,0.0])
+        }
+    }
+    h
+}
+
+priv fn reversal(run: WaveTrial) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = wave_trace(run,1.0,true)
+    let b = wave_trace(run,-1.0,true)
+    let z = wave_trace(run,0.0,false)
+    let intervals = a.history.intervals
+    assert a.count == b.count && a.count == z.count && a.period == b.period && a.period == z.period
+    assert a.start == b.start && a.start == z.start && z.history.intervals == intervals
+    let h = split_response(a.history,b.history)
+    assert h.even.series[0][1] == 0.0
+    let exact = linear_trace(intervals)
+    let plus = compare_series(a.history,exact,0,4).rms
+    let minus = compare_series(h.negative,exact,0,4).rms
+    let odd = compare_series(h.odd,exact,0,4).rms
+    let even = compare_series(h.even,h.null_trace,0,4).rms
+    let zero = compare_series(z.history,h.null_trace,0,4).rms
+    let remainder = compare_series(h.even,z.history,0,4).rms
+    let power = 0.5*(plus*plus+minus*minus)
+    assert std.f64.abs(power-(odd*odd+even*even)) <= 1.0e-12*(1.0+power)
+    let combined = std.f64.sqrt(power)
+    let subtracted = std.f64.sqrt(odd*odd+remainder*remainder)
+    let band = project_band(h.odd,4,0,1.0,intervals)
+    let velocity = compare_series(h.odd,exact,1,4).rms
+    let initial = h.odd.series[0][1]
+    let peak = std.num.max(a.peaks[3],std.num.max(b.peaks[3],z.peaks[3]))
+    let clock = std.num.max(a.clocks[3],std.num.max(b.clocks[3],z.clocks[3]))
+    let id = trial_id(run,a)
+    let values = "$plus\t$minus\t$odd\t$even\t$zero\t$remainder\t$combined\t$subtracted"
+    let last = "${band.amplitude}\t${band.phase}\t$velocity\t$initial\t$peak\t$clock"
+    std.sys.Stdio.write_out("$REVERSAL_HEADER$id\t$values\t$last\n")?
+}
+
+test "pool study separates identical drift from the opposite signals" {
+    let h = linear_trace(48)
+    let a = linear_trace(48)
+    let b = linear_trace(48)
+    for j in 0..a.series.len() {
+        let p = h.series[j]
+        let x = 0.03*j.to_f64()
+        a.series[j] = [p[0]+x,p[1]]
+        b.series[j] = [-p[0]+x,-p[1]]
+    }
+    let d = split_response(a,b)
+    assert compare_series(d.odd,h,0,4).rms < 1.0e-14
+    assert compare_series(d.odd,h,1,4).rms == 0.0
+    assert compare_series(d.even,d.null_trace,1,4).rms == 0.0
+    assert std.f64.abs(d.even.series[192][0]-5.76) < 1.0e-12
+}

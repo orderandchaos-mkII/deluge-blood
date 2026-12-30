@@ -1,0 +1,9 @@
+setting	linear_rms	rgb_rms	edge_rms	change_rms	large_pct	compared_with	rgb_lower_of_12	edge_lower_of_12	change_lower_of_11
+A-B	0.0034	0.5062	0.7170	0.7122	0.0044	-	-	-	-
+preview	0.1071	15.2913	14.3984	13.0491	13.8615	-	-	-	-
+fast	0.0507	6.1110	6.8984	6.0754	3.1253	preview	12	12	11
+fast	0.0507	6.1110	6.8984	6.0754	3.1253	standard	0	0	0
+standard	0.0453	5.7082	6.2883	5.0331	2.6462	-	-	-	-
+final	0.0129	2.2859	2.9117	2.4048	0.2623	-	-	-	-
+fine	0.0094	1.5753	2.1408	1.9359	0.0697	final	12	12	11
+detail	0.0046	0.9112	1.2742	1.2104	0.0149	final	12	12	11

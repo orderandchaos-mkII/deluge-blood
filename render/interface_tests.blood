@@ -94,6 +94,16 @@ test "smoothed mesh normals preserve both faces of a glass interface" {
         assert !event.total && event.mirror.z*z > 0.999 && event.through.z*z < -0.999
         assert std.f32.abs(event.spec-0.04) < 1.0e-6
     }
+    // A ray leaving a pane sees its geometric back face, even where the
+    // original shading normal points against the ray. The mesh fixes its
+    // orientation first, so both capture and transport ignore overlapping fluid.
+    let view = View { volume:unit_sphere(),liquid:Liquid.water(),scene }
+    let r = ray(v3(0.75,0.25,-1.5),v3(-0.5,0.0,1.5).unit())
+    let (bg,face) = background_hit(view.scene,r,true,SolidColour {})
+    assert bg.transmission > 0.0 && bg.normal.z == 1.0 && face.dot(r.direction) > 0.0
+    assert view.volume.intersect(r,0.0,bg.t).is_some()
+    let (_,normal,depth) = primary_aov(view,r,.None,SolidColour {})
+    assert depth == bg.t && normal.x == bg.normal.x && normal.z == bg.normal.z
 }
 
 test "Fresnel stays finite at normal incidence across extreme index ratios" {

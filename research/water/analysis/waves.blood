@@ -1,0 +1,152 @@
+namespace balance
+
+priv const WAVE_HEADER: str = "group\tlayout\tseeds\tcontrols\theight_delta\tphase_delta\trms_delta\tmaximum_delta\theight_pass\tphase_pass\trms_pass\tmaximum_pass\tpass\tworst_rms_seed_plain\tworst_rms_seed_test\tworst_rms_plain\tworst_rms_test\tlargest_rms_increase\tlargest_maximum_increase\n"
+priv const SYMMETRY_HEADER: str = "group\tlayout\tseeds\tcombined\todd\teven\tzero\tremainder\tsubtracted\thelpful\teven_fraction\tvelocity\tstrength\tlead\n"
+
+@derive(Copy)
+priv struct Window {
+    held: bool = false
+    n: u64 = 16
+    rate: u64 = 1
+    a: f64
+    force: u64
+}
+
+priv fn window_id(w: Window) -> str {
+    let arm = if w.held { "reserved" } else { "development" }
+    "$arm-n${w.n}-r${w.rate}-${FORCES[w.force]}-${w.a}"
+}
+
+priv fn wave_rows(t: Table,w: Window,layout: u64,signs: bool) -> Vec<u64> {
+    let samples = Vec.new<u64>()
+    let n = column(t,"n")
+    let r = column(t,"rate")
+    let l = column(t,"layout")
+    let f = column(t,"force")
+    let a = column(t,"amplitude")
+    for i in 0..t.rows.len() {
+        if !signs && i%4 != 3 { continue }
+        if t.rows[i][n] != w.n.to_f64() || t.rows[i][r] != w.rate.to_f64() { continue }
+        if t.rows[i][l] == layout.to_f64() && t.rows[i][f] == w.force.to_f64() && t.rows[i][a] == w.a {
+            samples.push(i)
+        }
+    }
+    let count = if layout == 0 { 1u64 } else if w.held { 4u64 } else { 8u64 }
+    assert samples.len() == count
+    samples
+}
+
+priv fn worst_rms(t: Table,q: [u64]) -> u64 {
+    let i = q[0]
+    for j in q { if get(t,j,"rms") > get(t,i,"rms") { i = j } }
+    i
+}
+
+priv fn wave_pass(d: [f64;4]) -> [bool;4] {
+    [d[0] <= 0.005,d[1] <= 0.002,d[2] <= 0.005,d[3] <= 0.025]
+}
+
+priv fn wave_decision(mut out: str,mut gates: str,t: Table,w: Window,design: u64) {
+    let id = window_id(w)
+    let layout = LAYOUTS[design]
+    let x = wave_rows(t,w,1,false)
+    let y = wave_rows(t,w,design,false)
+    let label = "plain-vs-$layout\t$id"
+    let keys = ["height_error","phase_error","rms","maximum","peak","strength","lead"]
+    let delta = [0.0f64;4]
+    let worst = [0.0f64;4]
+    for j in 0..keys.len() {
+        let p = paired(t,t,x,y,keys[j],false)
+        // Compute per-pair differences before sorting either arm.
+        report(mut out,label,keys[j],mut p)
+        if j < 4 {
+            let a = spread(mut p.a)
+            let b = spread(mut p.b)
+            delta[j] = if j == 3 { b.hi-a.hi } else { b.mid-a.mid }
+            worst[j] = spread(mut p.change).hi
+        }
+    }
+    let ok = wave_pass(delta)
+    let pass = ok[0] && ok[1] && ok[2] && ok[3]
+    let a = worst_rms(t,x)
+    let b = worst_rms(t,y)
+    let inputs = "$id\t$layout\t${x.len()}\t${y.len()}"
+    let tests = "${delta[0]}\t${delta[1]}\t${delta[2]}\t${delta[3]}\t${ok[0]}\t${ok[1]}\t${ok[2]}\t${ok[3]}"
+    let extremes = "${index(t,a,"seed")}\t${index(t,b,"seed")}\t${get(t,a,"rms")}\t${get(t,b,"rms")}"
+    gates.push("$inputs\t$tests\t$pass\t$extremes\t${worst[2]}\t${worst[3]}\n")
+}
+
+priv fn median(t: Table,take: [u64],key: str) -> f64 {
+    let values = Vec.new<f64>()
+    for j in take { values.push(get(t,j,key)) }
+    spread(mut values).mid
+}
+
+priv fn sign_result(mut out: str,mut signs: str,t: Table,waves: Table,w: Window,design: u64) {
+    let id = window_id(w)
+    let layout = LAYOUTS[design]
+    let x = wave_rows(t,w,design,true)
+    let y = wave_rows(waves,w,design,false)
+    let fractions = Vec.new<f64>()
+    let background = Pairs {}
+    for k in 0..x.len() {
+        let i = x[k]
+        assert get(t,i,"seed") == get(waves,y[k],"seed")
+        assert get(t,i,"plus") == get(waves,y[k],"rms")
+        assert get(t,i,"intervals") == get(waves,y[k],"intervals")
+        assert get(t,i,"period") == get(waves,y[k],"period")
+        let e = get(t,i,"even")
+        let c = get(t,i,"combined")
+        assert c > 0.0
+        fractions.push(e*e/(c*c))
+        record(mut background,e,get(t,i,"remainder"))
+    }
+    let row = "$id\t$layout\t${x.len()}"
+    for key in ["combined","odd","even","zero","remainder","subtracted"] {
+        let value = median(t,x,key)
+        row.push("\t$value")
+    }
+    let energy = spread(mut fractions).mid
+    row.push("\t${background.lower}\t$energy")
+    for key in ["velocity","strength","lead"] {
+        let value = median(t,x,key)
+        row.push("\t$value")
+    }
+    signs.push("$row\n")
+    if design == 0 { return }
+    report(mut out,"remove-background-$layout\t$id","even",mut background)
+    if design == 4 {
+        let a = wave_rows(t,w,1,true)
+        fields(mut out,"opposite-plain-vs-fit4\t$id",t,t,a,x,["combined","odd","even","zero","remainder","subtracted","velocity","velocity_initial","strength","lead","peak"])
+    }
+}
+
+priv fn summarize_waves(mut out: str,mut gates: str,mut signs: str,t: Table,h: Table,r: Table) {
+    for a in [0.005f64,0.015] {
+        for force in 0..3u64 {
+            let w = Window { a,force }
+            for design in [0u64,2,3,4,5,6] { wave_decision(mut out,mut gates,t,w,design) }
+            for design in [0u64,1,4] { sign_result(mut out,mut signs,r,t,w,design) }
+            for n in [16u64,24] {
+                for rate in [1u64,2] {
+                    let z = Window { held:true,n,rate,a,force }
+                    wave_decision(mut out,mut gates,h,z,4)
+                    if n == 16 && rate == 1 {
+                        // The unjittered launch is deterministic at the repeated setting.
+                        let i = wave_rows(t,w,0,false)[0]
+                        let j = wave_rows(h,z,0,false)[0]
+                        for c in 0..4u64 {
+                            for field in t.names { assert get(t,i-c,field) == get(h,j-c,field) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "wave limits apply to amplitude, phase, RMS and maximum separately" {
+    let ok = wave_pass([0.005,0.002,0.005,0.025])
+    let bad = wave_pass([0.0051,0.0021,0.0051,0.0251])
+    for i in 0..4u64 { assert ok[i] && !bad[i] }
+}

@@ -1,0 +1,124 @@
+namespace lighttable
+
+// Both panels reference the same embedded strips. Frame and magnification
+// controls move them together, including when one is showing the reference.
+priv fn strip_data(dir: str,checks: [str],scores: [str]) -> str
+        needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let defs = ""
+    for k in 0..7u64 {
+        let name = if k == 6 { "mean" } else { SETTINGS[k] }
+        defs.push("<g id='strip-$k'>")
+        for i in 0..12u64 {
+            let f = i+6
+            let row = std.text.split(if k == 6 { scores[1+i] } else { checks[8*i+k] },"\t")
+            let crc = if k == 6 {
+                assert row.len() == 8 && row[0] == "A-B" && row[1] == "$f"
+                row[7]
+            } else {
+                assert row.len() == 3 && row[0] == "$f" && row[1] == name
+                row[2]
+            }
+            let data = checked_image("$dir/$f-$name.png",crc,320,200)?
+            defs.push("<image y='${200*i}' width='320' height='200' href='data:image/png;base64,$data'/>")
+        }
+        defs.push("</g>\n")
+    }
+    defs
+}
+
+priv fn motion_rules() -> str {
+    let rules = ""
+    for i in 0..12u64 { rules.push("main:has(#f${6+i}:checked){--shift:-${200*i}px}\n") }
+    for k in 0..7u64 { rules.push(".pane:has(.p$k:checked) .v$k{display:block}\n") }
+    rules
+}
+
+priv fn scrubber() -> str {
+    let labels = ""
+    for f in 6..18u64 {
+        let checked = if f == 12 { " checked" } else { "" }
+        let label = if f < 10 { "0$f" } else { "$f" }
+        labels.push("<label><input type='radio' name='frame' id='f$f' aria-label='Frame $f'$checked>$label</label>")
+    }
+    labels
+}
+
+priv fn stage_times(k: u64,times: [str]) -> (str,str) fails { std.Malformed } {
+    let t = std.text.split(times[k+1],"\t")
+    assert t.len() == 15 && t[0] == SETTINGS[k]
+    let median = "${format(t[5],0.001,2)?} s"
+    let detail = "Surface ${format(t[1],1.0,0)?} · Light ${format(t[2],1.0,0)?} · Trace ${format(t[3],1.0,0)?} · Output ${format(t[4],1.0,0)?} ms"
+    let range = "${format(t[6],0.001,2)?}–${format(t[7],0.001,2)?} s"
+    (median,"$detail<br>Frame range $range")
+}
+
+test "motion timing displays separate stage medians and the range of complete frames" {
+    let record = "preview\t31\t32\t33\t34\t160\t100\t240\tstandard\t0.2\t24\t0.3\t24\t0.3\t0.3"
+    assert (try stage_times(0,["header",record])) is .Ok(("0.16 s","Surface 31 · Light 32 · Trace 33 · Output 34 ms<br>Frame range 0.10–0.24 s"))
+}
+
+priv fn motion_metrics(k: u64,scores: [str],times: [str],replay: [str],latest: [str]) -> str fails { std.Malformed } {
+    let j = (k+1)%7
+    let err = 0.0f64
+    let change = 0.0f64
+    for i in 0..12u64 {
+        let r = std.text.split(scores[1+12*j+i],"\t")
+        assert r.len() == 8 && r[0] == (if k == 6 { "A-B" } else { SETTINGS[k] }) && r[1] == "${6+i}"
+        err += std.num.parse_f64(r[3])?
+        if i > 0 { change += std.num.parse_f64(r[5])? } else { assert r[5] == "-" }
+    }
+    let display = std.text.fmt_f64_fixed(err/12.0,2)
+    let delta = std.text.fmt_f64_fixed(change/11.0,2)
+    let second = "—"
+    let note = ""
+    if k != 6 {
+        let (a,stages_a) = stage_times(k,times)?
+        let (b,stages_b) = stage_times(k,replay)?
+        let (c,stages_c) = stage_times(k,latest)?
+        second = sessions(a,b,c)
+        note = "<p class='cost'>${sessions(stages_a,stages_b,stages_c)}</p>"
+    }
+    let error = if k == 6 { "Seed gap" } else { "Colour error" }
+    let temporal = if k == 6 { "Change gap" } else { "Change error" }
+    if k == 6 { note = "<p class='cost'>Mean of two independent 128-sample renders</p>" }
+    let title = if k == 6 { "Reference" } else { TITLES[k] }
+    let rays = if k == 6 { "2 × 128" } else { RAYS[k] }
+    let units = if k == 0 { "sample" } else { "samples" }
+    "<div class='layer v$k'><div class='name'><h2>$title</h2><span>$rays $units / pixel</span></div><dl><div><dt>Frame time</dt><dd>$second</dd></div><div><dt>$error</dt><dd>$display</dd></div><div><dt>$temporal</dt><dd>$delta</dd></div></dl>$note</div>"
+}
+
+priv fn panel(side: str,scores: [str],times: [str],replay: [str],latest: [str]) -> str fails { std.Malformed } {
+    let initial = if side == "Left" { 1u64 } else { 5u64 }
+    let buttons = ""
+    let images = ""
+    let labels = ""
+    for k in 0..7u64 {
+        let checked = if k == initial { " checked" } else { "" }
+        let name = if k == 6 { "Reference" } else { TITLES[k] }
+        buttons.push("<label><input type='radio' name='$side' class='p$k'$checked>$name</label>")
+        images.push("<use class='layer v$k' href='#strip-$k'/>")
+        labels.push(motion_metrics(k,scores,times,replay,latest)?)
+    }
+    "<section class='pane' aria-label='$side render'><fieldset class='choices'><legend>$side exposure</legend>$buttons</fieldset><div class='screen'><svg viewBox='0 0 320 200' role='img' aria-label='Two drops hitting a clear pool seen through a moving camera'><g class='track'>$images</g></svg></div>$labels</section>"
+}
+
+priv fn motion_page(args: [str]) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let src = args[2]
+    let checks = std.text.lines(std.sys.Fs.read_text("$src/reference.tsv")?)
+    let scores = std.text.lines(std.sys.Fs.read_text("$src/quality.tsv")?)
+    let times = std.text.lines(std.sys.Fs.read_text("$src/motion-time.tsv")?)
+    let replay = std.text.lines(std.sys.Fs.read_text("$src/../../replay/results/motion-time.tsv")?)
+    let latest = std.text.lines(std.sys.Fs.read_text("$src/../../weights/results/motion-time.tsv")?)
+    assert checks.len() == 96 && scores.len() == 85 && times.len() == 7
+    assert replay.len() == times.len() && latest.len() == times.len()
+    let template = std.sys.Fs.read_text(args[3])?
+    let styled = insert(template,"@@RULES@@",motion_rules())
+    let rail = insert(styled,"@@FRAMES@@",scrubber())
+    let duo = panel("Left",scores,times,replay,latest)?
+    duo.push(panel("Right",scores,times,replay,latest)?)
+    let page = insert(rail,"@@PANELS@@",duo)
+    let html = insert(page,"@@STRIPS@@",strip_data(args[1],checks,scores)?)
+    let data = Vec.new<u8>()
+    data.push_str(html)
+    std.sys.Fs.write_atomic(args[4],data)?
+}

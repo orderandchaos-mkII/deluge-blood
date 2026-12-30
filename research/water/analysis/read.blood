@@ -1,0 +1,203 @@
+// Independently enumerate the experiments in protocol order. Reject duplicates,
+// missing rows, incorrect settings and nonfinite values before making pairs.
+namespace balance
+
+priv const REST_COLUMNS: str = "mm\twidth\tn\thalf_layers\tlayout\tseed\tgravity\ttension\tviscosity\ttight\tsteps\tmarkers\tdt\tfirst\tpeak\tlast\trms\tdrift\tflux\treported\titerations\tpeak_iterations\tinitial_bias"
+priv const WAVE_COLUMNS: str = "n\twidth\tseed\tlayout\tforce\tamplitude\tmarkers\tperiod\tintervals"
+priv const CYCLE_COLUMNS: str = "cycle\tstrength\tlead\theight_error\tphase_error\trms\tmaximum\tpeak\tclock_error"
+priv const SIGN_COLUMNS: str = "plus\tminus\todd\teven\tzero\tremainder\tcombined\tsubtracted\tstrength\tlead\tvelocity\tvelocity_initial\tpeak\tclock_error"
+priv const SEEDS: [u64;9] = [0,42,7019,19087,63443,290113,611019,1104073,2132051]
+priv const RESERVED: [u64;5] = [0,3102803,4017089,6079139,7012991]
+priv const LAYOUTS: [str;7] = ["lattice","plain","half","fit1","fit4","fit16","fit64"]
+priv const FORCES: [str;3] = ["gravity","capillary","both"]
+priv const SIZES: [[u64;3];3] = [[10,16,4],[13,12,6],[27,24,8]]
+
+priv struct Order {
+    header: str
+    begin: u64 = 0
+    keys: Vec<str> = []
+    rates: Vec<u64> = []
+    cycles: bool = false
+    impulse: bool = false
+}
+
+priv fn rest_order(which: str) -> Order {
+    let matrix = which == "matrix"
+    let header = if matrix { REST_COLUMNS.clone() } else { "before\tafter\tscatter\tshift\tclips\t$REST_COLUMNS" }
+    let o = Order { header,begin:if matrix { 0 } else { 5 } }
+    if which == "transfer" {
+        for seed in RESERVED {
+            let design = if seed == 0 { "lattice" } else { "plain" }
+            for box in SIZES {
+                let n = box[1]
+                for depth in [n,n+1] {
+                    for steps in [100u64,200] {
+                        let start = "${box[0]}\t${box[2]}\t$n\t$depth"
+                        let count = 4*box[2]*n*depth
+                        let end = "$steps\t$count"
+                        for flags in ["true\ttrue\ttrue\tfalse","true\ttrue\ttrue\ttrue","false\tfalse\ttrue\tfalse"] {
+                            o.keys.push("$start\t$design\t$seed\t$flags\t$end")
+                        }
+                        if seed != 0 { o.keys.push("$start\tfit4\t$seed\ttrue\ttrue\ttrue\tfalse\t$end") }
+                    }
+                }
+            }
+        }
+        return o
+    }
+    assert matrix || which == "placement"
+    for seed in SEEDS {
+        for depth in [16u64,17] {
+            let id = "10\t4\t16\t$depth"
+            let count = 256*depth
+            if matrix {
+                let layout = if seed == 0 { "lattice" } else { "jitter" }
+                for t in [true,false] {
+                    for v in [true,false] {
+                        for tight in [false,true] {
+                            o.keys.push("$id\t$layout\t$seed\ttrue\t$t\t$v\t$tight\t100\t$count")
+                        }
+                    }
+                    o.keys.push("$id\t$layout\t$seed\tfalse\t$t\ttrue\tfalse\t100\t$count")
+                }
+            } else {
+                for layout in LAYOUTS {
+                    if (seed == 0) == (layout == "lattice") {
+                        o.keys.push("$id\t$layout\t$seed\ttrue\ttrue\ttrue\tfalse\t100\t$count")
+                    }
+                }
+            }
+        }
+    }
+    o
+}
+
+priv fn wave_order(which: str) -> Order {
+    let cycles = which != "reversal"
+    let header = if cycles { "$WAVE_COLUMNS\t$CYCLE_COLUMNS" } else { "$WAVE_COLUMNS\t$SIGN_COLUMNS" }
+    let o = Order { header,cycles }
+    let nseeds = if which == "refine" { RESERVED.len() } else { SEEDS.len() }
+    for i in 0..nseeds {
+        let seed = if which == "refine" { RESERVED[i] } else { SEEDS[i] }
+        for amp in ["0.005","0.015"] {
+            for kind in FORCES {
+                for layout in ["lattice","plain","fit4","half","fit1","fit16","fit64"] {
+                    if (seed == 0) != (layout == "lattice") { continue }
+                    if which != "response" && layout != "lattice" && layout != "plain" && layout != "fit4" { continue }
+                    for n in [16u64,24] {
+                        for rate in [1u64,2] {
+                            if which != "refine" && (n != 16 || rate != 1) { continue }
+                            let width = n/4
+                            let count = n*n*n
+                            for _ in 0..(if cycles { 4u64 } else { 1u64 }) {
+                                o.keys.push("$n\t$width\t$seed\t$layout\t$kind\t$amp\t$count")
+                                o.rates.push(rate)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    o
+}
+
+priv struct Table {
+    names: Vec<str> = []
+    rows: Vec<[f64;29]> = []
+}
+
+priv fn column(t: Table,name: str) -> u64 {
+    for j in 0..t.names.len() { if t.names[j] == name { return j } }
+    assert false
+    0
+}
+
+priv fn get(t: Table,i: u64,name: str) -> f64 { t.rows[i][column(t,name)] }
+
+priv fn integer(x: f64) -> u64 {
+    assert x >= 0.0 && x < 1.0e12 && x.to_u64().to_f64() == x
+    x.to_u64()
+}
+
+priv fn index(t: Table,i: u64,name: str) -> u64 { integer(get(t,i,name)) }
+
+priv fn read_value(field: str,x: str) -> f64 fails { std.Malformed } {
+    if field == "layout" {
+        if x == "jitter" { return 1.0 }
+        for k in 0..LAYOUTS.len() { if x == LAYOUTS[k] { return k.to_f64() } }
+    }
+    if field == "map" {
+        for k in 0..IMPOSED.len() { if x == IMPOSED[k] { return k.to_f64() } }
+    }
+    if field == "liquid" {
+        for k in 0..LIQUIDS.len() { if x == LIQUIDS[k] { return k.to_f64() } }
+    }
+    if field == "force" {
+        for k in 0..FORCES.len() { if x == FORCES[k] { return k.to_f64() } }
+    }
+    if field == "gravity" || field == "tension" || field == "viscosity" || field == "tight" {
+        if x == "true" { return 1.0 }
+        if x == "false" { return 0.0 }
+    }
+    let value = std.num.parse_f64(x)?
+    if !std.f64.is_finite(value) { fail std.Malformed { at:0 } }
+    value
+}
+
+priv fn read_table(input: str,o: Order) -> Table fails { std.Malformed } {
+    let lines = std.text.lines(input)
+    if o.keys.is_empty() || lines.len() != o.keys.len()+1 || lines[0] != o.header {
+        fail std.Malformed { at:0 }
+    }
+    let t = Table {}
+    for field in std.text.split(o.header,"\t") { t.names.push(field.clone()) }
+    let width = t.names.len()
+    let k = std.text.split(o.keys[0],"\t").len()
+    if !o.rates.is_empty() { t.names.push("rate") }
+    assert o.begin+k <= width && t.names.len() <= 29
+    for i in 0..o.keys.len() {
+        let cols = std.text.split(lines[i+1],"\t")
+        if cols.len() != width { fail std.Malformed { at:i+1 } }
+        let key = cols[o.begin].clone()
+        for j in o.begin+1..o.begin+k { key.push("\t${cols[j]}") }
+        if key != o.keys[i] { fail std.Malformed { at:i+1 } }
+        let row = [0.0f64;29]
+        for j in 0..width {
+            if o.impulse && cols[3] == "prescribed" && (j == 7 || j == 12) {
+                // A grid-only control has no displaced markers or gather.
+                if cols[j] != "-" { fail std.Malformed { at:i+1 } }
+                continue
+            }
+            row[j] = read_value(t.names[j],cols[j])?
+        }
+        if !o.rates.is_empty() { row[width] = o.rates[i].to_f64() }
+        if o.cycles && row[column(t,"cycle")] != (1+i%4).to_f64() { fail std.Malformed { at:i+1 } }
+        t.rows.push(row)
+    }
+    t
+}
+
+priv fn load(root: str,name: str,o: Order) -> Table needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    read_table(std.sys.Fs.read_text("$root/$name.tsv")?,o)?
+}
+
+priv fn write(out: str,name: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    std.sys.Fs.write_atomic("$out/$name",bytes)?
+}
+
+test "pool tables check order, complete numeric rows and all expected counts" {
+    assert rest_order("matrix").keys.len() == 180 && rest_order("placement").keys.len() == 98
+    assert rest_order("transfer").keys.len() == 228 && wave_order("reversal").keys.len() == 102
+    assert wave_order("response").keys.len() == 1176 && wave_order("refine").keys.len() == 864
+    let d = Order { header:"seed\tpeak" }
+    d.keys.push("1")
+    d.keys.push("2")
+    let .Ok(t) = try read_table("seed\tpeak\n1\t1.25\n2\t1e-3\n",d) else { assert false; return }
+    assert get(t,0,"peak") == 1.25 && index(t,1,"seed") == 2
+    for bad in ["1\t1\n","1\t1\n1\t2\n","2\t1\n1\t2\n","1\t1\n2\tnan\n","1\t1\n2\tinf\n","1\t1\n2\t3\tx\n","1\t1\n2\t2\n3\t3\n"] {
+        let .Err(_) = try read_table("seed\tpeak\n$bad",d) else { assert false; return }
+    }
+}

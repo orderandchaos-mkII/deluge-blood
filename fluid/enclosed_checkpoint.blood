@@ -1,0 +1,117 @@
+// ENC1 stores a CKP1 core followed by 44 bytes of configuration,
+// previous APIC values and the pending displacement field. A single
+// length and CRC cover the complete uncompressed record.
+namespace deluge
+
+pub const ENCLOSED_CHECKPOINT_FORMAT: str = "ENC1"
+priv const ENC1_MAGIC: [u8;4] = [69u8,78,67,49]
+priv const ENC1_SETTINGS: u64 = 44
+
+/// Fully self-contained restart, including the previous velocity stencil.
+/// The decompressed record must fit within the 512 MiB checkpoint limit.
+pub fn EnclosedFlow.save_checkpoint(flow: EnclosedFlow) -> Vec<u8> fails { Error } {
+    let s = flow.solver
+    let c = s.config
+    let extra = ENC1_SETTINGS+4*(flow.last.len()+s.surface_pressure.defect.len())
+    let size = 68+24*s.particles.len()+4*(s.gradients.len()+s.grid.size)+extra
+    if size > 536_870_912 {
+        fail Error { kind:.InvalidOptions,field:"checkpoint.len",detail:"enclosed restart exceeds 512 MiB" }
+    }
+    let raw = checkpoint_core(s,extra)
+    raw.push_u32_le(std.f32.to_bits(flow.interval))
+    raw.push_u32_le(std.f32.to_bits(c.viscosity))
+    raw.push_u32_le(std.f32.to_bits(c.relative_tolerance))
+    raw.push_u32_le(std.f32.to_bits(c.absolute_tolerance))
+    raw.push_u64_le(c.max_iterations)
+    if c.seeding is .Stratified { seed,jitter } {
+        raw.push_u32_le(1)
+        raw.push_u64_le(seed)
+        raw.push_u32_le(std.f32.to_bits(jitter))
+    } else {
+        raw.push_u32_le(0)
+        raw.push_u64_le(0)
+        raw.push_u32_le(0)
+    }
+    raw.push_u32_le(std.f32.to_bits(flow.projection_dt))
+    for v in flow.last { raw.push_u32_le(std.f32.to_bits(v)) }
+    for v in s.surface_pressure.defect { raw.push_u32_le(std.f32.to_bits(v)) }
+    assert raw.len() == size
+    pack_checkpoint(ENC1_MAGIC,raw)
+}
+
+priv fn enclosed_layout(raw: [u8]) -> Grid fails { Error } {
+    if raw.len() < 68+ENC1_SETTINGS {
+        fail Error { kind:.InvalidOptions,field:"checkpoint",detail:"incomplete enclosed header" }
+    }
+    let nx = std.bytes.load_u64_le(raw,16)
+    let ny = std.bytes.load_u64_le(raw,24)
+    let nz = std.bytes.load_u64_le(raw,32)
+    if nx > 0xffff_ffffu64 || ny > 0xffff_ffffu64 {
+        fail Error { kind:.InvalidGrid,field:"dimensions",detail:"unrepresentable grid strides" }
+    }
+    let g = Grid { nx,ny,nz,slab:nx*ny,h:scalar(raw,40),size:std.bytes.load_u64_le(raw,60) }
+    let n = enclosed_count(g)?
+    let active = std.bytes.load_u64_le(raw,0) != 0
+    let ng = if active { 9*n } else { 0u64 }
+    let extra = if active { 48*n+4*g.size } else { 0u64 }
+    let bytes = 68+ENC1_SETTINGS+24*n+4*(ng+g.size)+extra
+    if raw.len() != bytes || std.bytes.load_u64_le(raw,44) != n || std.bytes.load_u64_le(raw,52) != ng {
+        fail Error { kind:.InvalidOptions,field:"checkpoint.len",detail:"incomplete marker or history arrays" }
+    }
+    g
+}
+
+priv fn enclosed_settings(meta: [u8]) -> Options fails { Error } {
+    let kind = std.bytes.load_u32_le(meta,24)
+    let seed = std.bytes.load_u64_le(meta,28)
+    let jitter = scalar(meta,36)
+    if kind > 1 || (kind == 0 && (seed != 0 || jitter != 0.0)) {
+        fail Error { kind:.InvalidOptions,field:"checkpoint.seeding",detail:"invalid marker placement" }
+    }
+    let seeding: Seeding = if kind == 0 { .Lattice } else { .Stratified { seed,jitter } }
+    enclosed_config(EnclosedOptions { seeding,viscosity:scalar(meta,4),relative_tolerance:scalar(meta,8),
+                      absolute_tolerance:scalar(meta,12),max_iterations:std.bytes.load_u64_le(meta,16) })?
+}
+
+/// Read only a complete ENC1. No partial solver is returned on failure.
+/// As for Solver, derived grid velocities and statistics resume on the next step.
+pub fn EnclosedFlow.from_checkpoint(data: [u8]) -> EnclosedFlow fails { Error } {
+    if data.len() < 12 || data[..4] != ENC1_MAGIC {
+        fail Error { kind:.InvalidOptions,field:"checkpoint",detail:"expected an ENC1 restart" }
+    }
+    let raw = unpack_checkpoint(data)?
+    let g = enclosed_layout(raw)?
+    let n = std.bytes.load_u64_le(raw,44)
+    let ng = std.bytes.load_u64_le(raw,52)
+    let base = 68+24*n+4*(ng+g.size)
+    validate_checkpoint(raw[..base],g,49)?
+    let config = enclosed_settings(raw[base..base+ENC1_SETTINGS])?
+    let dt = scalar(raw,base)
+    let projection_dt = scalar(raw,base+40)
+    let time = std.f64.from_bits(std.bytes.load_u64_le(raw,8))
+    let tick = std.bytes.load_u64_le(raw,0)
+    if (tick == 0 && (dt != 0.0 || time != 0.0 || projection_dt != 0.0)) ||
+       (tick == 1 && time != dt.to_f64()) ||
+       (tick > 0 && !(dt > 0.0 && dt.to_f64() <= time && projection_dt > 0.0 &&
+                    (projection_dt == dt || (tick > 1 && projection_dt == dt*(2.0/3.0))) &&
+                    std.f32.is_finite(dt/g.h) && std.f32.is_finite(dt*(1.0/g.h)) &&
+                    std.f32.is_finite(0.97f32/(dt*(1.0/g.h))) && std.f32.is_finite(config.viscosity*dt/(g.h*g.h)))) {
+        fail Error { kind:.InvalidOptions,field:"checkpoint.interval",detail:"inconsistent enclosed clock" }
+    }
+    let start = base+ENC1_SETTINGS
+    let count = if ng == 0 { 0u64 } else { 12*n }
+    let len = (raw.len()-start)/4
+    for i in 0..len {
+        let v = scalar(raw,start+4*i)
+        if !std.f32.is_finite(v) || (i >= count && std.f32.abs(v) > 0.015625) {
+            fail Error { kind:.InvalidOptions,field:"checkpoint.history",detail:"invalid stencil or volume correction" }
+        }
+    }
+    let s = Solver.new(g,n,config)
+    restore_checkpoint(mut s,raw[..base],49)
+    let last = Vec.with_capacity<f32>(count)
+    for i in 0..count { last.push(scalar(raw,start+4*i)) }
+    s.surface_pressure.defect.reserve(len-count)
+    for i in count..len { s.surface_pressure.defect.push(scalar(raw,start+4*i)) }
+    EnclosedFlow { solver:s,last,interval:dt,projection_dt }
+}

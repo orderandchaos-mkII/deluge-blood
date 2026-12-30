@@ -1,0 +1,13 @@
+schedule	metric	lower	tied	higher	order_reversals	lower_with_higher_marker
+block_sl	marker_l2	6	0	18	0	0
+block_sl	face_l2	6	0	18	0	0
+block_sl	abs_gap	9	0	15	0	3
+block_ls	marker_l2	6	0	18	0	0
+block_ls	face_l2	6	0	18	0	0
+block_ls	abs_gap	9	0	15	0	3
+alt_sl	marker_l2	0	0	24	0	0
+alt_sl	face_l2	0	0	24	0	0
+alt_sl	abs_gap	3	0	21	0	3
+alt_ls	marker_l2	0	0	24	0	0
+alt_ls	face_l2	0	0	24	0	0
+alt_ls	abs_gap	3	0	21	0	3

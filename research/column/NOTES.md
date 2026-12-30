@@ -1,0 +1,8 @@
+# Sensitivity of the collapsing-column comparison
+
+Local check made after observing a difference between the printed mean and the individual entries in [Martin and Moyce, Table 2](https://www.math.ntu.edu.tw/~shyue/orch08/benchmarks/lowmach/broken-dam/91519.pdf#page=7), in the rectangular section for n² = 2 and a = 2¼ inches. Retain the established benchmark. This is a diagnostic after seeing the initial slice and some of the square outputs. No tuning or new acceptance rule.
+
+1. Keep the original six-decimal values for the v1.2.3 water release across all combinations of the eight-cell slice and square reservoir, 12, 24 and 48 cells per base, APIC, 98% FLIP and filtered FLIP. Keep the same leading-marker detector.
+2. Compare the published station differences with an unweighted calculation from printed observations. At Z = 1.44 all nine normalized values are 1.19. At Z = 3.00 the nine individual entries sum to 22.76. At Z = 4.11 two positions are blank. Use only the seven readings there. Treat them as aligned at the normalization station.
+3. Report the effect on travel times and on the closest transfer for each width and resolution. To check sensitivity at the nearer station, also repeat with each available reading left out of that station in turn. These calculations are descriptive, with no model of sampling uncertainty.
+4. Compare the original height and fall targets with interpolation from the printed heights in [Table 6](https://www.math.ntu.edu.tw/~shyue/orch08/benchmarks/lowmach/broken-dam/91519.pdf#page=10). Retain the same height detector. Check the benchmark bands at both sets of targets.

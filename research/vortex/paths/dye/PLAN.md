@@ -1,0 +1,11 @@
+# Can we track dye separately from solver samples?
+
+The regular 32-cell runs suggest that removing the position correction improves marker paths at a cost in velocity accuracy. Keep the solver unchanged. Measure the error of separate passive points moved only by the solver's projected velocity. One possible application is tracking visible dye or material details in a fully flooded box. This diagnostic supplies no force, velocity, mass or correction to the solver.
+
+[Van Hinsberg et al.](https://doi.org/10.1103/PhysRevE.87.043307) study the distinction between interpolation error and the accuracy of the underlying field for particle tracking. Their tests use spectral turbulence simulations. Here the underlying velocity is a staggered grid in a slip tank. Compare trilinear and tensor-product four-node Lagrange interpolation with the same time integrator. Reflect the velocity components at each wall, odd for normal and even for tangential motion.
+
+Use all nine cases of the earlier [path test](../PLAN.md) with its 1,009 indices and two numerical reference resolutions. Use the candidate as selected, with the correction on. For each tracker start with the velocity already assigned to the corresponding marker. From each location, take an Euler predictor with the current sampled velocity, sample the end-of-step velocity at that predicted location, then take a trapezoidal corrector from the original point. Sample the new field at the corrected location for the start of the next step. Stop if a point exits the tank. Do not reposition any tracked point.
+
+Repeat both interpolation methods on an auxiliary array of exact steady velocity samples on the identical grid, rounded to the solver's precision. This control measures the combined trajectory error from sampling, interpolation and the tracer integrator, assuming perfect grid values apart from rounding. It can only enter the control. Compare the saved solver measurements for equality with the earlier runs. No retuning after inspecting the four tracer series.
+
+Record RMS and maximum errors at every observation, including both times 2 and 8 and every regression. These are matched, exploratory tests. A large reduction in the trajectory error of passive points does not improve the underlying velocity field, particle paths or pressure mask.

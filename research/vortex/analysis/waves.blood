@@ -1,0 +1,314 @@
+namespace scores
+
+priv const WAVE_HEADER: str = "n\thalf_layers\tforce\tseed\tmethod\tlaunch\tsteps\tmarkers\tdt\tomega\tinitial_height\tsample\ttime\theight\tvelocity\tparticle_rms\tpeak_speed\tmax_residual\tpeak_cfl\tinitial_speed\tmin_wet\tmax_wet"
+priv const FORCES: [str;3] = ["gravity","capillary","both"]
+priv const WAVE_METRICS: [str;21] = ["height_rms","velocity_rms","field_rms","max_height_error",
+                                       "rest_height_rms","rest_velocity_rms","rest_field_rms","rest_peak_mps","residual",
+                                       "height_odd_error","height_even","velocity_odd_error","velocity_even",
+                                       "kinematic_fine","kinematic_coarse","kinematic_gap",
+                                       "slope_forward","slope_backward","velocity_centre","velocity_forward","velocity_backward"]
+
+@derive(Copy)
+priv struct WaveKey {
+    n: u64
+    layers: u64
+    kind: u64
+    seed: u64
+}
+
+priv struct WavePair {
+    key: WaveKey
+    base: [f64;21]
+    trial: [f64;21]
+}
+
+priv fn frequency(key: WaveKey) -> f64 {
+    let k = std.f64.PI/((0.01f32/key.n.to_f32()).to_f64()*key.n.to_f64())
+    let kh = std.f64.PI*0.5*key.layers.to_f64()/key.n.to_f64()
+    let e = std.f64.exp(2.0*kh)
+    let sigma = if key.kind == 0 { 0.0f32 } else { 0.0000728f32 }
+    let g = if key.kind == 1 { 0.0f32 } else { 9.81f32 }
+    std.f64.sqrt((g.to_f64()+sigma.to_f64()*k*k)*k*(e-1.0)/(e+1.0))
+}
+
+priv fn wave_sample(line: str,key: WaveKey,method: str,sign: f64,j: u64) -> [f64;22] fails { std.Malformed } {
+    let col = std.text.split(line,"\t")
+    if col.len() != 22 || col[2] != FORCES[key.kind] || col[4] != method { fail std.Malformed { at:j } }
+    let r = [0.0f64;22]
+    for i in 0..22u64 {
+        if i == 2 || i == 4 { continue }
+        let v = std.num.parse_f64(col[i])?
+        if !std.f64.is_finite(v) || (v < 0.0 && i != 5 && i != 10 && i != 13 && i != 14) {
+            fail std.Malformed { at:j }
+        }
+        r[i] = v
+    }
+    let n = key.n
+    let count = n*n*key.layers
+    let wet = n*n*n/4
+    let steps = r[6]
+    let space = (0.01f32/n.to_f32()).to_f64()
+    if r[0] != n.to_f64() || r[1] != key.layers.to_f64() || r[3] != key.seed.to_f64() || r[5] != sign ||
+       !integer(steps,1000000) || steps < 192.0 || steps.to_u64()%64 != 0 || r[7] != count.to_f64() ||
+       r[8] <= 0.0 || std.f64.abs(r[9]-frequency(key)) > 1.0e-10 || r[11] != j.to_f64() ||
+       std.f64.abs(r[12]-steps*r[8].to_f32().to_f64()*j.to_f64()/64.0) > 1.0e-12 ||
+       std.f64.abs(r[9]*r[12]-std.f64.PI*j.to_f64()/32.0) > 1.0e-6 || r[16] < r[19] ||
+       r[18]+1.0e-7 < r[16]*r[8]/space || r[18] > 0.93 || (r[19] == 0.0) != (sign == 0.0) ||
+       !integer(r[20],wet) || !integer(r[21],wet) || r[20] <= 0.0 || r[21] < r[20] {
+        fail std.Malformed { at:j }
+    }
+    r
+}
+
+// Match both signs to linear theory directly. Rest is a separate control.
+// Use the actual floating-point clock rather than rounded sample phase.
+priv fn wave_arm(lines: [str],start: u64,key: WaveKey,method: str,first: [f64;22]) -> [f64;21] fails { std.Malformed } {
+    let v = [0.0f64;21]
+    let odd_h = [0.0f64;64]
+    let odd_v = [0.0f64;64]
+    let positive = [[0.0f64;2];64]
+    let row = start
+    for sign in [1.0f64,-1.0,0.0] {
+        let off = if sign == 0.0 { 4u64 } else { 0u64 }
+        let prev = [0.0f64;22]
+        for j in 1..65u64 {
+            let x = wave_sample(lines[row],key,method,sign,j)?
+            for k in [6u64,7,8,9,10] { if x[k] != first[k] { fail std.Malformed { at:row } } }
+            if sign != 0.0 && x[19] != first[19] { fail std.Malformed { at:row } }
+            if j > 1 {
+                for k in [16u64,17,18,21] { if x[k] < prev[k] { fail std.Malformed { at:row } } }
+                if x[20] > prev[20] { fail std.Malformed { at:row } }
+            }
+            let (s,c) = std.f64.sin_cos(x[9]*x[12])
+            let height = x[13]-sign*s
+            let velocity = x[14]-sign*c
+            // Secondary analysis. In error coordinates the half difference
+            // is the odd response minus the first-order solution. The half
+            // sum is the motion common to both launches.
+            if sign > 0.0 { positive[j-1] = [height,velocity] }
+            if sign < 0.0 {
+                odd_h[j-1] = 0.5*(positive[j-1][0]-height)
+                odd_v[j-1] = 0.5*(positive[j-1][1]-velocity)
+                for i in 0..2u64 {
+                    let a = positive[j-1][i]
+                    let b = if i == 0 { height } else { velocity }
+                    v[9+2*i] += (a-b)*(a-b)/4.0
+                    v[10+2*i] += (a+b)*(a+b)/4.0
+                }
+            }
+            v[off] += height*height
+            v[off+1] += velocity*velocity
+            v[off+2] += x[15]*x[15]
+            if sign != 0.0 { v[3] = std.num.max(v[3],std.f64.abs(height)) }
+            else { v[7] = std.num.max(v[7],x[16]) }
+            v[8] = std.num.max(v[8],x[17])
+            prev = x
+            row += 1
+        }
+    }
+    for i in 0..2u64 {
+        let a = 9+2*i
+        assert std.f64.abs(v[i]-2.0*(v[a]+v[a+1])) < 1.0e-12*(1.0+v[i])
+        v[a] = std.f64.sqrt(v[a]/64.0)
+        v[a+1] = std.f64.sqrt(v[a+1]/64.0)
+    }
+    let shifts = timing_diagnostic(odd_h,odd_v,first[9]*first[12],first[6])
+    for i in 0..5u64 { v[16+i] = shifts[i] }
+    let gap = kinematic(odd_h,odd_v,first[9]*first[12])
+    for k in 0..3u64 {
+        v[k+13] = gap[k]
+        v[k] = std.f64.sqrt(v[k]/128.0)
+        v[k+4] = std.f64.sqrt(v[k+4]/64.0)
+    }
+    v
+}
+
+priv fn waves(data: str,mut detail: str) -> Vec<WavePair> fails { std.Malformed } {
+    let lines = table(data,WAVE_HEADER,13824)?
+    detail.push("n,half_layers,force,seed,steps,dt,omega")
+    for name in WAVE_METRICS { detail.push(",base_$name,trial_$name") }
+    detail.push("\n")
+    let out = Vec.new<WavePair>()
+    let row = 1u64
+    for n in [16u64,24] {
+        for layers in [n,n+1] {
+            for kind in 0..3u64 {
+                for seed in [0u64,15787,437879] {
+                    let key = WaveKey { n,layers,kind,seed }
+                    let first = wave_sample(lines[row],key,"release",1.0,1)?
+                    let base = wave_arm(lines,row,key,"release",first)?
+                    let trial = wave_arm(lines,row+192,key,"history",first)?
+                    detail.push("$n,$layers,${FORCES[kind]},$seed,${first[6]},${first[8]},${first[9]}")
+                    for i in 0..WAVE_METRICS.len() { detail.push(",${base[i]},${trial[i]}") }
+                    detail.push("\n")
+                    out.push(WavePair { key,base,trial })
+                    row += 384
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn wave_stats(rows: [WavePair]) -> str {
+    let out = "force\tlayout\tfill\tmetric\t$TOTALS"
+    for force in ["all","gravity","capillary","both"] {
+        for layout in ["all","regular","jitter"] {
+            for fill in ["all","face","half"] {
+                for k in 0..WAVE_METRICS.len() {
+                    let base = Vec.new<f64>()
+                    let alt = Vec.new<f64>()
+                    for r in rows {
+                        if force != "all" && force != FORCES[r.key.kind] { continue }
+                        if layout != "all" && (layout == "regular") != (r.key.seed == 0) { continue }
+                        if fill != "all" && (fill == "face") != (r.key.n == r.key.layers) { continue }
+                        base.push(r.base[k])
+                        alt.push(r.trial[k])
+                    }
+                    compare(mut out,"$force\t$layout\t$fill\t${WAVE_METRICS[k]}",mut base,mut alt)
+                }
+            }
+        }
+    }
+    out
+}
+
+test "the waterline comparison checks gravity, capillary and combined frequencies" {
+    for n in [16u64,24] {
+        for layers in [n,n+1] {
+            let key = WaveKey { n,layers,kind:0,seed:0 }
+            let g = frequency(key)
+            key.kind = 1
+            let c = frequency(key)
+            key.kind = 2
+            let both = frequency(key)
+            assert g > c && c > 0.0 && std.f64.abs(g*g+c*c-both*both) < 1.0e-10
+        }
+    }
+}
+priv fn clock_trials(primary: str,clock_data: str,original: [WavePair],mut pairs: str) -> Vec<WavePair> fails { std.Malformed } {
+    let lines = table(clock_data,WAVE_HEADER,6912)?
+    let initial = table(primary,WAVE_HEADER,13824)?
+    let out = Vec.new<WavePair>()
+    pairs.push("n,half_layers,force,seed")
+    for name in WAVE_METRICS { pairs.push(",release_$name,trial_$name,physical_$name") }
+    pairs.push("\n")
+    for i in 0..original.len() {
+        let r = original[i]
+        let key = r.key
+        let first = wave_sample(initial[1+384*i],key,"release",1.0,1)?
+        let on = wave_arm(lines,1+192*i,key,"history",first)?
+        pairs.push("${key.n},${key.layers},${FORCES[key.kind]},${key.seed}")
+        for k in 0..WAVE_METRICS.len() { pairs.push(",${r.base[k]},${r.trial[k]},${on[k]}") }
+        pairs.push("\n")
+        out.push(WavePair { key,base:r.trial,trial:on })
+    }
+    out
+}
+
+// The wave and the later clock experiment have distinct local criteria.
+// A passing value cannot authorize a general-purpose change.
+priv fn wave_gates(primary: [WavePair],full: [WavePair]) -> str {
+    let out = "test\tforce\tmetric\trelease_median\ttrial_median\tphysical_median\tcriterion_met\n"
+    assert full.len() == primary.len()
+    for kind in 0..3u64 {
+        for test_id in 0..2u64 {
+            let title = if test_id == 0 { "trial" } else { "physical" }
+            for metric in [0u64,1,7,9] {
+                if test_id == 0 && metric == 9 { continue }
+                if test_id == 1 && metric != 0 && metric != 9 { continue }
+                let base = Vec.new<f64>()
+                let trial = Vec.new<f64>()
+                let changed = Vec.new<f64>()
+                for j in 0..primary.len() {
+                    if primary[j].key.kind != kind { continue }
+                    base.push(primary[j].base[metric])
+                    trial.push(primary[j].trial[metric])
+                    changed.push(full[j].trial[metric])
+                }
+                assert base.len() == 12
+                let a = median(mut base)
+                let b = median(mut trial)
+                let c = median(mut changed)
+                let pass = if test_id == 0 { b <= a } else { c < a && c < b }
+                out.push("$title\t${FORCES[kind]}\t${WAVE_METRICS[metric]}\t$a\t$b\t$c\t$pass\n")
+            }
+        }
+    }
+    out
+}
+
+// Follow-up diagnostic on the already sampled, sign-odd error. With
+// H=2D mean(cos(ky))/A, V=-(2Dk/omega) mean(v_y sin(ky))/A, a
+// material velocity satisfies dH/d(omega t)=V. Compare fourth-order
+// differences at two spacings on the same interior sample times.
+priv fn derivative(h: [f64],i: u64,stride: u64,dtheta: f64) -> f64 {
+    (h[i-2*stride]-h[i+2*stride]+8.0*(h[i+stride]-h[i-stride]))/(12.0*stride.to_f64()*dtheta)
+}
+
+priv fn kinematic(h: [f64],v: [f64],dtheta: f64) -> [f64;3] {
+    assert h.len() == 64 && v.len() == 64 && dtheta > 0.0
+    let sum = [0.0f64;3]
+    for j in 4..60u64 {
+        let a = derivative(h,j,1,dtheta)-v[j]
+        let b = derivative(h,j,2,dtheta)-v[j]
+        sum[0] += a*a
+        sum[1] += b*b
+        sum[2] += (a-b)*(a-b)
+    }
+    for x in mut sum { x = std.f64.sqrt(x/56.0) }
+    sum
+}
+
+test "the height derivative agrees with a cubic path at both spacings" {
+    let h = [0.0f64;64]
+    let v = [0.0f64;64]
+    for j in 0..64u64 {
+        let t = j.to_f64()/64.0
+        h[j] = t*t*t-t
+        v[j] = 3.0*t*t-1.0
+    }
+    for x in kinematic(h,v,1.0/64.0) { assert x < 1.0e-13 }
+    v[10] += 2.0
+    let e = kinematic(h,v,1.0/64.0)
+    assert std.f64.abs(e[0]-2.0/std.f64.sqrt(56.0)) < 1.0e-12 && e[2] < 1.0e-13
+}
+
+// Cubic interpolation in observation time only. 'distance' is half a
+// solver step expressed as a fraction of one saved observation interval.
+priv fn offset_value(x: [f64],i: u64,distance: f64,later: bool) -> f64 {
+    let t = distance
+    let a = if later { x[i-1] } else { x[i+1] }
+    let c = if later { x[i+1] } else { x[i-1] }
+    let d = if later { x[i+2] } else { x[i-2] }
+    -a*(t-1.0)*(t-2.0)*t/6.0+x[i]*(t+1.0)*(t-1.0)*(t-2.0)/2.0-
+        c*(t+1.0)*t*(t-2.0)/2.0+d*(t+1.0)*t*(t-1.0)/6.0
+}
+
+priv fn timing_diagnostic(h: [f64],v: [f64],dtheta: f64,steps: f64) -> [f64;5] {
+    let samples = [0.0f64;64]
+    let distance = 32.0/steps
+    assert distance > 0.0 && distance < 1.0
+    for i in 0..64u64 { samples[i] = v[i]+std.f64.cos((i+1).to_f64()*dtheta) }
+    let sum = [0.0f64;5]
+    for j in 4..60u64 {
+        let target = std.f64.cos((j+1).to_f64()*dtheta)
+        let slope = derivative(h,j,1,dtheta)+target
+        let plus = offset_value(samples,j,distance,true)
+        let minus = offset_value(samples,j,distance,false)
+        let loss = [slope-plus,slope-minus,v[j],plus-target,minus-target]
+        for k in 0..5u64 { sum[k] += loss[k]*loss[k] }
+    }
+    for x in mut sum { x = std.f64.sqrt(x/56.0) }
+    sum
+}
+
+test "solver half-step shifts are signed fractions of a coarser sample" {
+    let values = [1.0f64,8.0,27.0,64.0,125.0]
+    for t in [0.0f64,0.125,1.0/6.0] {
+        let a = 3.0+t
+        let b = 3.0-t
+        assert std.f64.abs(offset_value(values,2,t,true)-a*a*a) < 1.0e-12
+        assert std.f64.abs(offset_value(values,2,t,false)-b*b*b) < 1.0e-12
+    }
+}

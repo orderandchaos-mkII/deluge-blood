@@ -34,10 +34,9 @@ priv struct PixelAov {
 /// Capture first-hit geometric AOVs (albedo, world normal, linear depth) along a ray.
 @inline(always)
 priv fn primary_aov<T: Texture>(viewer: View, r: Ray, bead: Option<Bead>, shader: T) -> (V3, V3, f32) {
-    let bg = viewer.scene.look_with(r, true, shader)
     let eps = 0.0017 * viewer.volume.field.dx
-    let in_glass = bg.transmission > 0.0 && bg.normal.dot(r.direction) > 0.0
-    let hit: Option<Crossing> = if in_glass { .None } else { viewer.volume.intersect(r,eps,bg.t) }
+    let (bg,face,hit) = trace_segment(viewer,r,true,shader,eps,viewer.scene.far_clip)
+    let in_glass = bg.transmission > 0.0 && face.dot(r.direction) > 0.0
     let distance = if hit is .Some(h) { h.t } else { bg.t }
     let inside = if hit is .Some(h) { !h.entering } else { viewer.volume.value(r.origin) >= viewer.volume.field.iso }
     let liq_alb = viewer.liquid.return_color.mix(ONE,0.35)
@@ -85,7 +84,9 @@ pub fn View.expose_aov_serial_with<T: Texture>(viewer: View, settings: Exposure,
     assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
     let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
     let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
-    render_aov_tile(viewer,drops,fi,settings,TileRect { x0:0,y0:0,x1:settings.width,y1:settings.height },shader)
+    let out = empty_aovs(settings.width,settings.height,viewer.scene.far_clip)
+    fill_aov_serial(viewer,drops,fi,settings,shader,mut out)
+    out
 }
 
 priv fn empty_aovs(width: u64,height: u64,far: f32) -> AovBuffers {
@@ -109,32 +110,67 @@ priv fn read_rgb(buffer: [f32],i: u64) -> V3 {
     v3(buffer[3*i],buffer[3*i+1],buffer[3*i+2])
 }
 
+@inline(always)
 @overflow(wrap)
-priv fn render_aov_tile<T: Texture>(viewer: View,drops: SprayIndex,fi: FoamIndex,
-                                   settings: Exposure,tile: TileRect,shader: T) -> AovBuffers {
-    let out = empty_aovs(tile.x1-tile.x0,tile.y1-tile.y0,viewer.scene.far_clip)
-    fill_aov_tile(viewer,drops,fi,settings,tile,shader,mut out)
-    out
+priv fn store_aov(mut out: AovBuffers,i: u64,p: PixelAov) {
+    write_rgb(mut out.beauty,i,p.beauty)
+    write_rgb(mut out.albedo,i,p.albedo)
+    write_rgb(mut out.normal,i,p.normal)
+    out.depth[i] = p.depth
+    out.variance[i] = p.variance
+    out.sample_count[i] = p.sample_count
 }
 
 @overflow(wrap)
-priv fn fill_aov_tile<T: Texture>(viewer: View,drops: SprayIndex,fi: FoamIndex,settings: Exposure,
-                                 tile: TileRect,shader: T,mut out: AovBuffers) {
+priv fn fill_aov_serial<T: Texture>(viewer: View,drops: SprayIndex,fi: FoamIndex,settings: Exposure,
+                                  shader: T,mut out: AovBuffers) {
     let cam = viewer.scene.projection.lens
     let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
     let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
     let dof = settings.aperture_radius > 0.0
-    for y in tile.y0..tile.y1 {
-        for x in tile.x0..tile.x1 {
+    for y in 0..settings.height {
+        for x in 0..settings.width {
             let p = trace_pixel_aov(viewer,drops,fi,settings,cam,scale,dy,dof,x,y,shader)
-            let i = (y-tile.y0)*out.width+(x-tile.x0)
-            write_rgb(mut out.beauty,i,p.beauty)
-            write_rgb(mut out.albedo,i,p.albedo)
-            write_rgb(mut out.normal,i,p.normal)
-            out.depth[i] = p.depth
-            out.variance[i] = p.variance
-            out.sample_count[i] = p.sample_count
+            store_aov(mut out,y*settings.width+x,p)
         }
+    }
+}
+
+// Interleave the six outputs only in flight. Bound temporary storage by
+// the batch even at 4K. Each chunk owns its writes, including on cancellation.
+priv const AOV_BATCH: u64 = 131072
+
+@overflow(wrap)
+priv fn fill_aov_parallel<T: Texture + std.Shareable>(viewer: View,drops: SprayIndex,fi: FoamIndex,
+                                                    settings: Exposure,shader: T,mut out: AovBuffers,
+                                                    mut batch: Vec<PixelAov>) needs { std.tasks.Tasks } {
+    let cam = viewer.scene.projection.lens
+    let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
+    let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
+    let dof = settings.aperture_radius > 0.0
+    let clear = PixelAov { beauty:ZERO,albedo:ZERO,normal:ZERO,depth:viewer.scene.far_clip,variance:0.0,sample_count:0 }
+    let n = settings.width*settings.height
+    let capacity = std.num.min(n,AOV_BATCH)
+    if batch.len() < capacity {
+        batch.reserve(capacity-batch.len())
+        while batch.len() < capacity { batch.push(clear) }
+    }
+    let first = 0u64
+    while first < n {
+        let base = first
+        let size = std.num.min(n-base,capacity)
+        std.tasks.par_for_chunks_mut(mut batch.slice_mut(0,size),CAMERA_RUN) { k,mut part =>
+            if std.tasks.scope_cancelled() { std.slice.fill(mut part,clear) }
+            else {
+                for j in 0..part.len() {
+                    let i = base+k*CAMERA_RUN+j
+                    part[j] = trace_pixel_aov(viewer,drops,fi,settings,cam,scale,dy,dof,
+                                              i%settings.width,i/settings.width,shader)
+                }
+            }
+        }
+        for i in 0..size { store_aov(mut out,base+i,batch[i]) }
+        first += size
     }
 }
 
@@ -149,32 +185,15 @@ pub fn View.expose_aov(viewer: View, settings: Exposure) -> AovBuffers needs { s
 @overflow(wrap)
 pub fn View.expose_aov_with<T: Texture + std.Shareable>(viewer: View, settings: Exposure, shader: T) -> AovBuffers needs { std.tasks.Tasks } {
     assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
+    if std.tasks.scope_cancelled() { return empty_aovs(settings.width,settings.height,viewer.scene.far_clip) }
     if std.tasks.Tasks.width() < 2 || settings.width * settings.height < 4096 {
         return viewer.expose_aov_serial_with(settings, shader)
     }
     let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
     let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
-    let tiles = camera_tiles(settings)
-    let rendered = std.tasks.par_map_dynamic(tiles,1) { tile =>
-        if std.tasks.scope_cancelled() { return empty_aovs(tile.x1-tile.x0,tile.y1-tile.y0,viewer.scene.far_clip) }
-        render_aov_tile(viewer,drops,fi,settings,tile,shader)
-    }
     let out = empty_aovs(settings.width,settings.height,viewer.scene.far_clip)
-    for idx in 0..tiles.len() {
-        let tile = tiles[idx]
-        let w = tile.x1 - tile.x0
-        let t = rendered[idx]
-        for y in tile.y0..tile.y1 {
-            let sr = (y - tile.y0) * w
-            let dr = y * settings.width + tile.x0
-            std.slice.copy_from(mut out.beauty.slice_mut(3 * dr, 3 * (dr + w)), t.beauty[3 * sr..3 * (sr + w)])
-            std.slice.copy_from(mut out.albedo.slice_mut(3 * dr, 3 * (dr + w)), t.albedo[3 * sr..3 * (sr + w)])
-            std.slice.copy_from(mut out.normal.slice_mut(3 * dr, 3 * (dr + w)), t.normal[3 * sr..3 * (sr + w)])
-            std.slice.copy_from(mut out.depth.slice_mut(dr, dr + w), t.depth[sr..sr + w])
-            std.slice.copy_from(mut out.variance.slice_mut(dr, dr + w), t.variance[sr..sr + w])
-            std.slice.copy_from(mut out.sample_count.slice_mut(dr,dr+w),t.sample_count[sr..sr+w])
-        }
-    }
+    let batch = Vec.new<PixelAov>()
+    fill_aov_parallel(viewer,drops,fi,settings,shader,mut out,mut batch)
     out
 }
 

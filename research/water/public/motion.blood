@@ -1,0 +1,81 @@
+// The first step is shared with the one-step client. Subsequent steps
+// use the same dt and sample every marker, including the wall strata.
+namespace facecheck
+
+priv const MOTION: str = "id\tn\thalf_layers\tmode\tliquid\tseed\tsign\tmarkers\tdt\tomega\tfirst_face\tstep\ttime\theight\tvelocity\tpeak\titerations\tmax_iterations\tresidual\n"
+
+priv fn moments(s: deluge.Solver,k: f64,omega: f64,norm: f64) -> [f64;2] {
+    let p = s.particles.view_of()
+    let h = 0.0f64
+    let v = 0.0f64
+    for i in 0..p.y.len() {
+        let y = k*p.y[i].to_f64()
+        h += std.f64.cos(y)
+        v += std.f64.sin(y)*p.vy[i].to_f64()
+    }
+    [norm*h,-norm*k*v/omega]
+}
+
+priv fn station(total: u64,i: u64) -> u64 {
+    assert i <= 33 && total >= 48
+    if i < 2 { i } else { ((i-1)*total+16)/32 }
+}
+
+priv fn track(id: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let group = id/3
+    let sign = [1.0f64,-1.0,0.0][id%3]
+    let seed = [0u64,42,29312923,67390871,76400291][group%5]
+    let label = ["water","both","capillary"][group/5]
+    let cfg = if group < 10 {
+        Setting { n:48,layers:49,order:1,cells:0.03125,water:true,solve:if group < 5 { 0 } else { 3 } }
+    } else { Setting { n:32,layers:32,order:5,cells:0.03125,water:false } }
+    let s = prepare(cfg,seed,sign)
+    let count = s.particles.len()
+    let volume = s.volume()
+    let h = s.grid.h.to_f64()
+    let depth = 0.5*cfg.layers.to_f64()*h
+    let k = std.f64.PI*cfg.order.to_f64()/cfg.n.to_f64()/h
+    let norm = 2.0*depth/(cfg.cells*h*count.to_f64())
+    let g = s.config.gravity.to_f64()
+    let sigma = s.config.surface_tension.to_f64()
+    let omega = std.f64.sqrt((g+sigma*k*k)*k*scale(k,depth,depth))
+    let initial = moments(s,k,omega,norm)
+    let start = first(mut s,cfg)
+    let dt = start.dt
+    let steps = (std.f64.PI/(2.0*omega*dt.to_f64())+0.5).to_u64()
+    let key = "$id\t${cfg.n}\t${cfg.layers}\t${cfg.order}\t$label\t$seed\t$sign\t$count\t$dt\t$omega\t${start.face}"
+    let rows = MOTION.clone()
+    rows.push("$key\t0\t0.0\t${initial[0]}\t0.0\t0.0\t0\t0\t0.0\n")
+    let peak = s.speed()
+    let total = start.iterations
+    let high = start.iterations
+    let worst = start.residual
+    let target = 1u64
+    for j in 1..=steps {
+        if j > 1 {
+            assert dt <= s.step_bound(s.speed(),0.75)
+            s.step(dt)
+            peak = std.num.max(peak,s.speed())
+            total += s.stats.iterations
+            high = std.num.max(high,s.stats.iterations)
+            worst = std.num.max(worst,s.stats.final_rms)
+        }
+        assert s.tick == j && s.volume() == volume && s.particles.len() == count
+        assert std.f32.is_finite(s.stats.final_rms) && std.f32.is_finite(peak)
+        assert std.f64.abs(s.time-j.to_f64()*dt.to_f64()) < 1.0e-12
+        if j != station(steps,target) { continue }
+        let q = moments(s,k,omega,norm)
+        assert std.f64.is_finite(q[0]) && std.f64.is_finite(q[1])
+        rows.push("$key\t$j\t${s.time}\t${q[0]}\t${q[1]}\t$peak\t$total\t$high\t$worst\n")
+        target += 1
+    }
+    assert target == 34 && initial[1] == 0.0
+    std.sys.Stdio.write_out(rows)?
+}
+
+test "public face check samples step one and includes the end of the quarter period" {
+    for total in [48u64,57,792,825] {
+        assert station(total,0) == 0 && station(total,1) == 1 && station(total,33) == total
+        for j in 1..=33u64 { assert station(total,j) > station(total,j-1) }
+    }
+}

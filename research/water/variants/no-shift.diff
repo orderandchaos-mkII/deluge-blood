@@ -1,0 +1,9 @@
+--- a/fluid/solver.blood
++++ b/fluid/solver.blood
+@@ -457,5 +457,5 @@
+ priv fn finish_grid(mut s: Solver,dt: f32) {
+-    if s.config.ghost_surface { scale_defects(mut s,dt) }
++    if s.config.ghost_surface { std.slice.fill(mut s.surface_pressure.defect,0.0) }
+     if s.config.ghost_surface || s.config.surface_tension > 0.0 { project_surface(mut s) }
+     let inertia = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
+     free_slip(mut s.velocity,mut s.original,inertia,s.solid,s.grid.nx,s.grid.slab)

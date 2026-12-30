@@ -1,0 +1,5 @@
+Package {
+    name: "facecheck"
+    entry: "facecheck.main"
+    deps: [ Dep { name: "deluge", caps: [.Scheduler] } ]
+}

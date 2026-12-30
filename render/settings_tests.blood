@@ -136,7 +136,7 @@ test "the far distance and one pixel wide plates work in world space" {
     assert hit.id == 1 && hit.t == 150.0 && hit.color.min() == 0.5
 }
 
-test "work-stealing tiled exposure, parallel irradiance and parallel develop match serial bit-for-bit" {
+test "work-stealing exposure, parallel irradiance and parallel develop match serial bit-for-bit" {
     let g = deluge.Grid.new(0.8,0.8,0.6,0.05)
     let sim = deluge.Solver.new(g,0,deluge.Options {})
     sim.fill(deluge.bounds(0.0,0.4,0.25,0.4,0.4,0.4),0.0,0.0,0.0)
@@ -157,7 +157,7 @@ test "work-stealing tiled exposure, parallel irradiance and parallel develop mat
     }
 }
 
-test "cancelled scope skips tiled exposure cleanly" {
+test "cancelled scope skips exposure cleanly" {
     let mode = RenderSettings.new(.Preview,80,64)
     provide { std.tasks.PoolTasks } {
         let view = mode.prepare([],0.05,Liquid {},test_scene(),[])?
@@ -183,5 +183,22 @@ test "render settings preserve procedural shaders with or without filtering" {
         provide { std.tasks.PoolTasks } {
             assert mode.render_parallel_with(view,Ramp {}) == result
         }
+    }
+}
+
+test "fast and detail can share prepared Standard and Final views" {
+    let xyz = [0.0f32,0.4,0.25, 0.06,0.4,0.25, 0.0,0.45,0.25]
+    for fast in [true,false] {
+        let base = RenderSettings.new(if fast { .Standard } else { .Final },41,27)
+        let cfg = if fast { RenderSettings.fast(41,27) } else { RenderSettings.detail(41,27) }
+        assert base.spray == cfg.spray && cfg.denoise_passes == 1
+        assert cfg.exposure.samples == (if fast { 2u64 } else { 64u64 })
+        assert cfg.exposure.min_samples == (if fast { 2u64 } else { 16u64 })
+        assert cfg.exposure.noise_limit == (if fast { 0.0f32 } else { 0.006f32 })
+        assert cfg.denoise_sigma == (if fast { 2.25f32 } else { 0.85f32 })
+        let old = base.prepare_serial(xyz,0.0625,Liquid.water(),test_scene(),[])?
+        let fresh = cfg.prepare_serial(xyz,0.0625,Liquid.water(),test_scene(),[])?
+        assert old.volume.field.density == fresh.volume.field.density && old.light.data == fresh.light.data
+        assert cfg.render_serial(old) == cfg.render_serial(fresh)
     }
 }

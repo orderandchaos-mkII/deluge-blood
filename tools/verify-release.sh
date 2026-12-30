@@ -180,6 +180,23 @@ cmp "$study/results/cost-repeat.tsv" "$stage/repeat/cost.tsv"
 sh "$study/cost.sh" "$study/results/counters.tsv" "$stage/instructions"
 cmp "$study/results/counter-cost.tsv" "$stage/instructions/cost.tsv"
 
+# Check the saved observations and recompute first-step predictions. The
+# full historical simulation replay is separate from the release check.
+echo "=== 4b. Still water, opposite launches, capillary response and dam-break scores ==="
+sh research/water/report.sh tables "$stage/water"
+sh research/column/report.sh tables "$stage/column-scores"
+
+echo "=== 4c. Vortex, tracking and small-wave comparisons ==="
+sh research/vortex/report.sh tables "$stage/vortex"
+sh research/enclosed/compare.sh research/enclosed/results
+sh research/enclosed/energy.sh tables "$stage/kinetic"
+
+echo "=== 4d. Wave components and step size ==="
+sh research/wave-components/report.sh tables "$stage/wave-components"
+
+echo "=== 4e. Surface detail, image error and render time ==="
+sh research/optics/report.sh "$stage/optics"
+
 echo "=== 5. Unpacked Blood libraries and README examples ==="
 tools/package.sh "$stage"
 unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
@@ -206,7 +223,7 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
             active && /^```blood$/ { k++; body=1; next }
             /^```$/ { body=0 }
             active && body && k==n { print }
-        ' README.md
+        ' "${3:-README.md}"
     }
     solver='### Use the solver independently'
     render='### Render a particle cloud'
@@ -215,12 +232,22 @@ unzip -q "$stage"/deluge-blood-*.zip -d "$stage/unpacked"
     printf 'Workspace { members: ["fluid", "tank"] }\n' > workspace.blood
     tools/blood run --release tank.main
     sed '/^pub fn main()/,$d' tank/main.blood > tank/simulate.blood
+    snippet '### Fully filled tanks' 1 API.md > tank/main.blood
+    tools/blood run --release tank.main
     snippet "$render" 1 > tank/package.blood
     printf 'namespace tank\n\n' > tank/main.blood
     snippet "$render" 2 >> tank/main.blood
     printf 'Workspace { members: ["fluid", "render", "tank"] }\n' > workspace.blood
     tools/blood run --release tank.main
     test -s tank.png
+    # Same surface at two resolutions, using the API's pooled captures.
+    sed -e 's/optics.RenderSettings.new(.Standard, 640, 400)/optics.RenderSettings.detail(640, 400)/' \
+        -e '/^    let view =/,$d' tank/main.blood > tank/main.tmp
+    snippet '### Preview a final surface' 1 API.md >> tank/main.tmp
+    printf '}\n' >> tank/main.tmp
+    mv tank/main.tmp tank/main.blood
+    tools/blood run --release tank.main
+    test -s draft.png && test -s detail.png || exit 1
 )
 
 echo "=== 6. Optional Blood exports and Python SDK ==="

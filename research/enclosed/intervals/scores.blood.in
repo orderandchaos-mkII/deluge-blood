@@ -1,0 +1,205 @@
+namespace scores
+
+priv const HEADER: str = "n\tseed\tnu\tschedule\tsteps\tstarts\ttime\tmarkers\tinitial\tmeasured\tanalytic_sample\tretained\texact\tmarker_l2\tspeed_l2\tdirection_l2\tface_l2"
+priv const MODES: [str;5] = ["fixed","block_sl","block_ls","alt_sl","alt_ls"]
+priv const RESETS: [str;5] = ["fixed","reset8","no_shift8","reset1","no_shift1"]
+priv const GRIDS: [u64;2] = [16,32]
+priv const SEEDS: [u64;3] = [0,73019,99191]
+priv const RATES: [u64;4] = [0,1,4,8]
+
+@derive(Copy)
+priv struct Result {
+    start: f64
+    // Velocity, faces, absolute gap, fraction left, speed, direction.
+    values: [f64;6]
+}
+
+@derive(Copy)
+priv enum Clock { Public, Reset, Trial }
+
+priv fn read(line: str,i: u64,clock: Clock) -> Result fails { std.Malformed } {
+    let n = GRIDS[i/240]
+    let seed = SEEDS[i/80%3]
+    let nu = RATES[i/20%4].to_f64()/1024.0
+    let mode = i/4%5
+    let steps = 2*n*(1+i%4)
+    let name = if clock is .Reset { RESETS[mode] } else { MODES[mode] }
+    let starts = if mode == 0 || clock is .Trial || (clock is .Reset && mode%2 == 0) { 1u64 }
+                 else if mode <= 2 { steps/8 } else { steps }
+    let time = (1+i%4).to_f64()*0.5
+    let r = std.text.split(line,"\t")
+    if r.len() != 17 || r[0] != "$n" || r[1] != "$seed" || r[3] != name ||
+       r[4] != "$steps" || r[5] != "$starts" || r[7] != "${2*n*n*n}" ||
+       std.num.parse_f64(r[2])? != nu || std.num.parse_f64(r[6])? != time {
+        fail std.Malformed { at:i+1 }
+    }
+    let a = [0.0f64;9]
+    for j in 0..9u64 {
+        let x = std.num.parse_f64(r[8+j])?
+        if !std.f64.is_finite(x) || x < 0.0 { fail std.Malformed { at:i+1 } }
+        a[j] = x
+    }
+    let exact = std.f64.exp(-4.0*std.f64.PI*std.f64.PI*nu*time)
+    let norm = a[5]*a[5]
+    if std.f64.abs(a[0]-0.25) >= 0.005 || a[1] <= 0.0 || a[2] <= 0.0 || a[2] > 0.5*exact ||
+       std.f64.abs(a[1]/a[0]-a[3]) > 1.0e-12 || std.f64.abs(exact-a[4]) > 1.0e-12 ||
+       !std.f64.is_finite(norm) || std.f64.abs(norm-a[6]*a[6]-a[7]*a[7]) > 1.0e-11 ||
+       std.f64.abs(std.f64.sqrt(a[1]/a[2])-1.0) > a[6]+1.0e-10 {
+        fail std.Malformed { at:i+1 }
+    }
+    Result { start:a[0],values:[a[5],a[8],std.f64.abs(a[3]-a[4]),a[3],a[6],a[7]] }
+}
+
+priv fn final_rows(data: str,clock: Clock) -> Vec<Result> fails { std.Malformed } {
+    let lines = std.text.lines(data)
+    if lines.len() != 481 || lines[0] != HEADER { fail std.Malformed { at:0 } }
+    let out = Vec.with_capacity<Result>(120)
+    let start = 0.0f64
+    for i in 0..480u64 {
+        let row = read(lines[i+1],i,clock)?
+        // The initial markers and velocities are independent of viscosity,
+        // step schedule and output time for a given layout on one grid.
+        if i%80 == 0 { start = row.start }
+        if row.start != start { fail std.Malformed { at:i+1 } }
+        if i%4 == 3 { out.push(row) }
+    }
+    out
+}
+
+priv fn middle(x: f64,y: f64,z: f64) -> f64 {
+    std.num.max(std.num.min(x,y),std.num.min(std.num.max(x,y),z))
+}
+
+priv fn medians(finals: [Result],control: bool) -> str {
+    let out = "n\tnu\tschedule\texact\tmarker_l2\tface_l2\tabs_gap\tretained\tspeed_l2\tdirection_l2\n"
+    for g in 0..2u64 {
+        for v in 0..4u64 {
+            let nu = RATES[v].to_f64()/1024.0
+            let exact = std.f64.exp(-8.0*std.f64.PI*std.f64.PI*nu)
+            for m in 0..5u64 {
+                let i = g*60+v*5+m
+                let name = if control { RESETS[m] } else { MODES[m] }
+                out.push("${GRIDS[g]}\t$nu\t$name\t${std.text.fmt_f64_fixed(exact,9)}")
+                for k in 0..6u64 {
+                    let value = middle(finals[i].values[k],finals[i+20].values[k],finals[i+40].values[k])
+                    out.push("\t${std.text.fmt_f64_fixed(value,9)}")
+                }
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn rank(x: f64,y: f64) -> u64 {
+    if x == y { 1u64 } else if x < y { 0u64 } else { 2u64 }
+}
+
+priv fn comparisons(finals: [Result]) -> str {
+    let names = ["marker_l2","face_l2","abs_gap"]
+    let out = "schedule\tmetric\tlower\ttied\thigher\torder_reversals\tlower_with_higher_marker\n"
+    for m in 1..5u64 {
+        let opposite = if m%2 == 0 { m-1 } else { m+1 }
+        for k in 0..3u64 {
+            let counts = [0u64;3]
+            let reversals = 0u64
+            let higher = 0u64
+            for j in 0..24u64 {
+                let fixed = finals[5*j]
+                let x = finals[5*j+m]
+                let y = finals[5*j+opposite]
+                let a = rank(x.values[k],fixed.values[k])
+                let b = rank(y.values[k],fixed.values[k])
+                counts[a] += 1
+                if a != 1 && a+b == 2 { reversals += 1 }
+                if a == 0 && x.values[0] > fixed.values[0] { higher += 1 }
+            }
+            out.push("${MODES[m]}\t${names[k]}\t${counts[0]}\t${counts[1]}\t${counts[2]}\t$reversals\t$higher\n")
+        }
+    }
+    out
+}
+
+// The second arm adds a forced restart or zeroes just the pending
+// displacement. Every pair uses the same resolution, seed and viscosity.
+priv fn controls(base: [Result],extra: [Result]) -> str {
+    let names = ["marker_l2","face_l2","abs_gap"]
+    let out = "schedule\tcontrol\tmetric\tlower\ttied\thigher\tlower_with_higher_marker\tmean_difference_pp\n"
+    for m in 0..10u64 {
+        let index = [1u64,2,3,4,1,3,1,2,3,4][m]
+        let ref = [0u64,0,0,0,2,4,1,1,3,3][m]
+        let label = if m < 6 { RESETS[index] } else { MODES[index] }
+        for k in 0..3u64 {
+            let counts = [0u64;3]
+            let change = 0.0f64
+            let higher = 0u64
+            for j in 0..24u64 {
+                let i = 5*j+index
+                let x = if m < 6 { extra[i] } else { base[i] }
+                let y = extra[5*j+ref]
+                let a = rank(x.values[k],y.values[k])
+                counts[a] += 1
+                change += x.values[k]-y.values[k]
+                if a == 0 && x.values[0] > y.values[0] { higher += 1 }
+            }
+            let delta = std.text.fmt_f64_fixed(100.0*change/24.0,9)
+            out.push("$label\t${RESETS[ref]}\t${names[k]}\t${counts[0]}\t${counts[1]}\t${counts[2]}\t$higher\t$delta\n")
+        }
+    }
+    out
+}
+
+priv fn sources(a: str,b: str) fails { std.Malformed } {
+    let x = std.text.lines(a)
+    let y = std.text.lines(b)
+    if x.len() != 481 || y.len() != x.len() { fail std.Malformed { at:0 } }
+    for i in 0..480u64 {
+        if i%20 < 4 && x[i+1] != y[i+1] { fail std.Malformed { at:i+1 } }
+    }
+}
+
+priv fn save(path: str,contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(contents)
+    std.sys.Fs.write_atomic(path,bytes)?
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs } fails { std.Malformed,std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() < 2 || args.len() > 4 { fail std.Malformed { at:0 } }
+    let a = std.sys.Fs.read_text(args[0])?
+    let finals = final_rows(a,.Public)?
+    let dst = args[1]
+    if args.len() >= 3 {
+        let b = std.sys.Fs.read_text(args[2])?
+        sources(a,b)?
+        let extra = final_rows(b,.Reset)?
+        if args.len() == 4 { ratio_reports(a,finals,args[3],dst)? }
+        save("$dst/control-medians.tsv",medians(extra,true))?
+        save("$dst/control-pairs.tsv",controls(finals,extra))?
+    }
+    save("$dst/medians.tsv",medians(finals,false))?
+    save("$dst/comparisons.tsv",comparisons(finals))?
+}
+
+test "timing, energy and the speed-direction identity are checked separately" {
+    let head = "16\t0\t0\tfixed\t32\t1\t0.5\t8192\t0.25\t0.25\t0.25\t1\t1"
+    let row = "$head\t1\t0\t1\t1"
+    assert (try read(row,0,.Public)).is_ok()
+    assert (try read(row,1,.Public)).is_err()
+    assert (try read("$head\t1\t1\t1\t1",0,.Public)).is_err()
+    assert (try read("$head\t1\t0\t1\t-1",0,.Public)).is_err()
+    assert (try final_rows(row,.Public)).is_err()
+    let reset = "16\t0\t0\treset8\t32\t4\t0.5\t8192\t0.25\t0.25\t0.25\t1\t1\t1\t0\t1\t1"
+    assert (try read(reset,4,.Reset)).is_ok()
+    assert (try read(reset,4,.Public)).is_err()
+    assert (try read(reset,8,.Reset)).is_err()
+    let trial = "16\t0\t0\talt_sl\t32\t1\t0.5\t8192\t0.25\t0.25\t0.25\t1\t1\t1\t0\t1\t1"
+    assert (try read(trial,12,.Trial)).is_ok() && (try read(trial,12,.Public)).is_err()
+}
+
+test "layout medians preserve ties and ignore input order" {
+    assert middle(0.0,1.0,2.0) == 1.0 && middle(2.0,0.0,1.0) == 1.0
+    assert middle(3.0,1.0,1.0) == 1.0 && rank(2.0,2.0) == 1
+    assert rank(1.0,2.0) == 0 && rank(2.0,1.0) == 2
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "cube"
+    entry: "cube.main"
+    deps: [ Dep { name: "deluge", caps: [.Scheduler] } ]
+}

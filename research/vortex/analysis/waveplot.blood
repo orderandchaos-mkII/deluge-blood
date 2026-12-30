@@ -1,0 +1,55 @@
+// One signed entry per measured wave pair. Colour encodes sign only.
+namespace scores
+
+priv fn wave_cell(mut svg: str,x: f64,y: f64,delta: f64) {
+    let text = std.text.fmt_f64_fixed(std.f64.abs(delta),3)
+    let sign = if delta > 0.0 { "+" } else if delta < 0.0 { "−" } else { "" }
+    let col = if delta > 0.0 { COLOURS[0] } else if delta < 0.0 { COLOURS[1] } else { FAINT }
+    let fill = if delta > 0.0 { "#fcece4" } else if delta < 0.0 { "#dff2f7" } else { "#eef3f5" }
+    svg.push(rect(x-46.0,y,92.0,43.0,fill))
+    svg.push(label(x,y+28.0,18,600,col,"middle","$sign$text"))
+}
+
+priv fn wave_plot(rows: [WavePair]) -> str {
+    assert rows.len() == 36
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='1120' height='460' viewBox='0 0 1120 460' role='img' aria-labelledby='title desc'>\n"
+    svg.push("<title id='title'>Changes in wave height error by force, water depth and particle placement</title>\n")
+    svg.push("<desc id='desc'>Each entry is the trial error minus the release error in percentage points of wave amplitude. Columns are the lattice and two jittered seeds. Negative values indicate lower error in the trial. Rows list tank length and water depth in grid cells.</desc>\n")
+    svg.push(rect(0.0,0.0,1120.0,460.0,"#ffffff"))
+    svg.push("<g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>\n")
+    svg.push(label(42.0,53.0,32,700,INK,"start","Free surfaces   /   Change in wave height error"))
+    svg.push(label(42.0,85.0,18,400,FAINT,"start","Trial minus v1.2.3   ·   RMS error in percentage points of the target amplitude"))
+    svg.push(rect(42.0,108.0,1036.0,1.0,GRID))
+    svg.push(label(42.0,144.0,19,700,INK,"start","Grid cells"))
+    svg.push(label(42.0,172.0,16,500,FAINT,"start","Length × depth"))
+    for i in 0..4u64 {
+        let r = rows[i*9]
+        let depth = std.text.fmt_f64_fixed(r.key.layers.to_f64()/2.0,1)
+        svg.push(label(42.0,215.0+47.0*i.to_f64(),19,600,INK,"start","${r.key.n} × $depth"))
+    }
+    for kind in 0..3u64 {
+        let mid = 324.0+306.0*kind.to_f64()
+        let force = ["Gravity","Surface tension","Both forces"][kind]
+        svg.push(label(mid,144.0,20,700,INK,"middle",force))
+        let lower = 0u64
+        for j in 0..3u64 {
+            let x = mid-96.0+96.0*j.to_f64()
+            let seed = rows[j].key.seed
+            let name = if seed == 0 { "Lattice" } else { "$seed" }
+            svg.push(label(x,172.0,16,500,FAINT,"middle",name))
+            for i in 0..4u64 {
+                let r = rows[i*9+3*kind+j]
+                assert r.key.kind == kind && r.key.seed == seed
+                let delta = 100.0*(r.trial[0]-r.base[0])
+                if delta < 0.0 { lower += 1 }
+                wave_cell(mut svg,x,187.0+47.0*i.to_f64(),delta)
+            }
+        }
+        svg.push(label(mid,402.0,18,600,INK,"middle","$lower of 12 improved"))
+    }
+    svg.push(label(42.0,438.0,16,600,COLOURS[1],"start","−   Lower error"))
+    svg.push(label(204.0,438.0,16,600,COLOURS[0],"start","+   Higher error"))
+    svg.push(label(1078.0,438.0,16,400,FAINT,"end","15787 and 437879 identify the two jittered particle layouts."))
+    svg.push("</g></svg>\n")
+    svg
+}

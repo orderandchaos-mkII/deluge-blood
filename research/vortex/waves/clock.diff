@@ -1,0 +1,7 @@
+--- a/fluid/volume.blood
++++ b/fluid/volume.blood
+@@ -90,3 +90,4 @@
+         }
++        if s.tick > 1 && s.config.probe is .Laplace { rate = std.num.min(0.125f32,1.5*rate) }
+         s.surface_pressure.defect[i] = cap(defect,-0.125,0.125)*rate
+     }

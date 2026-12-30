@@ -1,0 +1,108 @@
+namespace surface
+
+@derive(Copy)
+priv struct Errors {
+    linear: [f64;2]
+    corrected: [f64;2]
+}
+
+priv const STUDIES: [str;3] = ["trial","full_clock","half_step"]
+priv const METRICS: [str;2] = ["height","velocity"]
+
+priv struct Pair {
+    comparison: u64
+    seed: u64
+    g: Geometry
+    left: Errors
+    right: Errors
+    shift: [f64;2]
+}
+
+priv fn scores(lines: [str],start: u64,target: Target,seed: u64,solver: str,half: bool) -> Errors fails { std.Malformed } {
+    let g = target.g
+    let n = g.n
+    let layers = g.layers
+    let steps = if half { 2*g.steps } else { g.steps }
+    let a = [0.0f64;2]
+    let b = [0.0f64;2]
+    let row = start
+    for sign in [1.0f64,-1.0,0.0] {
+        for i in 0..64u64 {
+            let x = std.text.split(lines[row],"\t")
+            if x.len() != 22 || x[0] != "$n" || x[1] != "$layers" || x[2] != FORCES[g.force] ||
+               x[3] != "$seed" || x[4] != solver || x[5] != "$sign" || x[6] != "$steps" ||
+               x[7] != "${n*n*layers}" || x[11] != "${i+1}" { fail std.Malformed { at:row } }
+            let phase = read(x,9)?*read(x,12)?
+            let dt = read(x,8)?.to_f32().to_f64()
+            if read(x,9)? != g.omega || std.f64.abs(phase-g.end*(i+1).to_f64()/64.0) > 2.0e-12 ||
+               std.f64.abs(g.omega*dt*steps.to_f64()-g.end) > 2.0e-12 { fail std.Malformed { at:row } }
+            let h = read(x,13)?
+            let v = read(x,14)?
+            if sign != 0.0 {
+                let (s,c) = std.f64.sin_cos(phase)
+                let lin = [h-sign*s,v-sign*c]
+                let full = [h-sign*target.curve.height[i],v-sign*target.curve.velocity[i]]
+                for m in 0..2u64 {
+                    a[m] += lin[m]*lin[m]
+                    b[m] += full[m]*full[m]
+                }
+            }
+            row += 1
+        }
+    }
+    for m in 0..2u64 {
+        a[m] = std.f64.sqrt(a[m]/128.0)
+        b[m] = std.f64.sqrt(b[m]/128.0)
+        if !std.f64.is_finite(a[m]) || !std.f64.is_finite(b[m]) ||
+           std.f64.abs(a[m]-b[m]) > target.shift[m]+1.0e-12 { fail std.Malformed { at:start } }
+    }
+    Errors { linear:a,corrected:b }
+}
+
+priv fn confirm(csv: [str],row: u64,target: Target,seed: u64,arm: u64,e: Errors) fails { std.Malformed } {
+    let x = std.text.split(csv[row],",")
+    let g = target.g
+    let column = if arm < 3 { 4+arm } else { 8+arm-3 }
+    let stride = if arm < 3 { 3u64 } else { 2u64 }
+    if x.len() != (if arm < 3 { 67u64 } else { 20u64 }) || x[0] != "${g.n}" ||
+       x[1] != "${g.layers}" || x[2] != FORCES[g.force] || x[3] != "$seed" ||
+       std.f64.abs(read(x,column)?-e.linear[0]) > 1.0e-13 ||
+       std.f64.abs(read(x,column+stride)?-e.linear[1]) > 1.0e-13 { fail std.Malformed { at:row } }
+}
+
+priv fn match_runs(raw: str,results: str,trial: [str],ts: [Target]) -> Vec<Pair> needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let clock = std.text.lines(std.sys.Fs.read_text("$raw/clock.tsv")?)
+    let halves = std.text.lines(std.sys.Fs.read_text("$raw/steps-water.tsv")?)
+    let old = std.text.lines(std.sys.Fs.read_text("$results/clock-pairs.csv")?)
+    let steps = std.text.lines(std.sys.Fs.read_text("$results/steps-water.csv")?)
+    if ts.len() != 12 || trial.len() != 13825 || clock.len() != 6913 || halves.len() != 18433 ||
+       clock[0] != WAVE_HEADER || halves[0] != WAVE_HEADER || old.len() != 37 || steps.len() != 49 {
+        fail std.Malformed { at:0 }
+    }
+    let pairs = Vec.new<Pair>()
+    for i in 0..ts.len() {
+        let t = ts[i]
+        for j in 0..3u64 {
+            let seed = [0u64,15787,437879][j]
+            let index = 3*i+j
+            let left = scores(trial,1+384*index,t,seed,"release",false)?
+            let right = scores(trial,193+384*index,t,seed,"history",false)?
+            let physical = scores(clock,1+192*index,t,seed,"history",false)?
+            confirm(old,index+1,t,seed,0,left)?
+            confirm(old,index+1,t,seed,1,right)?
+            confirm(old,index+1,t,seed,2,physical)?
+            pairs.push(Pair { comparison:0,seed,g:t.g,left,right,shift:t.shift })
+            pairs.push(Pair { comparison:1,seed,g:t.g,left,right:physical,shift:t.shift })
+        }
+        for j in 0..4u64 {
+            let seed = [0u64,42,99013,336037][j]
+            let index = 4*i+j
+            let left = scores(halves,1+384*index,t,seed,"release",false)?
+            let right = scores(halves,193+384*index,t,seed,"release",true)?
+            confirm(steps,index+1,t,seed,3,left)?
+            confirm(steps,index+1,t,seed,4,right)?
+            pairs.push(Pair { comparison:2,seed,g:t.g,left,right,shift:t.shift })
+        }
+    }
+    pairs
+}

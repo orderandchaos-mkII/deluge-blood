@@ -74,15 +74,19 @@ priv fn studio() -> optics.Environment {
 pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails { std.sys.IoError,std.Malformed,deluge.SurfaceError,optics.Error } {
     let args = std.os.args()
     let mode = if args.len() == 0 { "standard" } else { args[0] }
-    let tier: optics.Quality = if mode == "preview" { .Preview } else if mode == "final" { .Final }
-        else if mode == "standard" { .Standard } else { fail std.Malformed { at:0 } }
+    let settings = if mode == "preview" { optics.RenderSettings.new(.Preview,640,400) }
+        else if mode == "fast" { optics.RenderSettings.fast(640,400) }
+        else if mode == "standard" { optics.RenderSettings.new(.Standard,640,400) }
+        else if mode == "final" { optics.RenderSettings.new(.Final,640,400) }
+        else if mode == "detail" { optics.RenderSettings.detail(640,400) }
+        else { fail std.Malformed { at:0 } }
     let folder = if args.len() < 2 { "output/materials" } else { args[1] }
     let matrix = args.len() == 3 && args[2] == "matrix"
     if args.len() > 2 && !matrix { fail std.Malformed { at:2 } }
     std.sys.Fs.make_dir_all(folder)?
     let names = ["water","amber","oil"]
     let rates = [0.000001f32,0.007,0.087]
-    let settings = optics.RenderSettings.new(tier,640,400)
+    let work = optics.RenderWorkspace.new()
     settings.surface.floor = true
     if mode != "preview" { settings.surface.smoothing = 10 }
     settings.surface.radius = 1.18
@@ -95,7 +99,7 @@ pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails
             let elapsed = solve.elapsed_ms()
             std.sys.Stdio.write_out("${names[m]}  ${frame.xyz.len()/3} markers, ${frame.number} steps, solve ${elapsed} ms\n")?
             let start = std.time.Timer.start()
-            let view = settings.prepare(frame.xyz,frame.h,liquid(m),studio(),[])?
+            let view = settings.prepare_with_workspace(mut work,frame.xyz,frame.h,liquid(m),studio(),[])?
             let build = start.elapsed_ms()
             for i in 0..3u64 {
                 if !matrix && m != i { continue }
@@ -106,12 +110,11 @@ pub fn main() needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Clock } fails
                         center:optics.v3(0.0,0.48,0.0),radius:1.35,resolution:224,samples:56
                     })?
                 }
-                let pixels = settings.render_parallel_with(view,Tile {})
-                let trace = timer.elapsed_ms()
-                let image = optics.develop(pixels,settings.exposure.width,settings.exposure.height)
+                settings.render_png_parallel_with(mut work,view,.Clamp,Tile {})?
+                let render = timer.elapsed_ms()
                 let file = "$folder/${names[m]}-${names[i]}.png"
-                std.sys.Fs.write_atomic(file,image.png())?
-                std.sys.Stdio.write_out("$file  ${view.volume.field.density.len()} voxels, build ${build} ms, trace ${trace} ms\n")?
+                std.sys.Fs.write_atomic(file,work.png_bytes)?
+                std.sys.Stdio.write_out("$file  ${view.volume.field.density.len()} voxels, build ${build} ms, render through PNG ${render} ms\n")?
             }
         }
     }

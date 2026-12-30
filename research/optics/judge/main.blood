@@ -1,0 +1,108 @@
+// Display errors in 8-bit RGB levels. HDR errors use scene-linear radiance
+// after gain. PFM data are read bottom up, as written by optics.encode_pfm.
+namespace judge
+
+priv fn develop(move rgb: Vec<f32>,width: u64) -> Picture {
+    let out = optics.develop_with(rgb,width,5*width/8,.Aces)
+    Picture { rgb,code:out.pixels }
+}
+
+priv fn load(path: str,width: u64) -> Picture needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let data = std.sys.Fs.read(path)?
+    let height = 5*width/8
+    let header = "PF\n$width $height\n-1.0\n"
+    let prefix = Vec.new<u8>()
+    prefix.push_str(header)
+    let start = prefix.len()
+    let n = width*height*3
+    if data.len() != start+4*n || data[..start] != prefix.view_of() { fail std.Malformed { at:0 } }
+    let rgb = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let value = std.f32.from_bits(std.bytes.load_u32_le(data,start+4*i))
+        if !std.f32.is_finite(value) { fail std.Malformed { at:i } }
+        rgb.push(value)
+    }
+    develop(rgb,width)
+}
+
+priv fn combine(a: Picture,b: Picture,width: u64) -> Picture {
+    let rgb = Vec.with_capacity<f32>(a.rgb.len())
+    for i in 0..a.rgb.len() { rgb.push(0.5*a.rgb[i]+0.5*b.rgb[i]) }
+    develop(rgb,width)
+}
+
+priv fn row(shot: str,frame: u64,width: u64,mode: str,error: Metrics,a: f64,b: f64)
+        needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let temporal = if error.change < 0.0 { "-" } else { "${error.change}" }
+    std.sys.Stdio.write_out("$shot\t$frame\t$width\t$mode\t${error.linear}\t${error.display}\t${error.edge}\t$temporal\t${error.large}\t$a\t$b\n")?
+}
+
+// PFM rows run bottom to top. Turn the developed pixels upright before
+// showing them, and check each source against the renderer's original PNG.
+priv fn upright(picture: Picture,width: u64) -> Vec<u8> {
+    let height = 5*width/8
+    let stride = 3*width
+    let image = optics.Image.black(width,height,3)
+    for row in 0..height {
+        let a = (height-1-row)*stride
+        let b = row*stride
+        std.slice.copy_from(mut image.pixels[b..b+stride],picture.code[a..a+stride])
+    }
+    image.png()
+}
+
+priv fn references(src: str,dst: str) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    std.sys.Stdio.write_out("scene\tframe\twidth\tcrc_a\tcrc_b\tcrc_mean\n")?
+    for shot in ["break","twist"] {
+        for frame in [1u64,3,5] {
+            let base = "$shot-$frame-640"
+            let a = load("$src/$base-target.pfm",640)?
+            let b = load("$src/$base-check.pfm",640)?
+            let x = upright(a,640)
+            let y = upright(b,640)
+            assert x == std.sys.Fs.read("$src/$base-target.png")?
+            assert y == std.sys.Fs.read("$src/$base-check.png")?
+            let mean = upright(combine(a,b,640),640)
+            std.sys.Fs.write_atomic("$dst/$base-mean.png",mean)?
+            std.sys.Stdio.write_out("$shot\t$frame\t640\t${std.hash.crc32(x)}\t${std.hash.crc32(y)}\t${std.hash.crc32(mean)}\n")?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    if args.len() == 3 && args[0] == "stills" { scores(args[1],args[2])?; return }
+    if args.len() == 3 && args[0] == "references" {
+        references(args[1],args[2])?
+        return
+    }
+    if args.len() < 5 { fail std.Malformed { at:0 } }
+    let width = std.num.parse_u64(args[2])?
+    let stride = std.num.parse_u64(args[3])?
+    if width < 32 || width > 3840 || width%8 != 0 || (stride != 1 && stride != 2) { fail std.Malformed { at:2 } }
+    std.sys.Stdio.write_out("scene\tframe\twidth\tsetting\tlinear_rms\trgb_rms\tedge_rms\tchange_rms\tlarge_pct\trgb_vs_A\trgb_vs_B\n")?
+    for shot in ["break","twist"] {
+        for j in 3..args.len() {
+            let mode = if j == 3 { "A-B" } else { args[j] }
+            let previous = Vec.new<f64>()
+            for t in 0..6/stride {
+                let k = t*stride
+                let base = "$shot-$k-$width"
+                let a = load("${args[0]}/$base-target.pfm",width)?
+                let b = load("${args[0]}/$base-check.pfm",width)?
+                if j == 3 {
+                    let d = compare(a,b,width,mut previous)
+                    row(shot,k,width,mode,d,0.0,d.display)?
+                } else {
+                    let p = load("${args[1]}/$base-$mode.pfm",width)?
+                    let mean = combine(a,b,width)
+                    let tmp = Vec.new<f64>()
+                    let da = compare(p,a,width,mut tmp)
+                    let db = compare(p,b,width,mut tmp)
+                    let d = compare(p,mean,width,mut previous)
+                    row(shot,k,width,mode,d,da.display,db.display)?
+                }
+            }
+        }
+    }
+}

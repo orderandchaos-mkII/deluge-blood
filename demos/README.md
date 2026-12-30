@@ -26,11 +26,13 @@ A falling drop lands in a shallow pool. Three runs use the same initial velociti
 mkdir -p .work
 tools/blood build materials.main --opt 3 -o .work/materials
 .work/materials preview output/preview
+.work/materials fast output/fast
 .work/materials standard output/standard
 .work/materials final output/materials matrix
+.work/materials detail output/detail
 ```
 
-All three presets render 640 × 400 pixels. The preview saves rendering work while keeping the physics identical. The final command reproduces the three README stills and six cross-comparisons. This demo needs no external assets.
+All five choices render 640 × 400 pixels with the same simulation. `preview` uses one ray and a coarse surface. `fast` traces two rays on Standard geometry. `detail` uses the Final surface and spends more rays on reflections. Add `matrix` to any command to render all nine combinations of motion and material. The `final` matrix includes the three README stills. The render timer includes the floor lights, camera, development and PNG encoding. It stops before disk I/O. See the [render comparisons](../research/optics/README.md). This demo needs no external assets.
 
 ## Dam break
 
@@ -175,7 +177,7 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 
 ## Elevator
 
-The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.2.3 so you can keep both sets.
+The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.3.0 so you can keep both sets.
 
 [*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
@@ -265,8 +267,8 @@ Both edits start with four seconds of silence. To add sound, pass a local WAV as
 
 | Edit | Default file under `output/showcase/` | Frames | Chapters | Description cues |
 | --- | --- | ---: | ---: | ---: |
-| `elevator` | `Deluge-v1.2.3-Elevator.mp4` | 672 | 2 | 7 |
-| `studies` | `Deluge-v1.2.3-Showreel.mp4` | 960 | 10 | 10 |
+| `elevator` | `Deluge-v1.3.0-Elevator.mp4` | 672 | 2 | 7 |
+| `studies` | `Deluge-v1.3.0-Showreel.mp4` | 960 | 10 | 10 |
 
 Set `OUTPUT` to change the destination. Blood streams the edit to FFmpeg. Set `KEEP_CACHE=1` to keep a second set of PNGs with the graphics baked in. Before installing the film, the encoder checks the frame sequence, decodes the visual descriptions and verifies the audio timing when present.
 
@@ -292,11 +294,13 @@ tools/blood build preview.main --opt 3 -o .work/preview-export
 .work/preview-export .work/preview
 ```
 
-Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
+Open `.work/preview/index.html` in a WebGPU browser on a secure origin such as localhost. You can also [download a self-contained example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-WebGPU.html). Drag or focus the canvas and use the arrow keys. Orbit starts and pauses automatic rotation. Reset returns to the opening view. The CPU has already simulated 180 ms of a collapse. The GPU renders the captured density field from the selected angle. The exporter writes the individual shaders alongside the page for inspection.
 
 ## Interactive terminal viewer
 
 The terminal viewer uses Blood’s `pkg/tui` and truecolour half-blocks. Use `p` to play or pause, `Space` to advance two substeps, `m` to cycle liquids, `t` to cycle tone curves, `a`/`d` to orbit, `r` to reset and `q` to quit. The viewer has its own illustrative material settings.
+
+Pause and press `v` or select the quality button to cycle through Preview, Fast, Standard, Final and Detail on the same frame. This viewer starts at 1.25 surface samples per cell edge for Preview. [Fast and Detail](../research/optics/README.md) share the Standard and Final surfaces respectively. Within each pair the viewer can retrace without reconstructing. Orbiting, resizing and changing the liquid also reuse the paused surface. A tone change uses the existing linear image. Advancing or resetting builds a new surface.
 
 Press `e` to export a display PNG, linear PFM and surface OBJ at the current step in `.work/viewer-exports/`. The mesh uses the same sampled density field as the image. Exporting the same step again replaces those three files.
 

@@ -1,0 +1,56 @@
+--- a/fluid/solver.blood
++++ b/fluid/solver.blood
+@@ -45,6 +45,8 @@
+ }
+ 
+ pub struct Options {
++    pub probe: DomainProbe = .Volume
++    pub kernel: TransferProbe = .Linear
+     pub gravity: f32 = 9.81
+     /// Uniform body acceleration (x, y, z) in addition to downward gravity.
+     pub acceleration: [f32; 3] = [0.0,0.0,0.0]
+@@ -118,6 +120,7 @@
+     pub viscous_stats: Residual = Residual {}
+     priv original: Vec<f32>
+     priv mass: Vec<f32>
++    priv study: VortexBuffers = VortexBuffers {}
+     priv occupied: Vec<u8>
+     priv air_faces: Vec<u8> = []
+     priv stencil: Vec<f32>
+@@ -415,6 +418,7 @@
+         s.original.clear()
+     }
+     std.slice.fill(mut s.mass,0.0)
++    remember_liquid(mut s)
+     std.slice.fill(mut s.occupied,0u8)
+     true
+ }
+@@ -435,6 +439,7 @@
+         apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt)
+     }
+     if s.config.ghost_surface || s.config.surface_tension > 0.0 { pressure_domain(mut s) }
++    trial_faces(mut s)
+     let drift = s.config.compression * g.h / dt
+     s.wet = if multiphase {
+         rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,
+@@ -465,7 +470,9 @@
+ priv fn solve_grid(mut s: Solver, dt: f32) {
+     if !begin_grid(mut s,dt) { return }
+     let g = s.grid
+-    if s.config.transfer.is_affine() || s.is_multiphase() || !s.particle_weights.is_empty() {
++    if !(s.config.kernel is .Linear) {
++        spline_deposit(mut s)
++    } else if s.config.transfer.is_affine() || s.is_multiphase() || !s.particle_weights.is_empty() {
+         deposit_weighted(mut s)
+     } else {
+         deposit(s.particles,mut s.velocity,mut s.mass,mut s.occupied,g.nx,g.slab,1.0/g.h)
+--- a/fluid/capillary.blood
++++ b/fluid/capillary.blood
+@@ -141,6 +141,7 @@
+     }
+     deposit_indicator(mut s.surface_pressure.color,s.particles,s.particle_weights,s.solid,g)
+     if !s.config.ghost_surface { return }
++    prior_support(mut s)
+     if s.surface_pressure.defect.len() != g.size {
+         s.surface_pressure.defect = Vec.filled<f32>(g.size,0.0)
+     }

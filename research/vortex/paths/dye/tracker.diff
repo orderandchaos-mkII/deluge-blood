@@ -1,0 +1,24 @@
+--- a/vortex/main.blood
++++ b/vortex/main.blood
+@@ -94 +94 @@
+-    if mode != "release" && mode != "history" { fail std.Malformed { at:2 } }
++    if mode != "history" { fail std.Malformed { at:2 } }
+@@ -115,0 +116,5 @@
++    let linear = dye_points(s,ids)
++    let cubic = dye_points(s,ids)
++    let ideal_linear = dye_points(s,ids)
++    let ideal_cubic = dye_points(s,ids)
++    let control = exact_faces(g)
+@@ -132,0 +138,4 @@
++            advance_dye(g,s.velocity,mut linear,dt.to_f64(),false)
++            advance_dye(g,s.velocity,mut cubic,dt.to_f64(),true)
++            advance_dye(g,control,mut ideal_linear,dt.to_f64(),false)
++            advance_dye(g,control,mut ideal_cubic,dt.to_f64(),true)
+@@ -141,0 +151,4 @@
++        let (a1,a2) = path_error(linear,ids)
++        let (b1,b2) = path_error(cubic,ids)
++        let (c1,c2) = path_error(ideal_linear,ids)
++        let (d1,d2) = path_error(ideal_cubic,ids)
+@@ -145 +158 @@
+-        std.sys.Stdio.write_out("$n\t$seed\t$mode\t$j\t$tick\t${s.time}\t${s.particles.len()}\t$missing\t${m.error}\t${m.grid}\t${m.stream}\t$ratio\t${m.maximum}\t$holes\t$high\t$TRACERS\t$rms\t$worst\t$gap\t$residual\t$cfl\n")?
++        std.sys.Stdio.write_out("$n\t$seed\t$mode\t$j\t$tick\t${s.time}\t${s.particles.len()}\t$missing\t${m.error}\t${m.grid}\t${m.stream}\t$ratio\t${m.maximum}\t$holes\t$high\t$TRACERS\t$rms\t$worst\t$gap\t$residual\t$cfl\t$a1\t$a2\t$b1\t$b2\t$c1\t$c2\t$d1\t$d2\n")?

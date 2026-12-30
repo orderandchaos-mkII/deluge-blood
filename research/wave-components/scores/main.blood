@@ -1,0 +1,160 @@
+namespace response
+
+priv const HEADER: str = "n\thalf_layers\tforce\tseed\tmethod\tlaunch\tsteps\tmarkers\tdt\tomega\tinitial_height\tsample\ttime\theight\tvelocity\tparticle_rms\tpeak_speed\tmax_residual\tpeak_cfl\tinitial_speed\tmin_wet\tmax_wet"
+priv const MODES: [str;9] = ["release","support","drift","ab","velocity","affine","history","fixed","unshifted"]
+priv const CONTROL: [u64;9] = [0,0,0,2,3,4,5,0,6]
+priv const FORCES: [str;3] = ["gravity","capillary","both"]
+priv const SEEDS: [str;3] = ["0","15787","437879"]
+priv const NAMES: [str;13] = ["linear_height","height","reversing","common","velocity","field","worst","rest_peak",
+                             "sine","cosine","residual","cfl","peak_speed"]
+
+priv struct Score {
+    value: [f64;13] = [0.0;13]
+}
+
+priv fn read(row: [str],i: u64) -> f64 fails { std.Malformed } {
+    let x = std.num.parse_f64(row[i])?
+    if !std.f64.is_finite(x) { fail std.Malformed { at:i } }
+    x
+}
+
+priv fn save(path: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = Vec.new<u8>()
+    b.push_str(data)
+    std.sys.Fs.write_atomic(path,b)?
+}
+
+priv fn coefficients(u: f64,v: f64,target: f64) -> (f64,f64) {
+    (0.5*(u-v)-target,0.5*(u+v))
+}
+
+priv fn score(lines: [str],ref: [str],base: [str],group: u64,arm: u64) -> Score fails { std.Malformed } {
+    let f = group/3%3
+    let n = if group < 18 { 16u64 } else { 24u64 }
+    let layers = n+group/9%2
+    let header = std.text.split(base[1+192*group],"\t")
+    let positive = [0.0f64;64]
+    let loss = Score {}
+    for launch in 0..3u64 {
+        let sign = [1.0f64,-1.0,0.0][launch]
+        for j in 0..64u64 {
+            let row = 1+192*group+64*launch+j
+            let a = std.text.split(lines[row],"\t")
+            let b = std.text.split(base[row],"\t")
+            let r = std.text.split(ref[1+64*(group/3)+j],"\t")
+            assert a.len() == 22 && b.len() == 22 && r.len() == 9
+            assert a[0] == "$n" && a[1] == "$layers" && a[2] == FORCES[f] && a[3] == SEEDS[group%3]
+            assert a[4] == MODES[arm] && a[5] == "$sign" && a[7] == "${n*n*layers}" && a[11] == "${j+1}"
+            for p in [0u64,1,2,3,5,6,7,8,9,10,11,12,19] { assert a[p] == b[p] }
+            for p in [6u64,8,9,10] { assert a[p] == header[p] }
+            assert a[0] == r[0] && a[1] == r[1] && a[2] == r[2] && a[11] == r[3]
+            let phase = read(a,9)?*read(a,12)?
+            assert std.f64.abs(phase-read(r,4)?) < 2.0e-12
+            let h = read(a,13)?
+            let v = read(a,14)?
+            let field = read(a,15)?
+            let peak = read(a,16)?
+            let residual = read(a,17)?
+            let cfl = read(a,18)?
+            assert residual >= 0.0 && cfl >= 0.0 && cfl <= 0.75 && field >= 0.0 && peak >= read(a,19)?
+            assert read(a,20)? > 0.0 && read(a,20)? <= read(a,21)? && read(a,21)? <= (n*n*n/4).to_f64()
+            loss.value[10] = std.num.max(loss.value[10],residual)
+            loss.value[11] = std.num.max(loss.value[11],cfl)
+            loss.value[12] = std.num.max(loss.value[12],peak)
+            if launch == 2 {
+                assert read(a,19)? == 0.0
+                loss.value[7] = std.num.max(loss.value[7],peak)
+                continue
+            }
+            let linear = h-sign*read(r,5)?
+            let target = read(r,6)?
+            let error = h-sign*target
+            let speed = v-sign*read(r,8)?
+            loss.value[0] += linear*linear
+            loss.value[1] += error*error
+            loss.value[4] += speed*speed
+            loss.value[5] += field*field
+            loss.value[6] = std.num.max(loss.value[6],std.f64.abs(linear))
+            if launch == 0 { positive[j] = h }
+            else {
+                let (odd,even) = coefficients(positive[j],h,target)
+                loss.value[2] += odd*odd
+                loss.value[3] += even*even
+                loss.value[8] += odd*read(r,5)?/32.0
+                loss.value[9] += odd*read(r,7)?/32.0
+            }
+        }
+    }
+    for k in 0..6u64 {
+        let count = if k == 2 || k == 3 { 64.0f64 } else { 128.0f64 }
+        loss.value[k] = std.f64.sqrt(loss.value[k]/count)
+    }
+    let a = loss.value[1]
+    let b = loss.value[2]
+    let c = loss.value[3]
+    assert std.f64.abs(a*a-b*b-c*c) < 1.0e-13
+    for x in loss.value { assert std.f64.is_finite(x) }
+    loss
+}
+
+priv fn validate_endpoints(samples: [Score],pairs: [str]) fails { std.Malformed } {
+    let i = 0u64
+    for line in pairs {
+        let a = std.text.split(line,"\t")
+        if a[0] != "trial" { continue }
+        assert a.len() == 15 && i < 72
+        let k = i/2
+        assert a[3] == FORCES[k/3%3] && a[4] == SEEDS[k%3]
+        let field = if i%2 == 0 { 1u64 } else { 4u64 }
+        assert a[5] == (if field == 1 { "height" } else { "velocity" })
+        for j in 0..2u64 {
+            let m = samples[216*j+k]
+            assert std.f64.abs(m.value[field]-read(a,8+j)?) < 2.0e-13
+            if field == 1 { assert std.f64.abs(m.value[0]-read(a,6+j)?) < 2.0e-13 }
+        }
+        i += 1
+    }
+    assert i == 72
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    if args.len() == 4 && args[0] == "mode" { mode_report(args[1],args[2],args[3])?; return }
+    assert args.len() == 3
+    if args[0] == "mode" { mode_report(args[1],args[2],"")?; return }
+    let inputs = args[0]
+    let targets = args[1]
+    let dst = args[2]
+    let ref = std.text.lines(std.sys.Fs.read_text("$targets/signals.tsv")?)
+    let base = std.text.lines(std.sys.Fs.read_text("$inputs/release.tsv")?)
+    assert ref.len() == 769 && base.len() == 6913 && base[0] == HEADER
+    let samples = Vec.new<Score>()
+    let rows = "n\tlayers\tforce\tseed\tmode"
+    for field in NAMES { rows.push("\t$field") }
+    rows.push("\n")
+    for arm in 0..MODES.len() {
+        let mode = MODES[arm]
+        let lines = std.text.lines(std.sys.Fs.read_text("$inputs/$mode.tsv")?)
+        assert lines.len() == base.len() && lines[0] == HEADER
+        for k in 0..36u64 {
+            let a = score(lines,ref,base,k,arm)?
+            let key = std.text.split(lines[1+192*k],"\t")
+            rows.push("${key[0]}\t${key[1]}\t${key[2]}\t${key[3]}\t$mode")
+            for x in a.value { rows.push("\t$x") }
+            rows.push("\n")
+            samples.push(a)
+        }
+    }
+    validate_endpoints(samples,std.text.lines(std.sys.Fs.read_text("$targets/pairs.tsv")?))?
+    save("$dst/groups.tsv",rows)?
+    save("$dst/contrasts.tsv",compare(samples))?
+    save("$dst/screen.tsv",screen(samples))?
+}
+
+test "reversing and common errors conserve mean squared discrepancy" {
+    let (x,y) = coefficients(1.25,-0.75,1.1)
+    assert std.f64.abs(x+0.1) < 1.0e-12 && y == 0.25
+    let a = 1.25-1.1f64
+    let b = -0.75+1.1f64
+    assert std.f64.abs(0.5*(a*a+b*b)-x*x-y*y) < 1.0e-15
+}

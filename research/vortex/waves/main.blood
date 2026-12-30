@@ -1,0 +1,147 @@
+namespace challenge
+
+@derive(Copy)
+priv struct Mode {
+    k: f64
+    depth: f64
+    amplitude: f64
+    omega: f64
+    scale: f64
+    peak: f64
+}
+
+priv fn mode(n: u64,layers: u64,g: deluge.Grid,opt: deluge.Options) -> Mode {
+    let h = g.h.to_f64()
+    let length = h*n.to_f64()
+    let depth = 0.5*h*layers.to_f64()
+    let k = std.f64.PI/length
+    let e = std.f64.exp(k*depth)
+    let th = (e-1.0/e)/(e+1.0/e)
+    let omega = std.f64.sqrt((opt.gravity.to_f64()+opt.surface_tension.to_f64()*k*k)*k*th)
+    let amplitude = length*0.005
+    Mode { k,depth,omega,amplitude,scale:amplitude*omega/(e-1.0/e),peak:amplitude*omega/th }
+}
+
+// Peak launch at the zero-height crossing. z is measured from the floor.
+priv fn field(m: Mode,y: f64,z: f64) -> (f64,f64) {
+    let (s,c) = std.f64.sin_cos(m.k*y)
+    let q = std.f64.exp(m.k*z)
+    (-m.scale*s*(q+1.0/q),m.scale*c*(q-1.0/q))
+}
+
+priv fn observe(m: Mode,s: deluge.Solver,scale: f64) -> [f64;3] {
+    let p = s.particles.view_of()
+    let height = 0.0f64
+    let velocity = 0.0f64
+    let err = 0.0f64
+    for i in 0..p.y.len() {
+        let y = p.y[i].to_f64()
+        let z = p.z[i].to_f64()
+        let u = p.vx[i].to_f64()
+        let v = p.vy[i].to_f64()
+        let w = p.vz[i].to_f64()
+        let (sy,cy) = std.f64.sin_cos(m.k*y)
+        height += cy
+        velocity += sy*v
+        let (vy,vz) = field(m,y,z)
+        err += u*u+(v-scale*vy)*(v-scale*vy)+(w-scale*vz)*(w-scale*vz)
+    }
+    let count = p.y.len().to_f64()
+    let norm = 2.0*m.depth/(m.amplitude*count)
+    let vals = [norm*height,-norm*m.k*velocity/m.omega,std.f64.sqrt(err/count)/m.peak]
+    for a in vals { assert std.f64.is_finite(a) }
+    vals
+}
+
+priv fn launch(n: u64,layers: u64,force: str,seed: u64,method: str,sign: f64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let h = 0.01f32/n.to_f32()
+    let extent = (n.to_f32()-0.25)*h
+    let g = deluge.Grid.new(((n/4).to_f32()-0.25)*h,extent,extent,h)
+    assert g.nx == n/4+4 && g.ny == n+4 && g.nz == n+4
+    let opt = deluge.Options.water()
+    opt.viscosity = 0.0
+    if force == "gravity" { opt.surface_tension = 0.0 }
+    if force == "capillary" { opt.gravity = 0.0 }
+    if seed == 0 { opt.seeding = .Lattice }
+    else { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    opt.preconditioner = .Multigrid
+    opt.relative_tolerance = 1.0e-5
+    opt.absolute_tolerance = 1.0e-9
+    opt.max_iterations = 160
+    let history = method == "history"
+    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
+    if history { opt.probe = .Laplace }
+    let m = mode(n,layers,g,opt)
+    let count = n*n*layers
+    let s = deluge.Solver.new(g,count,opt)
+    s.seed { _,y,z =>
+        if z.to_f64() < m.depth {
+            let (u,v) = field(m,y.to_f64(),z.to_f64())
+            .Some([0.0f32,(sign*u).to_f32(),(sign*v).to_f32()])
+        } else { .None }
+    }
+    let initial = observe(m,s,sign)
+    let speed0 = s.speed()
+    assert initial[2] < 1.0e-6 && s.particles.len() == count
+    assert speed0.to_f64() <= m.peak*1.000001 && (speed0 == 0.0) == (sign == 0.0)
+    let volume = s.volume()
+    let period = 2.0*std.f64.PI/m.omega
+    let bound = s.step_bound(m.peak.to_f32(),0.75).to_f64()
+    let steps = 64*std.num.max(3u64,std.f64.ceil(2.5*period/(64.0*bound)).to_u64())
+    let dt = (period/steps.to_f64()).to_f32()
+    let trial = deluge.VortexTrial.new()
+    let peak = speed0
+    let residual = 0.0f32
+    let cfl = peak*dt/g.h
+    let low = n*n*n/4
+    let high = 0u64
+    let key = "$n\t$layers\t$force\t$seed\t$method\t$sign\t$steps\t$count\t$dt\t${m.omega}\t${initial[0]}"
+    let rows = ""
+    for j in 1..=steps {
+        assert dt > 0.0 && dt <= s.step_bound(peak,0.75)
+        trial.advance(mut s,dt,order)
+        let speed = s.speed()
+        assert std.f32.is_finite(speed) && std.f32.is_finite(s.stats.final_rms)
+        assert s.tick == j && s.particles.len() == count && s.volume() == volume && s.wet > 0 && s.wet <= n*n*n/4
+        peak = std.num.max(peak,speed)
+        cfl = std.num.max(cfl,std.num.max(speed*dt/g.h,trial.peak_move))
+        low = std.num.min(low,s.wet)
+        high = std.num.max(high,s.wet)
+        residual = std.num.max(residual,s.stats.final_rms)
+        if j%(steps/64) != 0 { continue }
+        let sample = j/(steps/64)
+        let r = observe(m,s,sign*std.f64.cos(m.omega*s.time))
+        let height = r[0]-initial[0]
+        rows.push("$key\t$sample\t${s.time}\t$height\t${r[1]}\t${r[2]}\t$peak\t$residual\t$cfl\t$speed0\t$low\t$high\n")
+    }
+    assert std.f64.abs(s.time/period-1.0) < 1.0e-6
+    std.sys.Stdio.write_out(rows)?
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 5 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[0])?
+    let layers = std.num.parse_u64(args[1])?
+    let force = args[2]
+    let seed = std.num.parse_u64(args[3])?
+    let method = args[4]
+    if n != 16 && n != 24 { fail std.Malformed { at:0 } }
+    if layers != n && layers != n+1 { fail std.Malformed { at:1 } }
+    if force != "gravity" && force != "capillary" && force != "both" { fail std.Malformed { at:2 } }
+    if method != "release" && method != "history" { fail std.Malformed { at:4 } }
+    for sign in [1.0f64,-1.0,0.0] { launch(n,layers,force,seed,method,sign)? }
+}
+
+test "wave comparison has the correct normal velocities on the surface, walls and floor" {
+    let opt = deluge.Options.water()
+    let g = deluge.Grid.new(0.0025,0.01,0.01,0.01/16.0)
+    for layers in [16u64,17] {
+        let m = mode(16,layers,g,opt)
+        let (wall,top) = field(m,0.0,m.depth)
+        let (peak,slope) = field(m,std.f64.PI/(2.0*m.k),m.depth)
+        let (_,floor) = field(m,0.001,0.0)
+        assert wall == 0.0 && floor == 0.0 && std.f64.abs(slope) < 1.0e-15
+        assert std.f64.abs(top-m.amplitude*m.omega) < 1.0e-14 && std.f64.abs(peak+m.peak) < 1.0e-14
+    }
+}

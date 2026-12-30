@@ -1,0 +1,54 @@
+namespace scores
+
+priv fn best_fraction(a: f64,b: f64,d: f64) -> (f64,f64) {
+    if d == 0.0 { assert a == b; return (0.0,a) }
+    let t = std.num.min(1.0f64,std.num.max(0.0f64,(a*a-b*b+d*d)/(2.0*d*d)))
+    let loss = (1.0-t)*a*a+t*b*b-t*(1.0-t)*d*d
+    assert loss >= -1.0e-15
+    (t,std.f64.sqrt(std.num.max(0.0f64,loss)))
+}
+
+priv fn blend(data: str,rows: [Cube],mut out: str) -> str fails { std.Malformed } {
+    let lines = table(data,"n\tseed\teighths\tfirst_all\tnext_all\tchange_all\thalf_all\tfirst_z\tnext_z\tchange_z\thalf_z",24)?
+    let summary = "metric\t$TOTALS"
+    out.push("n,seed,eighths,metric,nominal,next,half,optimal_fraction,minimum,trial\n")
+    for axis in 0..2u64 {
+        let metric = if axis == 0 { "face_l2" } else { "vertical_l2" }
+        let base = Vec.new<f64>()
+        let trial = Vec.new<f64>()
+        for i in 0..rows.len() {
+            let r = rows[i]
+            let x = sample(lines[i+1],11,"")?
+            let seed = [0u64,67489,637201][(i/2)%3]
+            let j = 3+4*axis
+            let a = x[j]
+            let b = x[j+1]
+            let d = x[j+2]
+            let half = x[j+3]
+            if x[0] != r.n.to_f64() || x[1] != seed.to_f64() || x[2] != r.m.to_f64() ||
+               a != r.nominal[axis] || b != r.next[axis] || d > a+b+1.0e-11 ||
+               d+1.0e-11 < std.f64.abs(a-b) ||
+               std.f64.abs(half*half-0.5*(a*a+b*b)+0.25*d*d) > 1.0e-12 {
+                fail std.Malformed { at:i+1 }
+            }
+            let (f,e) = best_fraction(a,b,d)
+            assert e <= std.num.min(half,r.release[axis])+1.0e-12
+            base.push(e)
+            trial.push(r.history[axis])
+            out.push("${r.n},$seed,${r.m},$metric,$a,$b,$half,$f,$e,${r.history[axis]}\n")
+        }
+        compare(mut summary,metric,mut base,mut trial)
+    }
+    summary
+}
+
+test "interval minimizer allows an interior optimum and respects either endpoint" {
+    let (f0,e0) = best_fraction(1.0,1.0,2.0)
+    assert f0 == 0.5 && e0 == 0.0
+    let (f1,e1) = best_fraction(2.0,1.0,1.0)
+    assert f1 == 1.0 && e1 == 1.0
+    let (f2,e2) = best_fraction(1.0,3.0,2.0)
+    assert f2 == 0.0 && e2 == 1.0
+    let (_,e3) = best_fraction(2.0,2.0,0.0)
+    assert e3 == 2.0
+}

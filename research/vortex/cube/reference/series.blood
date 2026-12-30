@@ -1,0 +1,176 @@
+// A short-time incompressible Euler reference, independent of Deluge.
+// Spatial coordinates and time are dimensionless. The complex Fourier
+// coefficient at k is -i * a(k). Every component of a is real.
+namespace series
+
+@derive(Copy)
+priv struct Mode {
+    k: [f64;3]
+    a: [f64;3]
+    offset: i64
+}
+
+priv struct Series {
+    terms: Vec<Vec<Mode>> = []
+    radius: u64
+    width: u64
+    centre: i64
+    parity_error: f64 = 0.0
+    divergence_error: f64 = 0.0
+}
+
+@inline(always)
+priv fn dot(a: [f64;3],b: [f64;3]) -> f64 {
+    a[0]*b[0]+a[1]*b[1]+a[2]*b[2]
+}
+
+priv fn offset(k: [f64;3],width: u64) -> i64 {
+    let r = width.to_f64()
+    (k[0]+r*(k[1]+r*k[2])).to_i64()
+}
+
+priv fn initial(width: u64) -> Vec<Mode> {
+    let out = Vec.new<Mode>()
+    for x in [-1.0f64,1.0] {
+        for y in [-1.0f64,1.0] {
+            for z in [-1.0f64,1.0] {
+                let k = [x,y,z]
+                out.push(Mode { k,a:[x/8.0,-y/8.0,0.0],offset:offset(k,width) })
+            }
+        }
+    }
+    out
+}
+
+// Complete non-cyclic convolution. Order m has at most m+1 in each
+// frequency coordinate. Every sum at order m fits, without wrapping
+// indices or discarding high frequencies. The two input arrays may alias.
+priv fn convolve(left: [Mode],right: [Mode],centre: i64,mut acc: [[f64;3]]) {
+    for p in left {
+        let base = centre+p.offset
+        for q in right {
+            let r = (base+q.offset).to_u64()
+            let u = dot(p.a,q.k)
+            acc[r][0] -= u*q.a[0]
+            acc[r][1] -= u*q.a[1]
+            acc[r][2] -= u*q.a[2]
+        }
+    }
+}
+
+priv fn series(order: u64) -> Series {
+    assert order >= 2 && order <= 40
+    let radius = order+1
+    let width = radius*2+1
+    let size = width*width*width
+    let centre = (size/2).to_i64()
+    let s = Series { radius,width,centre }
+    s.terms.push(initial(width))
+    let acc = Vec.filled<[f64;3]>(size,[0.0;3])
+    for m in 1..order+1 {
+        std.slice.fill(mut acc,[0.0f64;3])
+        for j in 0..m { convolve(s.terms[j],s.terms[m-1-j],centre,mut acc) }
+        let res = Vec.new<Mode>()
+        // The coefficient of degree m has the parity of m+1 on all axes.
+        let reach = m+1
+        for z in 0..reach+1 {
+            for y in 0..reach+1 {
+                for x in 0..reach+1 {
+                    let k = [(2*x).to_f64()-reach.to_f64(),(2*y).to_f64()-reach.to_f64(),(2*z).to_f64()-reach.to_f64()]
+                    let id = offset(k,width)
+                    let value = acc[(centre+id).to_u64()]
+                    let length = dot(k,k)
+                    if length == 0.0 {
+                        assert dot(value,value) < 1.0e-24
+                        continue
+                    }
+                    // Check rather than assume the reflection parity used
+                    // by the fast evaluator. Check before the projection.
+                    for axis in 0..3u64 {
+                        let image = k
+                        image[axis] = -image[axis]
+                        let b = acc[(centre+offset(image,width)).to_u64()]
+                        for a in 0..3u64 {
+                            let expected = if axis == a { -value[a] } else { value[a] }
+                            s.parity_error = std.num.max(s.parity_error,std.f64.abs(b[a]-expected))
+                        }
+                    }
+                    let grad = dot(value,k)/length
+                    let a = [0.0f64;3]
+                    for t in 0..3u64 { a[t] = (value[t]-k[t]*grad)/m.to_f64() }
+                    s.divergence_error = std.num.max(s.divergence_error,std.f64.abs(dot(k,a)))
+                    if dot(a,a) > 0.0 { res.push(Mode { k,a,offset:id }) }
+                }
+            }
+        }
+        s.terms.push(res)
+    }
+    assert s.parity_error < 1.0e-11 && s.divergence_error < 1.0e-12
+    s
+}
+
+priv fn direct(modes: [Mode],p: [f64;3]) -> [f64;3] {
+    let out = [0.0f64;3]
+    for m in modes {
+        let v = std.f64.sin(dot(m.k,p))
+        for a in 0..3u64 { out[a] += m.a[a]*v }
+    }
+    out
+}
+
+// Sum all signs separately for Parseval. The physical specific kinetic
+// energy has a factor of one half. The vorticity diagnostic does not.
+priv fn invariants(s: Series,tau: f64,order: u64) -> (f64,f64) {
+    let modes = Vec.filled<[f64;3]>(s.width*s.width*s.width,[0.0;3])
+    let factor = 1.0f64
+    for j in 0..order+1 {
+        for m in s.terms[j] {
+            let i = (s.centre+m.offset).to_u64()
+            for a in 0..3u64 { modes[i][a] += factor*m.a[a] }
+        }
+        factor *= tau
+    }
+    let energy = 0.0f64
+    let curl2 = 0.0f64
+    for i in 0..modes.len() {
+        let v2 = dot(modes[i],modes[i])
+        if v2 == 0.0 { continue }
+        let x = (i%s.width).to_f64()-s.radius.to_f64()
+        let y = (i/s.width%s.width).to_f64()-s.radius.to_f64()
+        let z = (i/(s.width*s.width)).to_f64()-s.radius.to_f64()
+        energy += 0.5*v2
+        curl2 += (x*x+y*y+z*z)*v2
+    }
+    (energy,curl2)
+}
+
+priv fn series_checks(s: Series) {
+    for p in [[0.21f64,0.48,0.91],[1.31,2.01,0.72],[0.625,0.328,1.021]] {
+        let x = p[0]
+        let y = p[1]
+        let z = p[2]
+        let v = [std.f64.sin(x)*std.f64.cos(y)*std.f64.cos(z),-std.f64.cos(x)*std.f64.sin(y)*std.f64.cos(z),0.0]
+        let a = [-std.f64.sin(2.0*x)*std.f64.cos(2.0*z)/8.0,-std.f64.sin(2.0*y)*std.f64.cos(2.0*z)/8.0,
+                 std.f64.sin(2.0*z)*(std.f64.cos(2.0*x)+std.f64.cos(2.0*y))/8.0]
+        let u0 = direct(s.terms[0],p)
+        let u1 = direct(s.terms[1],p)
+        for i in 0..3u64 {
+            assert std.f64.abs(u0[i]-v[i]) < 1.0e-13
+            assert std.f64.abs(u1[i]-a[i]) < 1.0e-13
+        }
+    }
+    let (e,z) = invariants(s,0.0,0)
+    assert e == 0.125 && z == 0.75
+    let q = 0.0f64
+    for p in s.terms[1] { q += dot(p.a,p.a)*dot(p.k,p.k) }
+    for p in s.terms[0] {
+        for r in s.terms[2] {
+            if p.offset == r.offset { q += 2.0*dot(p.a,r.a)*dot(p.k,p.k) }
+        }
+    }
+    assert std.f64.abs(q-5.0/64.0) < 1.0e-13
+}
+
+test "cube reference: Euler acceleration and the first change in mean squared vorticity" {
+    series_checks(series(4))
+}

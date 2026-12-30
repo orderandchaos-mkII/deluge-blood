@@ -1,0 +1,178 @@
+namespace vortex
+
+@derive(Copy)
+priv struct DyePoint {
+    pos: [f64;3]
+    vel: [f64;3]
+}
+
+priv fn dye_points(s: deluge.Solver,ids: [Trace]) -> Vec<DyePoint> {
+    let set = Vec.with_capacity<DyePoint>(ids.len())
+    for t in ids {
+        let p = s.particles.at(t.index)
+        set.push(DyePoint { pos:[t.x,t.y,t.z],vel:[p.vx.to_f64(),p.vy.to_f64(),p.vz.to_f64()] })
+    }
+    set
+}
+
+@derive(Copy)
+priv struct Line {
+    offset: [u64;4] = [0;4]
+    weight: [f64;4] = [0.0;4]
+}
+
+@inline(always)
+priv fn lagrange(t: f64) -> [f64;4] {
+    [-(t-1.0)*(t-2.0)*t/6.0,(t+1.0)*(t-1.0)*(t-2.0)/2.0,
+     -(t+1.0)*t*(t-2.0)/2.0,(t+1.0)*t*(t-1.0)/6.0]
+}
+
+// q and n exclude guards. A face-normal sample lies on the integer
+// lattice. A transverse sample is offset by half a cell.
+@inline(always)
+priv fn stencil(q: f64,n: u64,pitch: u64,normal: bool,cubic: bool) -> Line {
+    let half = if normal { 0i64 } else { 1i64 }
+    let r = q-0.5*half.to_f64()
+    let base = std.f64.floor(r).to_i64()
+    let t = r-base.to_f64()
+    let a = Line {}
+    a.weight = if cubic { lagrange(t) } else { [1.0-t,t,0.0,0.0] }
+    let width = if cubic { 4u64 } else { 2u64 }
+    let first = if cubic { base-1 } else { base }
+    let end = n.to_i64()
+    for j in 0..width {
+        let k = first+j.to_i64()
+        if k < 0 || k > end-half {
+            k = if k < 0 { -k-half } else { 2*end-k-half }
+            if normal { a.weight[j] = -a.weight[j] }
+        }
+        // The wall-normal speed is prescribed, independent of guard data.
+        if normal && (k == 0 || k == end) { a.weight[j] = 0.0 }
+        assert k >= 0 && k <= end-half
+        a.offset[j] = (k.to_u64()+2)*pitch
+    }
+    a
+}
+
+@overflow(wrap)
+priv fn read_grid(g: deluge.Grid,v: [f32],p: [f64;3],cubic: bool) -> [f64;3] {
+    let width = if cubic { 4u64 } else { 2u64 }
+    let inv = 1.0/g.h.to_f64()
+    let x = p[0]*inv+0.5*(g.nx-4).to_f64()
+    let y = p[1]*inv
+    let z = p[2]*inv
+    let value = [0.0f64;3]
+    for a in 0..3u64 {
+        let sx = stencil(x,g.nx-4,3,a == 0,cubic)
+        let sy = stencil(y,g.ny-4,3*g.nx,a == 1,cubic)
+        let sz = stencil(z,g.nz-4,3*g.slab,a == 2,cubic)
+        let component = 0.0f64
+        for k in 0..width {
+            let plane = 0.0f64
+            for j in 0..width {
+                let start = a+sz.offset[k]+sy.offset[j]
+                let row = 0.0f64
+                for i in 0..width {
+                    row += sx.weight[i]*v[start+sx.offset[i]].to_f64()
+                }
+                plane += row*sy.weight[j]
+            }
+            component += plane*sz.weight[k]
+        }
+        value[a] = component
+    }
+    value
+}
+
+priv fn in_tank(g: deluge.Grid,p: [f64;3]) -> bool {
+    let h = g.h.to_f64()
+    std.f64.abs(p[0]) <= 0.5*h*(g.nx-4).to_f64() && p[1] >= 0.0 && p[1] <= h*(g.ny-4).to_f64() &&
+        p[2] >= 0.0 && p[2] <= h*(g.nz-4).to_f64()
+}
+
+// Second-order explicit trapezoid, using the endpoint fields. The first
+// incoming velocity comes from the seeded marker. Later ones come only
+// from the interpolated velocity at the preceding corrected point.
+priv fn advance_dye(g: deluge.Grid,field_values: [f32],mut set: [DyePoint],dt: f64,cubic: bool) {
+    for t in mut set {
+        let predictor = [0.0f64;3]
+        for a in 0..3u64 { predictor[a] = t.pos[a]+dt*t.vel[a] }
+        assert in_tank(g,predictor)
+        let next = read_grid(g,field_values,predictor,cubic)
+        for a in 0..3u64 { t.pos[a] += 0.5*dt*(t.vel[a]+next[a]) }
+        assert in_tank(g,t.pos)
+        t.vel = read_grid(g,field_values,t.pos,cubic)
+    }
+}
+
+priv fn path_error(points: [DyePoint],ids: [Trace]) -> (f64,f64) {
+    assert ids.len() == points.len()
+    let square = 0.0f64
+    let worst = 0.0f64
+    for i in 0..ids.len() {
+        let p = points[i].pos
+        let dx = p[0]-ids[i].x
+        let dy = p[1]-ids[i].y
+        let dz = p[2]-ids[i].z
+        let diff = dx*dx+dy*dy+dz*dz
+        square += diff
+        worst = std.num.max(worst,diff)
+    }
+    assert std.f64.is_finite(square)
+    (std.f64.sqrt(square/points.len().to_f64()),std.f64.sqrt(worst))
+}
+
+// Control array shared only by the two diagnostic reference trackers.
+priv fn exact_faces(g: deluge.Grid) -> Vec<f32> {
+    let a = Flow {}
+    let v = Vec.filled<f32>(3*g.size,0.0)
+    let h = g.h.to_f64()
+    for k in 2..g.nz-2 {
+        for j in 2..g.ny-2 {
+            let y = (j-2).to_f64()*h
+            let z = (k-2).to_f64()*h
+            let v1 = field(a,y,z+0.5*h,1.0)[0].to_f32()
+            let v2 = field(a,y+0.5*h,z,1.0)[1].to_f32()
+            for i in 2..g.nx-2 {
+                let index = 3*(i+j*g.nx+k*g.slab)
+                v[index+1] = v1
+                v[index+2] = v2
+            }
+        }
+    }
+    v
+}
+
+test "dye interpolants reproduce staggered cubic data and slip parity" {
+    for t in [0.0f64,0.002,0.35,0.499,0.89,0.99999,1.0] {
+        let w = lagrange(t)
+        for d in 0..4u64 {
+            let target = 1.0f64
+            let value = 0.0f64
+            for _ in 0..d { target *= t }
+            for i in 0..4u64 {
+                let term = w[i]
+                for _ in 0..d { term *= i.to_f64()-1.0 }
+                value += term
+            }
+            assert std.f64.abs(value-target) < 1.0e-13
+        }
+    }
+    let g = deluge.Grid.new(0.25,1.0,1.0,1.0/32.0)
+    let f = exact_faces(g)
+    for cubic in [false,true] {
+        for side in [0.0f64,1.0] {
+            let lo = read_grid(g,f,[0.0,side-0.012,0.36],cubic)
+            let hi = read_grid(g,f,[0.0,side+0.012,0.36],cubic)
+            assert std.f64.abs(lo[1]+hi[1]) < 1.0e-14 && std.f64.abs(lo[2]-hi[2]) < 1.0e-14
+            assert read_grid(g,f,[0.0,side,0.36],cubic)[1] == 0.0
+        }
+        let p = read_grid(g,f,[-0.12,0.25,0.296875],cubic)
+        let q = field(Flow {},0.25,0.296875,1.0)
+        assert std.f64.abs(p[1]-q[0]) < 1.0e-7
+        let s = read_grid(g,f,[0.12,0.252,0.299],cubic)
+        let r = field(Flow {},0.252,0.299,1.0)
+        let tolerance = if cubic { 1.0e-5f64 } else { 0.003f64 }
+        assert std.f64.abs(s[1]-r[0]) < tolerance && std.f64.abs(s[2]-r[1]) < tolerance
+    }
+}

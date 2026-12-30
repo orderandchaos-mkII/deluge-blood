@@ -420,7 +420,7 @@ priv fn begin_grid(mut s: Solver, dt: f32) -> bool {
 }
 
 // Share boundary, force and pressure assembly between serial and pooled steps.
-priv fn assemble_pressure(mut s: Solver, dt: f32) {
+priv fn assemble_pressure(mut s: Solver,dt: f32,mut box: EnclosedFaces) {
     let g = s.grid
     for flux in s.imposed { s.velocity[flux.dof] = flux.speed }
     // The pressure stencil sees the current boundary flux in exactly
@@ -434,7 +434,11 @@ priv fn assemble_pressure(mut s: Solver, dt: f32) {
     if s.config.viscosity > 0.0 || !(s.config.rheology is .Newtonian) || has_phase_viscosity(s) {
         apply_viscosity_dt(mut s,s.config.viscosity*dt/(g.h*g.h),dt)
     }
+    // A fully seeded sealed tank has no air boundary. Keep the original
+    // transfer and viscosity stages and supply the mask only at projection.
+    if box.enabled { fill_enclosed_cells(mut s) }
     if s.config.ghost_surface || s.config.surface_tension > 0.0 { pressure_domain(mut s) }
+    if box.enabled { extend_enclosed_faces(mut s,mut box) }
     let drift = s.config.compression * g.h / dt
     s.wet = if multiphase {
         rhs_multiphase(s.velocity,s.mass,s.solid,s.occupied,s.cell_density,mut s.pressure,mut s.stencil,
@@ -463,6 +467,11 @@ priv fn finish_grid(mut s: Solver,dt: f32) {
 }
 
 priv fn solve_grid(mut s: Solver, dt: f32) {
+    let open = EnclosedFaces {}
+    solve_grid_in(mut s,dt,mut open)
+}
+
+priv fn solve_grid_in(mut s: Solver,dt: f32,mut box: EnclosedFaces) {
     if !begin_grid(mut s,dt) { return }
     let g = s.grid
     if s.config.transfer.is_affine() || s.is_multiphase() || !s.particle_weights.is_empty() {
@@ -473,7 +482,7 @@ priv fn solve_grid(mut s: Solver, dt: f32) {
 
     let inertia = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
     faces(mut s.velocity,mut s.original,inertia,s.solid,g.nx,g.slab,dt,s.config)
-    assemble_pressure(mut s,dt)
+    assemble_pressure(mut s,dt,mut box)
     if s.is_multiphase() {
         project_phases(mut s)
     } else {
@@ -565,7 +574,7 @@ priv fn gradients_parallel(points: Particle.SoA, v: [f32], air: [u8], mut c: [f3
     }
 }
 
-priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
+priv fn solve_grid_parallel(mut s: Solver,dt: f32,mut box: EnclosedFaces) needs { std.tasks.Tasks } {
     if !begin_grid(mut s,dt) { return }
     let g = s.grid
     deposit_parallel(mut s)
@@ -575,7 +584,7 @@ priv fn solve_grid_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
     } else {
         faces(mut s.velocity,mut s.original,inertia,s.solid,g.nx,g.slab,dt,s.config)
     }
-    assemble_pressure(mut s,dt)
+    assemble_pressure(mut s,dt,mut box)
     if s.is_multiphase() {
         project_phases(mut s)
     } else {
@@ -602,7 +611,8 @@ pub fn Solver.step_parallel(mut s: Solver, dt: f32) needs { std.tasks.Tasks } {
         s.step(dt)
         return
     }
-    solve_grid_parallel(mut s,dt)
+    let open = EnclosedFaces {}
+    solve_grid_parallel(mut s,dt,mut open)
     if s.config.flip_filter > 0.0 && s.config.transfer.blend() > 0.0 { filter_flip_parallel(mut s) }
     if s.config.transfer.is_affine() {
         gradients_parallel(s.particles,s.velocity,s.air_faces,mut s.gradients.slice_mut(0,9*s.particles.len()),s.grid)

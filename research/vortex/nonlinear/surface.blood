@@ -1,0 +1,233 @@
+// Standalone extension of demos/waves/reference.blood in Deluge v1.2.3.
+// The state uses units L and 1/omega. Depth and surface tension can vary.
+namespace surface
+
+@derive(Copy)
+priv struct Tank {
+    depth: f64
+    gravity: f64
+    capillary: f64
+    launch: f64
+    omega: f64
+}
+
+priv fn tank(width: u64,layers: u64,kind: u64) -> Tank {
+    let length = (0.01f32/width.to_f32()).to_f64()*width.to_f64()
+    let depth = layers.to_f64()/(2.0*width.to_f64())
+    let k = std.f64.PI
+    let s = std.f64.exp(-2.0*k*depth)
+    let launch = (1.0+s)/(k*(1.0-s))
+    let g = if kind == 1 { 0.0f32 } else { 9.81f32 }
+    let c = if kind == 0 { 0.0f32 } else { 0.0000728f32 }
+    let weight = g.to_f64()/length
+    let surface = c.to_f64()/(length*length*length)
+    let w2 = (weight+k*k*surface)/launch
+    Tank { depth,gravity:weight/w2,capillary:surface/w2,launch,omega:std.f64.sqrt(w2) }
+}
+
+priv struct Basis {
+    n: u64
+    fluid: Tank
+    cosine: [[f64;32];32] = [[0.0;32];32]
+    sine: [[f64;32];32] = [[0.0;32];32]
+}
+
+priv struct SurfaceState {
+    eta: [f64;32] = [0.0;32]
+    psi: [f64;32] = [0.0;32]
+}
+
+priv fn basis_for(n: u64,fluid: Tank) -> Basis {
+    assert n >= 4 && n <= 32
+    let basis = Basis { n,fluid }
+    for j in 0..n {
+        let angle = (j.to_f64()+0.5)*std.f64.PI/n.to_f64()
+        for m in 0..n {
+            let (si,co) = std.f64.sin_cos(angle*m.to_f64())
+            basis.cosine[j][m] = co
+            basis.sine[j][m] = si
+        }
+    }
+    basis
+}
+
+// Recover the potential from its trace at the current surface. Use partial
+// pivoting and scale mode k by 2 exp(-kD) to remove the growth with depth.
+// This is the cosine version of the expansion in Wilkening & Vasan (2.5).
+// An ill-conditioned expansion on a steep wave can still give a poor
+// normal derivative. Restrict the range and check convergence separately.
+priv fn trace_modes(b: Basis,q: SurfaceState) -> [f64;32] {
+    let n = b.n
+    let a = [[0.0f64;32];32]
+    let rhs = q.psi
+    for j in 0..n {
+        let plus = std.f64.exp(std.f64.PI*q.eta[j])
+        let minus = std.f64.exp(-std.f64.PI*(2.0*b.fluid.depth+q.eta[j]))
+        let p = 1.0f64
+        let r = 1.0f64
+        for m in 0..n {
+            a[j][m] = b.cosine[j][m]*(p+r)
+            p *= plus
+            r *= minus
+        }
+    }
+    for i in 0..n {
+        let pivot = i
+        for j in i+1..n {
+            if std.f64.abs(a[j][i]) > std.f64.abs(a[pivot][i]) { pivot = j }
+        }
+        if pivot != i {
+            let row = a[i]
+            a[i] = a[pivot]
+            a[pivot] = row
+            let v = rhs[i]
+            rhs[i] = rhs[pivot]
+            rhs[pivot] = v
+        }
+        assert std.f64.abs(a[i][i]) > 1.0e-12
+        for j in i+1..n {
+            let v = a[j][i]/a[i][i]
+            for m in i+1..n { a[j][m] -= v*a[i][m] }
+            rhs[j] -= v*rhs[i]
+        }
+    }
+    for j in 0..n {
+        let i = n-1-j
+        for m in i+1..n { rhs[i] -= a[i][m]*rhs[m] }
+        rhs[i] /= a[i][i]
+    }
+    rhs
+}
+
+// Orthogonal cosines at cell midpoints give the interface slopes. Evaluate
+// the two partial derivatives of the potential on the actual interface,
+// then use the kinematic boundary condition and Bernoulli's equation.
+priv fn surface_rate(b: Basis,q: SurfaceState) -> SurfaceState {
+    let modes = trace_modes(b,q)
+    let slope = [0.0f64;32]
+    for m in 1..b.n {
+        let sum = 0.0f64
+        for j in 0..b.n { sum += b.cosine[j][m]*q.eta[j] }
+        slope[m] = -2.0*std.f64.PI*m.to_f64()*sum/b.n.to_f64()
+    }
+    let rate = SurfaceState {}
+    for j in 0..b.n {
+        let plus = std.f64.exp(std.f64.PI*q.eta[j])
+        let minus = std.f64.exp(-std.f64.PI*(2.0*b.fluid.depth+q.eta[j]))
+        let p = 1.0f64
+        let r = 1.0f64
+        let dy = 0.0f64
+        let dyy = 0.0f64
+        let u = 0.0f64
+        let w = 0.0f64
+        for m in 1..b.n {
+            p *= plus
+            r *= minus
+            let scale = modes[m]*std.f64.PI*m.to_f64()
+            dy += b.sine[j][m]*slope[m]
+            dyy += std.f64.PI*m.to_f64()*b.cosine[j][m]*slope[m]
+            u -= b.sine[j][m]*scale*(p+r)
+            w += b.cosine[j][m]*scale*(p-r)
+        }
+        rate.eta[j] = w-u*dy
+        let factor = 1.0+dy*dy
+        let curvature = dyy/(factor*std.f64.sqrt(factor))
+        rate.psi[j] = b.fluid.capillary*curvature-b.fluid.gravity*q.eta[j]-0.5*(u*u+w*w)+w*rate.eta[j]
+    }
+    rate
+}
+
+priv fn shifted(q: SurfaceState,d: SurfaceState,dt: f64,n: u64) -> SurfaceState {
+    let next = SurfaceState {}
+    for j in 0..n {
+        next.eta[j] = q.eta[j]+dt*d.eta[j]
+        next.psi[j] = q.psi[j]+dt*d.psi[j]
+    }
+    next
+}
+
+priv fn surface_step(b: Basis,q: SurfaceState,dt: f64) -> SurfaceState {
+    let a = surface_rate(b,q)
+    let mid = surface_rate(b,shifted(q,a,0.5*dt,b.n))
+    let late = surface_rate(b,shifted(q,mid,0.5*dt,b.n))
+    let last = surface_rate(b,shifted(q,late,dt,b.n))
+    let next = SurfaceState {}
+    for j in 0..b.n {
+        next.eta[j] = q.eta[j]+dt/6.0*(a.eta[j]+2.0*(mid.eta[j]+late.eta[j])+last.eta[j])
+        next.psi[j] = q.psi[j]+dt/6.0*(a.psi[j]+2.0*(mid.psi[j]+late.psi[j])+last.psi[j])
+    }
+    next
+}
+
+// Initially horizontal surface, maximum velocity with signed amplitude.
+priv fn start(b: Basis,a: f64) -> SurfaceState {
+    let q = SurfaceState {}
+    for j in 0..b.n { q.psi[j] = b.fluid.launch*a*b.cosine[j][1] }
+    q
+}
+
+// Two first cosine moments, relative change of energy and absolute mean level.
+// Rationalizing the arc-length difference avoids cancellation near a flat surface.
+priv fn readout(b: Basis,q: SurfaceState,a: f64) -> [f64;4] {
+    let rate = surface_rate(b,q)
+    let slopes = [0.0f64;32]
+    let count = b.n.to_f64()
+    for m in 1..b.n {
+        let scale = 0.0f64
+        for j in 0..b.n { scale += b.cosine[j][m]*q.eta[j] }
+        scale *= -2.0*std.f64.PI*m.to_f64()/count
+        for j in 0..b.n { slopes[j] += b.sine[j][m]*scale }
+    }
+    let level = 0.0f64
+    let energy = 0.0f64
+    let h = 0.0f64
+    let v = 0.0f64
+    for j in 0..b.n {
+        level += q.eta[j]
+        h += b.cosine[j][1]*q.eta[j]
+        v += b.cosine[j][1]*rate.eta[j]
+        let slope2 = slopes[j]*slopes[j]
+        let area = slope2/(1.0+std.f64.sqrt(1.0+slope2))
+        energy += 0.5*(b.fluid.gravity*q.eta[j]*q.eta[j]+q.psi[j]*rate.eta[j])+b.fluid.capillary*area
+    }
+    let initial = 0.25*b.fluid.launch*a*a
+    let result = [2.0*h/(count*a),2.0*v/(count*a),std.f64.abs(energy/(count*initial)-1.0),std.f64.abs(level/count)]
+    for x in result { assert std.f64.is_finite(x) }
+    result
+}
+
+priv struct Trace {
+    height: [f64;64] = [0.0;64]
+    velocity: [f64;64] = [0.0;64]
+    energy: f64 = 0.0
+    mean: f64 = 0.0
+}
+
+priv const AMP: f64 = 0.005
+
+priv fn run(fluid: Tank,nodes: u64,steps: u64,end: f64,a: f64) -> Trace {
+    assert steps > 0 && steps%64 == 0 && a != 0.0 && std.f64.abs(end-2.0*std.f64.PI) < 1.0e-6
+    let b = basis_for(nodes,fluid)
+    let q = start(b,a)
+    let dt = end/steps.to_f64()
+    let curve = Trace {}
+    for j in 0..64u64 {
+        for i in 0..(steps/64) { q = surface_step(b,q,dt) }
+        let sample = readout(b,q,std.f64.abs(a))
+        curve.height[j] = sample[0]
+        curve.velocity[j] = sample[1]
+        curve.energy = std.num.max(curve.energy,sample[2])
+        curve.mean = std.num.max(curve.mean,sample[3])
+    }
+    curve
+}
+
+priv fn gap(a: Trace,b: Trace,sign: f64) -> [f64;2] {
+    let h = 0.0f64
+    let v = 0.0f64
+    for i in 0..64u64 {
+        h = std.num.max(h,std.f64.abs(a.height[i]-sign*b.height[i]))
+        v = std.num.max(v,std.f64.abs(a.velocity[i]-sign*b.velocity[i]))
+    }
+    [h,v]
+}

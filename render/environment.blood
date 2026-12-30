@@ -438,6 +438,11 @@ pub fn Environment.look_with<T: Texture>(env: Environment,r: Ray,primary: bool,s
 // Transport needs both the smooth shading normal and the geometric face.
 // Keep the public Background lightweight for callers using colour alone.
 priv fn background_hit<T: Texture>(env: Environment,r: Ray,primary: bool,shader: T) -> (Background,V3) {
+    let (id,t) = nearest_box(env,r)
+    shade_background(env,r,primary,shader,id,t)
+}
+
+priv fn nearest_box(env: Environment,r: Ray) -> (u64,f32) {
     let t = env.far_clip
     let id: u64 = 0
     if !env.bvh.is_empty() {
@@ -455,7 +460,7 @@ priv fn background_hit<T: Texture>(env: Environment,r: Ray,primary: bool,shader:
             }
         }
     }
-    shade_background(env,r,primary,shader,id,t)
+    (id,t)
 }
 
 // The packet camera already knows the closest box. Share shading and

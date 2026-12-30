@@ -1,0 +1,11 @@
+--- a/fluid/capillary.blood
++++ b/fluid/capillary.blood
+@@ -454,7 +454,7 @@
+         resolve_heights(mut s.surface_pressure,mut s.pcg.map,s.solid,s.occupied,g,mut s.stencil,
+                         s.config.transfer.is_affine(),carry)
+     }
+-    if scale <= 0.0 || s.surface_pressure.rows.is_empty() { return }
++    if s.config.ghost_surface || scale <= 0.0 || s.surface_pressure.rows.is_empty() { return }
+     // The projector clears its map after each solve. Return it in
+     // the same state before assigning pressure equation numbers.
+     if s.pcg.map.len() != g.size { s.pcg.map = Vec.filled<u32>(g.size,0) }

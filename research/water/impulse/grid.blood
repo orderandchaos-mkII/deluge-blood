@@ -1,0 +1,46 @@
+// Inserted into a disposable v1.2.3 copy. Only the flat control supplies
+// a jump. The displaced trials call the unmodified public Solver.step.
+namespace deluge
+
+// Give a flat, motionless water column a specified boundary value. The
+// zero-force pass assembles the actual surface rows and their coefficients.
+pub fn Solver.prescribe_jump_trial(mut s: Solver,dt: f32,xi: f64,value: f64) {
+    assert s.speed() == 0.0 && s.tick == 0 && s.config.gravity == 0.0 && s.config.surface_tension == 0.0
+    solve_grid(mut s,dt)
+    let g = s.grid
+    for row in mut s.surface_pressure.rows {
+        let i = row.cell.to_u64()
+        let y = ((i/g.nx)%g.ny).to_f64()-1.5
+        assert row.jump == 0.0 && !row.relative && s.pressure[i] == 0.0
+        row.jump = (value*std.f64.cos(xi*y)).to_f32()
+        s.stencil[2*row.slot.to_u64()] = row.total*row.jump
+    }
+    let cells = s.active[..s.wet]
+    s.stats = s.pcg.solve_mg(mut s.mg,g,s.solid,s.occupied,mut s.pressure,s.stencil,cells,
+                            s.config.max_iterations,s.config.relative_tolerance,s.config.absolute_tolerance)
+    project(mut s.velocity,s.pressure,cells,s.solid,g.nx,g.slab)
+    finish_grid(mut s,dt)
+}
+
+// Project the jump in solver units and the actual face velocity. Negative
+// face velocity at the positive crest is a restoring acceleration.
+pub fn Solver.read_mode(s: Solver,xi: f64) -> [f64;3] {
+    let g = s.grid
+    let rows = s.surface_pressure.rows.len()
+    let depth = (g.ny-4)/2
+    assert rows == (g.ny-4)*(g.nx-4) && s.wet == depth*rows
+    let jump = 0.0f64
+    let face = 0.0f64
+    let shortest = 1.0f64
+    for row in s.surface_pressure.rows {
+        let i = row.cell.to_u64()
+        let y = ((i/g.nx)%g.ny).to_f64()-1.5
+        assert i/g.slab == depth+1 && !row.relative && row.w[2] > 0.0
+        let c = std.f64.cos(xi*y)
+        jump += c*row.jump.to_f64()
+        face -= c*s.velocity[3*(i+g.slab)+2].to_f64()
+        shortest = std.num.min(shortest,1.0/row.w[2].to_f64())
+    }
+    let scale = 2.0/rows.to_f64()
+    [scale*jump,scale*face,shortest]
+}

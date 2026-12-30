@@ -1,0 +1,206 @@
+--- prior/vortex/main.blood
++++ clients/vortex/main.blood
+@@ -1,32 +1,6 @@
+ namespace vortex
+ 
+-priv fn schedule(mode: str) -> deluge.Schedule fails { std.Malformed } {
+-    if mode == "release" { return .Release }
+-    if mode == "first" { return .MoveFirst }
+-    if mode == "extrapolate" { return .Extrapolate }
+-    if mode == "history" || mode == "quadratic" || mode == "tent" { return .History }
+-    if mode == "velocity" { return .HistoryV }
+-    fail std.Malformed { at:2 }
+-}
+-
+-priv fn domain_policy(name: str) -> deluge.DomainProbe fails { std.Malformed } {
+-    if name == "volume" { return .Volume }
+-    if name == "full" { return .Full }
+-    if name == "known" { return .Known }
+-    if name == "prior" { return .Prior }
+-    if name == "core" { return .Core }
+-    if name == "patched" { return .Patched }
+-    if name == "filled" { return .Filled }
+-    if name == "advected" { return .Advected }
+-    if name == "repair" { return .Repair }
+-    if name == "exact" { return .Exact }
+-    if name == "memory" { return .Memory }
+-    if name == "laplace" { return .Laplace }
+-    if name == "weak" { return .Weak }
+-    fail std.Malformed { at:3 }
+-}
+-
+-pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
++pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, deluge.Error } {
+     let args = std.os.args()
+     if args.len() != 6 { fail std.Malformed { at:args.len() } }
+     let n = std.num.parse_u64(args[0])?
+@@ -35,8 +9,7 @@
+     let policy = args[3]
+     let test_flow = args[4]
+     let div = std.num.parse_u64(args[5])?
+-    let order = schedule(mode)?
+-    let probe = domain_policy(policy)?
++    assert mode == "history" && policy == "laplace"
+     if n < 16 || n > 128 || n%8 != 0 { fail std.Malformed { at:0 } }
+     if div != 4 && div != 8 && div != 16 { fail std.Malformed { at:5 } }
+     let a = Flow {}
+@@ -45,28 +18,25 @@
+     else if test_flow == "decay" { a.nu = 0.00390625 }
+     else if test_flow != "unit" { fail std.Malformed { at:4 } }
+     let g = deluge.Grid.new(0.25,1.0,1.0,1.0/n.to_f32())
+-    let opt = deluge.Options { probe,gravity:0.0,advection:.Midpoint,transfer:.Apic,
+-        viscosity:a.nu.to_f32(),ghost_surface:true,preconditioner:.Multigrid,
+-        relative_tolerance:1.0e-5,absolute_tolerance:1.0e-9,max_iterations:160 }
+-    if mode == "quadratic" { opt.kernel = .Quadratic }
+-    if mode == "tent" { opt.kernel = .Tent }
++    let opt = deluge.EnclosedOptions { seeding:.Lattice,viscosity:a.nu.to_f32() }
+     if seed != 0 { opt.seeding = .Stratified { seed,jitter:0.72 } }
+     let cells = n*n*n/4
+-    let s = deluge.Solver.new(g,8*cells,opt)
+-    s.seed { _,y,z =>
++    let flow = deluge.EnclosedFlow.new(g,opt) { _,y,z =>
+         let q = field(a,y.to_f64(),z.to_f64(),1.0)
+-        .Some([0.0f32,q[0].to_f32(),q[1].to_f32()])
+-    }
+-    assert s.particles.len() == 8*cells
++        [0.0f32,q[0].to_f32(),q[1].to_f32()]
++    }?
++    let init = flow.state()
++    assert init.particles.len() == 8*cells
+     let label = Vec.with_capacity<f64>(8*cells)
+     for i in 0..8*cells {
+-        let p = s.particles.at(i)
++        let p = init.particles.at(i)
+         label.push(field(a,p.y.to_f64(),p.z.to_f64(),1.0)[2])
+     }
+-    let trial = deluge.VortexTrial.new()
++    let past = Vec.filled<f32>(24*cells,0.0)
++    let movement = 0.0f32
+     let before = Vec.with_capacity<f32>(24*cells)
+-    s.positions(mut before)
+-    let initial = measure(s,a,label,before)
++    init.positions(mut before)
++    let initial = measure(init,a,label,before)
+     assert initial.error < 0.0000001 && initial.stream == 0.0
+     let target = 0.125*(a.p*a.p+a.q*a.q)/std.f64.pow(std.num.max(a.p,a.q),2.0)
+     assert std.f64.abs(initial.energy-target) < 0.003
+@@ -76,23 +46,25 @@
+     let peak = 0.0f32
+     for j in 1..5u64 {
+         let tick = j*div*n/2
+-        while s.tick < tick {
+-            if s.tick+1 == tick { s.positions(mut before) }
+-            trial.advance(mut s,dt,order)
+-            assert s.wet <= cells && s.particles.len() == 8*cells
+-            if policy == "full" || policy == "known" || policy == "exact" { assert s.wet == cells }
+-            missing = std.num.max(missing,cells-s.wet)
+-            assert std.f32.is_finite(s.stats.final_rms)
+-            residual = std.num.max(residual,s.stats.final_rms)
+-            let speed = s.speed()
++        while flow.state().tick < tick {
++            if flow.state().tick+1 == tick { flow.state().positions(mut before) }
++            movement = std.num.max(movement,drift_cfl(flow.state(),dt,mut past))
++            flow.step(dt)?
++            let after = flow.state()
++            assert after.wet == cells && after.particles.len() == 8*cells
++            missing = std.num.max(missing,cells-after.wet)
++            assert std.f32.is_finite(after.stats.final_rms)
++            residual = std.num.max(residual,after.stats.final_rms)
++            let speed = after.speed()
+             assert std.f32.is_finite(speed)
+             peak = std.num.max(peak,speed)
+         }
++        let s = flow.state()
+         assert std.f64.abs(s.time-0.5*j.to_f64()) < 0.000001
+         let m = measure(s,a,label,before)
+         let energy = m.energy/initial.energy
+         let expected = decay(a,s.time)*decay(a,s.time)
+-        let cfl = std.num.max(peak*dt/g.h,trial.peak_move)
++        let cfl = std.num.max(peak*dt/g.h,movement)
+         std.sys.Stdio.write_out("$n\t$seed\t$mode\t$policy\t$test_flow\t$div\t$j\t${s.tick}\t${s.time}\t${s.particles.len()}\t$missing\t${m.error}\t${m.grid}\t${m.previous}\t${m.maximum}\t${m.cross}\t${m.stream}\t$energy\t$expected\t${m.divergence}\t$residual\t$peak\t$cfl\n")?
+     }
+ }
+--- prior/cube/main.blood
++++ clients/cube/main.blood
+@@ -45,7 +45,7 @@
+     out
+ }
+ 
+-pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow } {
++pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed,std.Overflow,deluge.Error } {
+     let args = std.os.args()
+     if args.len() != 4 { fail std.Malformed { at:args.len() } }
+     let n = std.num.parse_u64(args[0])?
+@@ -53,47 +53,43 @@
+     let mode = args[2]
+     let folder = args[3]
+     if n != 16 && n != 24 && n != 32 && n != 48 { fail std.Malformed { at:0 } }
+-    if mode != "release" && mode != "history" { fail std.Malformed { at:2 } }
+-    let history = mode == "history"
+-    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
++    assert mode == "history"
+     let g = deluge.Grid.new(1.0,1.0,1.0,1.0/n.to_f32())
+     assert g.nx == n+4 && g.ny == n+4 && g.nz == n+4
+-    let opt = deluge.Options { gravity:0.0,advection:.Midpoint,transfer:.Apic,ghost_surface:true,
+-        preconditioner:.Multigrid,relative_tolerance:1.0e-5,absolute_tolerance:1.0e-9,max_iterations:160 }
+-    if history { opt.probe = .Laplace }
++    let opt = deluge.EnclosedOptions { seeding:.Lattice }
+     if seed != 0 { opt.seeding = .Stratified { seed,jitter:0.72 } }
+     let cells = n*n*n
+-    let s = deluge.Solver.new(g,8*cells,opt)
+-    s.seed { x,y,z =>
++    let flow = deluge.EnclosedFlow.new(g,opt) { x,y,z =>
+         let (sx,cx) = std.f64.sin_cos(std.f64.PI*(x.to_f64()+0.5))
+         let (sy,cy) = std.f64.sin_cos(std.f64.PI*y.to_f64())
+         let c = std.f64.cos(std.f64.PI*z.to_f64())
+-        .Some([(sx*cy*c).to_f32(),(-cx*sy*c).to_f32(),0.0f32])
+-    }
+-    assert s.particles.len() == 8*cells
+-    let trial = deluge.VortexTrial.new()
++        [(sx*cy*c).to_f32(),(-cx*sy*c).to_f32(),0.0f32]
++    }?
++    assert flow.state().particles.len() == 8*cells
++    let past = Vec.filled<f32>(24*cells,0.0)
+     let dt = g.h/4.0
+     let missing = 0u64
+     let residual = 0.0f32
+     let cfl = 0.0f32
+     for m in [1u64,2] {
+-        for extra in 0..2u64 {
+-            if history && extra == 1 { continue }
+-            let tick = m*n/2+extra
+-            while s.tick < tick {
+-                trial.advance(mut s,dt,order)
+-                assert s.wet <= cells && s.particles.len() == 8*cells
+-                let speed = s.speed()
+-                assert std.f32.is_finite(s.stats.final_rms) && std.f32.is_finite(speed)
+-                missing = std.num.max(missing,cells-s.wet)
+-                residual = std.num.max(residual,s.stats.final_rms)
+-                cfl = std.num.max(cfl,std.num.max(speed*dt/g.h,trial.peak_move))
+-            }
+-            assert s.tick == tick && std.f64.abs(s.time-extra.to_f64()*dt.to_f64()-0.125*m.to_f64()) < 1.0e-7
+-            let raw = std.sys.Fs.read("$folder/$n-$m.bin")?
+-            let v = score(s,raw,n,m)
+-            let count = 3*(n-1)*n*n
+-            std.sys.Stdio.write_out("$n\t$seed\t$mode\t$m\t$extra\t$tick\t${s.time}\t${s.particles.len()}\t$count\t$missing\t${v[0]}\t${v[1]}\t${v[2]}\t${v[3]}\t${v[4]}\t$residual\t$cfl\n")?
++        let extra = 0u64
++        let tick = m*n/2
++        while flow.state().tick < tick {
++            cfl = std.num.max(cfl,drift_cfl(flow.state(),dt,mut past))
++            flow.step(dt)?
++            let after = flow.state()
++            assert after.wet == cells && after.particles.len() == 8*cells
++            let speed = after.speed()
++            assert std.f32.is_finite(after.stats.final_rms) && std.f32.is_finite(speed)
++            missing = std.num.max(missing,cells-after.wet)
++            residual = std.num.max(residual,after.stats.final_rms)
++            cfl = std.num.max(cfl,speed*dt/g.h)
+         }
++        let s = flow.state()
++        assert s.tick == tick && std.f64.abs(s.time-extra.to_f64()*dt.to_f64()-0.125*m.to_f64()) < 1.0e-7
++        let raw = std.sys.Fs.read("$folder/$n-$m.bin")?
++        let v = score(s,raw,n,m)
++        let count = 3*(n-1)*n*n
++        std.sys.Stdio.write_out("$n\t$seed\t$mode\t$m\t$extra\t$tick\t${s.time}\t${s.particles.len()}\t$count\t$missing\t${v[0]}\t${v[1]}\t${v[2]}\t${v[3]}\t${v[4]}\t$residual\t$cfl\n")?
+     }
+ }

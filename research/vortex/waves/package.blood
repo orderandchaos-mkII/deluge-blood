@@ -1,0 +1,5 @@
+Package {
+    name: "challenge"
+    entry: "challenge.main"
+    deps: [ Dep { name: "deluge", caps: [.Scheduler] } ]
+}

@@ -1,0 +1,65 @@
+namespace optics
+
+priv fn equal_vec(a: V3,b: V3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+test "lazy visibility clips liquid to the same segment as eager shading" {
+    let view = View { volume:unit_sphere(),liquid:Liquid.water(),scene:packet_scene() }
+    let epsilon = 0.0017*view.volume.field.dx
+    let wall = block(deluge.bounds(0.0,1.7,0.0,4.0,0.1,4.0),ONE)
+    wall.pattern = 1
+    for phase in 0..5u64 {
+        if phase == 1 { view.scene.objects.push(wall) }
+        if phase == 2 {
+            let right = v3(1.0,0.0,0.0)
+            let up = v3(0.0,0.0,1.0)
+            // The front card cuts the sphere just inside a boundary cell.
+            view.scene.cards.push(card(v3(0.0,1.1,0.0),right,up,v3(0.2,0.2,0.7),0.6))
+            view.scene.cards.push(card(v3(0.2,-0.985,0.0),right,up,v3(0.1,0.9,0.3),0.5))
+            view.scene.direct_cards = true
+        }
+        if phase == 3 { view.scene.build_bvh() }
+        if phase == 4 { view.scene.objects[0].transmission = 1.0 }
+        for primary in [true,false] {
+            for i in 0..287u64 {
+                let r = view.scene.projection.lens.pinhole((i%19).to_f32()+1.5,(i/19).to_f32()+0.5)
+                let (bg,face) = background_hit(view.scene,r,primary,Ramp {})
+                let limit = if i%3 == 0 { 2.1f32 } else { view.scene.far_clip }
+                let end = std.num.min(bg.t,limit)
+                let full = view.volume.intersect(r,epsilon,end)
+                let dist = crossing_distance(view.volume,r,epsilon,end)
+                let (other,g,hit) = trace_segment(view,r,primary,Ramp {},epsilon,limit)
+                assert other.t == bg.t
+                if full is .Some(a) {
+                    assert dist is .Some(t) && t == a.t
+                    assert hit is .Some(b) && a.t == b.t && a.entering == b.entering &&
+                           equal_vec(a.normal,b.normal) && equal_vec(a.geometric,b.geometric)
+                } else {
+                    assert dist.is_none() && hit.is_none()
+                    assert other.id == bg.id && equal_vec(g,face) && equal_vec(other.normal,bg.normal)
+                    assert equal_vec(other.color,bg.color) && equal_vec(other.albedo,bg.albedo)
+                    assert other.transmission == bg.transmission && other.reflectivity == bg.reflectivity
+                }
+            }
+        }
+    }
+}
+
+test "distance-only rays agree through grazes, reversed intervals and starting inside" {
+    let sphere = unit_sphere()
+    let state = 5329u64
+    for i in 0..4000u64 {
+        let origin = v3(random(mut state)-0.5,random(mut state)-0.5,random(mut state)-0.5).scale(3.0)
+        let dir = if i%4 == 0 { v3(-1.0,0.0,0.0) } else {
+            v3(random(mut state)-0.5,random(mut state)-0.5,random(mut state)-0.5).unit()
+        }
+        let r = ray(origin,dir)
+        let near = random(mut state)*0.8
+        let far = random(mut state)*3.6
+        let dist = crossing_distance(sphere,r,near,far)
+        if sphere.intersect(r,near,far) is .Some(a) {
+            assert dist is .Some(t) && t == a.t
+        } else { assert dist.is_none() }
+    }
+}

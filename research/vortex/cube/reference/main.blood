@@ -1,0 +1,38 @@
+namespace series
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 1 { fail std.Malformed { at:0 } }
+    let folder = args[0]
+    let s = series(40)
+    series_checks(s)
+    std.sys.Stdio.write_out("n\teighths\tlow\tmiddle\thigh\tall_lo_mid\tall_mid_hi\tz_lo_mid\tz_mid_hi\tenergy\tcurl_squared\tdirect_max\tparity_max\tsolenoidal_max\tall_12_18\tall_18_24\tz_12_18\tz_18_24\n")?
+    for m in [1u64,2] {
+        let tau = std.f64.PI*m.to_f64()/8.0
+        let (e,w) = invariants(s,tau,40)
+        for n in [16u64,24,32,48] {
+            let first = evaluate(s,n,tau,12)
+            let second = evaluate(s,n,tau,18)
+            let low = evaluate(s,n,tau,24)
+            let mid = evaluate(s,n,tau,32)
+            let high = evaluate(s,n,tau,40)
+            let (early,early_z) = difference(first,second)
+            let (check,check_z) = difference(second,low)
+            let (a,b) = difference(low,mid)
+            let (c,d) = difference(mid,high)
+            let direct_error = check_direct(s,high,n,tau,40)
+            std.sys.Stdio.write_out("$n\t$m\t24\t32\t40\t$a\t$c\t$b\t$d\t$e\t$w\t$direct_error\t${s.parity_error}\t${s.divergence_error}\t$early\t$check\t$early_z\t$check_z\n")?
+            assert std.f64.abs(e-0.125) < 1.0e-11 && direct_error < 1.0e-12
+            assert c < 1.0e-7 && d < 1.0e-7
+            if m == 2 { assert c < a && d < b }
+            let bytes = Vec.with_capacity<u8>(16+8*high.len())
+            bytes.push_u64_le(n)
+            bytes.push_u64_le(m)
+            for v in high {
+                assert std.f64.is_finite(v)
+                bytes.push_u64_le(std.f64.to_bits(v))
+            }
+            std.sys.Fs.write_atomic("$folder/$n-$m.bin",bytes)?
+        }
+    }
+}

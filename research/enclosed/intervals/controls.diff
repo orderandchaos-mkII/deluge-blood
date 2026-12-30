@@ -1,0 +1,18 @@
+--- a/probe.blood.in
++++ b/probe.blood.in
+@@ -98,10 +98,13 @@
+     let init = markers(flow.state(),1.0)
+     let start = 0.5*init.measured/count.to_f64()
+     assert init.vector < 1.0e-14*init.exact && std.f64.abs(start-0.25) < 0.005
+-    let name = ["fixed","block_sl","block_ls","alt_sl","alt_ls"][mode]
++    let name = ["fixed","reset8","no_shift8","reset1","no_shift1"][mode]
+     let resets = 0u64
+     for k in 0..8*n {
+-        let dt = interval(mode,k,h/4.0)
++        let dt = interval(0,k,h/4.0)
++        if k > 0 && mode != 0 && (mode >= 3 || k%8 == 0) {
++            flow.probe_startup(mode%2 == 1)
++        }
+         let first = flow.last_step() != dt
+         if first { resets += 1 }
+         flow.step(dt)?

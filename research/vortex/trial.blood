@@ -1,0 +1,110 @@
+// This file belongs only to the isolated copy of the released library.
+namespace deluge
+
+@derive(Copy)
+pub enum Schedule { Release, MoveFirst, Extrapolate, History, HistoryV }
+
+pub struct VortexTrial {
+    priv last: Vec<f32> = []
+    priv step_size: f32 = 0.0
+    pub peak_move: f32 = 0.0
+}
+
+pub fn VortexTrial.new() -> VortexTrial { VortexTrial {} }
+
+// Move using the particle velocity (or its extrapolation) at the start
+// of the step. The previous pressure solve deposited its indicator at
+// precisely these positions. Use its correction for this move.
+@overflow(wrap)
+priv fn drift_trial(mut t: VortexTrial,mut p: Particle.SoA,mut c: [f32],solid: [u8],defect: [f32],
+                    g: Grid,dt: f32,boot: bool,order: Schedule) {
+    let n = p.len()
+    let nx = g.nx
+    let inv = 1.0/g.h
+    let half = 0.5*nx.to_f32()
+    let limit = 0.97/(dt*inv)
+    let extrapolate = !boot && !(order is .MoveFirst)
+    let bdf = !boot && (order is .History || order is .HistoryV)
+    if boot { t.last = Vec.filled<f32>(12*n,0.0) }
+    assert t.last.len() == n*12 && c.len() == n*9
+    for i in 0..n {
+        let r = 12*i
+        let x = p.x[i]*inv+half
+        let y = p.y[i]*inv+2.0
+        let z = p.z[i]*inv+2.0
+        let u = p.vx[i]
+        let v = p.vy[i]
+        let w = p.vz[i]
+        let du = if extrapolate { u-t.last[r] } else { 0.0f32 }
+        let dv = if extrapolate { v-t.last[r+1] } else { 0.0f32 }
+        let dw = if extrapolate { w-t.last[r+2] } else { 0.0f32 }
+        t.last[r] = u
+        t.last[r+1] = v
+        t.last[r+2] = w
+        if bdf {
+            p.vx[i] = u+du/3.0
+            p.vy[i] = v+dv/3.0
+            p.vz[i] = w+dw/3.0
+        }
+        if order is .History {
+            for j in 0..9u64 {
+                let k = i*9+j
+                let q = r+3+j
+                let a = c[k]
+                if !boot { c[k] = a+(a-t.last[q])/3.0 }
+                t.last[q] = a
+            }
+        }
+        u += 0.5*du
+        v += 0.5*dv
+        w += 0.5*dw
+        let speed = std.num.max(std.f32.abs(u),std.num.max(std.f32.abs(v),std.f32.abs(w)))
+        t.peak_move = std.num.max(t.peak_move,speed*dt*inv)
+        step_particle_soa(mut p.x,mut p.y,mut p.z,mut p.vx,mut p.vy,mut p.vz,i,solid,defect,
+                          nx,g.slab,half,inv,dt,limit,0.165/inv,0.0,[0.0f32;3],x,y,z,u,v,w)
+    }
+}
+
+// Grid velocity and particle velocity refer to the same spatial state.
+// Retain the released first sample at the original marker, without
+// advancing the position a second time.
+@overflow(wrap)
+priv fn collect_trial(mut pts: Particle.SoA,grid: Grid,v: [f32],dt: f32) {
+    let inv = 1.0/grid.h
+    let half = grid.nx.to_f32()*0.5
+    let row = 3*grid.nx
+    let slab = 3*grid.slab
+    let limit = 0.97/(dt*inv)
+    for i in 0..pts.len() {
+        let x = pts.x[i]*inv+half
+        let y = pts.y[i]*inv+2.0
+        let z = pts.z[i]*inv+2.0
+        pts.vx[i] = cap(sample_field(v,0,row,slab,x,y-0.5,z-0.5),-limit,limit)
+        pts.vy[i] = cap(sample_field(v,1,row,slab,x-0.5,y,z-0.5),-limit,limit)
+        pts.vz[i] = cap(sample_field(v,2,row,slab,x-0.5,y-0.5,z),-limit,limit)
+    }
+}
+
+// Fixed step, constant-mass single liquid in a stationary box. No
+// injection, reordering or deletion. This is not an alternate public API.
+pub fn VortexTrial.advance(mut t: VortexTrial,mut s: Solver,dt: f32,order: Schedule) {
+    if order is .Release { s.step(dt); return }
+    let boot = s.tick == 0
+    if boot { t.step_size = dt }
+    assert t.step_size == dt && s.config.transfer.is_affine() && !s.is_multiphase()
+    let bdf = !boot && (order is .History || order is .HistoryV)
+    let effective = if bdf { dt*(2.0/3.0) } else { dt }
+    let end = s.time+dt.to_f64()
+    align_affine(mut s)
+    if order is .MoveFirst && !boot {
+        soa_gather(mut s.particles,s.velocity,s.original,s.solid,s.surface_pressure.defect,s.air_faces,s.grid,s.config,dt)
+    } else {
+        drift_trial(mut t,mut s.particles,mut s.gradients.slice_mut(0,9*s.particles.len()),s.solid,
+                    s.surface_pressure.defect,s.grid,dt,boot,order)
+    }
+    solve_grid(mut s,effective)
+    s.time = end
+    if !(s.config.kernel is .Linear) { spline_gather(mut s,dt); return }
+    affine_gradients(s.particles,s.velocity,s.air_faces,mut s.gradients,s.grid)
+    collect_trial(mut s.particles,s.grid,s.velocity,dt)
+}

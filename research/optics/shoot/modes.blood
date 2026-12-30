@@ -1,0 +1,10 @@
+namespace shoot
+
+priv fn setup(quality: optics.Quality,width: u64,mode: str) -> optics.RenderSettings fails { std.Malformed } {
+    let h = 5*width/8
+    if mode == "fast" { return optics.RenderSettings.fast(width,h) }
+    if mode == "detail" { return optics.RenderSettings.detail(width,h) }
+    let p = optics.RenderSettings.new(quality,width,h)
+    tune(mut p,if mode == "fine" { "d-8" } else { mode })?
+    p
+}

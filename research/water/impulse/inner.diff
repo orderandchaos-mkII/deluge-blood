@@ -1,0 +1,10 @@
+--- a/fluid/curvature_scale.blood
++++ b/fluid/curvature_scale.blood
+@@ -105,6 +105,7 @@
+     measure_patches(mut surf,g)
+     let variance = INDICATOR_VARIANCE
+     for radius in [3u64,7] {
++        if radius >= 7 { return }
+         let factor = if radius == 3 { 32.0f32 } else { 128.0f32 }
+         let extent = if radius == 3 { 48.0f32 } else { 144.0f32 }
+         let active = false

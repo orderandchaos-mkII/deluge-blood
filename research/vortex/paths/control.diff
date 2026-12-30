@@ -1,0 +1,7 @@
+--- a/fluid/trial.blood
++++ b/fluid/trial.blood
+@@ -101,3 +101,4 @@
+     solve_grid(mut s,effective)
++    std.slice.fill(mut s.surface_pressure.defect,0.0)
+     s.time = end
+     if !(s.config.kernel is .Linear) { spline_gather(mut s,dt); return }

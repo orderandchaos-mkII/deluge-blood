@@ -1,0 +1,211 @@
+namespace impulse
+
+priv const HEADER: str = "n\tmode\tcells\tmap\tmarkers\tdt\texpected_grid\tinitial\tjump\tface\tgrid_per_jump\tgrid_gap\tmarker\tjump_even\tface_even\tmin_cut\tmax_iterations\tresidual\n"
+priv const SIGMA: f32 = 0.0000728
+
+priv fn th(x: f64) -> f64 {
+    let u = std.f64.exp(-2.0*x)
+    (1.0-u)/(1.0+u)
+}
+
+// Dimensionless vertical derivative h q_h at the upper boundary.
+priv fn symbol(xi: f64,m: u64) -> f64 {
+    let r = std.f64.sin(0.5*xi)
+    let alpha = 2.0*std.f64.ln(r+std.f64.sqrt(1.0+r*r))
+    2.0*th(0.5*alpha)*th(m.to_f64()*alpha)
+}
+
+// Independently eliminate the pressure rows, with a reflecting bottom
+// and a unit impulse at the average of the top wet and ghost pressures.
+priv fn eliminate(xi: f64,m: u64) -> f64 {
+    assert m >= 2
+    let eigen = 2.0-2.0*std.f64.cos(xi)
+    let pivot = 1.0+eigen
+    for j in 1..m {
+        let diagonal = if j+1 == m { 3.0f64 } else { 2.0f64 }
+        pivot = diagonal+eigen-1.0/pivot
+    }
+    let top = 2.0/pivot
+    2.0*(1.0-top)
+}
+
+@derive(Copy)
+priv struct Mode {
+    n: u64
+    h: f64
+    depth: f64
+    xi: f64
+    k: f64
+    amplitude: f64
+    ratio: f64
+    omega2: f64
+}
+
+priv fn mode(n: u64,order: u64,cells: f64) -> Mode {
+    let h = (0.01f32/n.to_f32()).to_f64()
+    let depth = 0.5*n.to_f64()*h
+    let xi = std.f64.PI*order.to_f64()/n.to_f64()
+    let k = xi/h
+    let derivative = symbol(xi,n/2)
+    assert std.f64.abs(derivative-eliminate(xi,n/2)) < 5.0e-14
+    let ratio = derivative/(xi*th(k*depth))
+    let omega2 = SIGMA.to_f64()*k*k*k*th(k*depth)
+    Mode { n,h,depth,xi,k,amplitude:cells*h,ratio,omega2 }
+}
+
+priv fn cloud(m: Mode) -> deluge.Solver {
+    let h = m.h.to_f32()
+    let extent = (m.n.to_f32()-0.25)*h
+    let g = deluge.Grid.new(((m.n/4).to_f32()-0.25)*h,extent,extent,h)
+    assert g.ny == m.n+4 && g.nx == m.n/4+4 && g.nz == g.ny
+    let opt = deluge.Options.water()
+    opt.seeding = .Lattice
+    opt.gravity = 0.0
+    opt.viscosity = 0.0
+    opt.relative_tolerance = 1.0e-7
+    opt.absolute_tolerance = 1.0e-11
+    opt.max_iterations = 160
+    assert opt.surface_tension == SIGMA && opt.preconditioner is .Multigrid
+    let s = deluge.Solver.new(g,m.n*m.n*m.n,opt)
+    s.seed { _,_,z => if z.to_f64() < m.depth { .Some([0.0,0.0,0.0]) } else { .None } }
+    assert s.particles.len() == m.n*m.n*m.n && s.speed() == 0.0
+    s
+}
+
+// Map the half-depth box to the displaced surface. The potential map
+// is area preserving to first order. The column map preserves area by
+// solving for the cumulative section, then stretching each column.
+priv fn moved(m: Mode,y: f64,z: f64,sign: f64,columns: bool) -> [f64;2] {
+    let a = sign*m.amplitude
+    if columns {
+        let pos = y
+        let fraction = a/m.depth
+        for _ in 0..4u64 {
+            let f = pos-y+fraction*std.f64.sin(m.k*pos)/m.k
+            pos -= f/(1.0+fraction*std.f64.cos(m.k*pos))
+        }
+        assert std.f64.abs(pos-y+fraction*std.f64.sin(m.k*pos)/m.k) < 1.0e-13*m.h
+        return [pos,z*(1.0+fraction*std.f64.cos(m.k*pos))]
+    }
+    let d = std.f64.exp(m.k*m.depth)
+    let u = std.f64.exp(m.k*z)
+    let factor = a/(d-1.0/d)
+    [y-factor*std.f64.sin(m.k*y)*(u+1.0/u),z+factor*std.f64.cos(m.k*y)*(u-1.0/u)]
+}
+
+@derive(Copy)
+priv struct Result {
+    initial: f64
+    jump: f64
+    face: f64
+    marker: f64
+    cut: f64
+    iterations: u64
+    residual: f64
+}
+
+priv fn measure(m: Mode,dt: f32,sign: f64,which: str) -> Result {
+    let s = cloud(m)
+    let count = s.particles.len()
+    let volume = s.volume()
+    let target = SIGMA.to_f64()*m.k*m.k*m.amplitude*dt.to_f64()/m.h
+    let reference = m.omega2*m.amplitude*dt.to_f64()
+    let prescribed = which == "prescribed"
+    let position = 0.0f64
+    let impulse = 0.0f64
+    let norm = 2.0*m.depth/(m.amplitude*count.to_f64())
+    if prescribed {
+        s.config.surface_tension = 0.0
+        s.prescribe_jump_trial(dt,m.xi,sign*target)
+    } else {
+        let sine = Vec.with_capacity<f64>(count)
+        for j in 0..count {
+            let p = s.particles.at(j)
+            let yz = moved(m,p.y.to_f64(),p.z.to_f64(),sign,which == "columns")
+            p.y = yz[0].to_f32()
+            p.z = yz[1].to_f32()
+            assert p.y > 0.0 && p.y.to_f64() < 2.0*m.depth && p.z > 0.0 && p.z.to_f64() < m.depth
+            s.particles.put(j,p)
+            let arg = m.k*p.y.to_f64()
+            position += std.f64.cos(arg)
+            sine.push(std.f64.sin(arg))
+        }
+        assert dt <= s.step_bound(0.0,0.75)
+        s.step(dt)
+        let p = s.particles.view_of()
+        for j in 0..count { impulse += sine[j]*p.vy[j].to_f64() }
+        impulse *= norm*m.k/(m.omega2*dt.to_f64())
+        position *= norm
+    }
+    assert s.particles.len() == count && s.volume() == volume && s.tick == 1
+    let grid = s.read_mode(m.xi)
+    let jump = grid[0]/target
+    let face = grid[1]/reference
+    assert std.f64.is_finite(jump) && std.f64.is_finite(face) && std.f64.is_finite(impulse)
+    assert std.f32.is_finite(s.stats.final_rms)
+    Result { initial:position,jump,face,marker:impulse,cut:grid[2],
+             iterations:s.stats.iterations,residual:s.stats.final_rms.to_f64() }
+}
+
+priv fn pair(m: Mode,order: u64,cells: f64,which: str,dt: f32)
+        needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let a = measure(m,dt,1.0,which)
+    let b = measure(m,dt,-1.0,which)
+    let jump = 0.5*(a.jump-b.jump)
+    let face = 0.5*(a.face-b.face)
+    let residual = std.num.max(a.residual,b.residual)
+    let iterations = std.num.max(a.iterations,b.iterations)
+    let cut = std.num.min(a.cut,b.cut)
+    let initial = 0.5*(a.initial-b.initial)
+    let marker = 0.5*(a.marker-b.marker)
+    let j0 = 0.5*(a.jump+b.jump)
+    let f0 = 0.5*(a.face+b.face)
+    let gain = face/jump
+    let gap = gain/m.ratio-1.0
+    let count = m.n*m.n*m.n
+    assert std.f64.is_finite(gap)
+    let start = "${m.n}\t$order\t$cells\t$which\t$count\t$dt\t${m.ratio}"
+    let data = if which == "prescribed" { "-\t$jump\t$face\t$gain\t$gap\t-" }
+        else { "$initial\t$jump\t$face\t$gain\t$gap\t$marker" }
+    std.sys.Stdio.write_out("$start\t$data\t$j0\t$f0\t$cut\t$iterations\t$residual\n")?
+}
+
+priv fn sweep(grids: [u64],orders: [u64],heights: [f64]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(HEADER)?
+    for n in grids {
+        let dt = 0.2*cloud(mode(n,1,0.03125)).step_bound(0.0,0.75)
+        for order in orders {
+            for cells in heights {
+                let m = mode(n,order,cells)
+                for which in ["prescribed","potential","columns"] { pair(m,order,cells,which,dt)? }
+            }
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio,std.sys.Env } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    if args.is_empty() {
+        sweep([16,24,32,40,48,64],[1,2],[0.03125,0.0625,0.125])?
+    } else if args.len() == 1 && args[0] == "modes" {
+        sweep([32,40,48,56,64],[3,5],[0.015625,0.03125])?
+    } else { fail std.Malformed { at:0 } }
+}
+
+test "impulse study checks the vertical derivative and exact column area" {
+    for n in [16u64,24,32,40,48,64] {
+        for j in [1u64,2,3] {
+            let m = mode(n,j,0.125)
+            assert m.ratio > 0.0 && m.ratio < 1.0
+            for sign in [-1.0f64,1.0] {
+                let p = moved(m,0.73*m.depth,m.depth,sign,true)
+                let target = m.depth+sign*m.amplitude*std.f64.cos(m.k*p[0])
+                assert std.f64.abs(p[1]-target) < 1.0e-15
+                let left = moved(m,0.0,0.0,sign,true)
+                let right = moved(m,2.0*m.depth,0.0,sign,true)
+                assert left[0] == 0.0 && left[1] == 0.0 && right[1] == 0.0
+                assert std.f64.abs(right[0]-2.0*m.depth) < 1.0e-15
+            }
+        }
+    }
+}

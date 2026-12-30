@@ -1,0 +1,208 @@
+namespace scores
+
+priv const METRICS: [str;10] = ["particle_l2","face_l2","max_error","energy_error","stream_rms",
+                                      "cross_rms","max_missing","div_rms","max_residual","peak_cfl"]
+
+priv fn metric(r: Row,k: u64) -> f64 {
+    if k == 3 { return std.f64.abs(r.values[17]-r.values[18]) }
+    r.values[[11u64,12,14,17,16,15,10,19,20,22][k]]
+}
+
+priv fn median(mut x: [f64]) -> f64 {
+    assert !x.is_empty()
+    for i in 1..x.len() {
+        let v = x[i]
+        let j = i
+        while j > 0 && x[j-1] > v {
+            x[j] = x[j-1]
+            j -= 1
+        }
+        x[j] = v
+    }
+    0.5*(x[(x.len()-1)/2]+x[x.len()/2])
+}
+
+@derive(Copy)
+priv struct Group {
+    jitter: bool
+    alternative: u64
+    flow: u64 = 4
+    n: u64 = 0
+    rate: u64 = 0
+}
+
+priv fn included(a: Row,g: Group) -> bool {
+    (a.seed != 0) == g.jitter && (g.flow == 4 || g.flow == a.flow) &&
+        (g.n == 0 || g.n == a.n) && (g.rate == 0 || g.rate == a.rate)
+}
+
+priv fn summary(mut report: str,rows: [Row],g: Group) -> bool {
+    let layout = if g.jitter { "jitter" } else { "lattice" }
+    let flow = if g.flow == 4 { "all" } else { FLOWS[g.flow] }
+    let arm = ARMS[g.alternative]
+    let pass = true
+    let select = Vec.new<u64>()
+    for i in 0..rows.len()/4 {
+        if included(rows[4*i],g) { select.push(4*i) }
+    }
+    let all = g.flow == 4 && g.rate == 0 && g.n == 0
+    if all { assert select.len() == (if g.jitter { 48u64 } else { 12u64 }) }
+    assert !select.is_empty()
+    for k in 0..METRICS.len() {
+        let base = Vec.new<f64>()
+        let alt = Vec.new<f64>()
+        let change = Vec.new<f64>()
+        let lower = 0u64
+        let higher = 0u64
+        let worst_base = 0.0f64
+        let worst_alt = 0.0f64
+        for i in select {
+            let a = metric(rows[i],k)
+            let b = metric(rows[i+g.alternative],k)
+            base.push(a)
+            alt.push(b)
+            if a > 0.0 { change.push(1.0-b/a) }
+            if a > b { lower += 1 }
+            if a < b { higher += 1 }
+            worst_base = std.num.max(worst_base,a)
+            worst_alt = std.num.max(worst_alt,b)
+        }
+        let left = median(mut base)
+        let right = median(mut alt)
+        let paired = if change.len() == select.len() { median(mut change) } else { 0.0f64 }
+        let delta = if change.len() == select.len() { "$paired" } else { "-" }
+        let ok = true
+        if k <= 1 {
+            let threshold = if k == 0 { 0.2f64 } else { 0.1f64 }
+            ok = change.len() == select.len() && right <= (1.0-threshold)*left && paired >= threshold
+        }
+        if k < 4 && worst_alt > 1.1*worst_base { ok = false }
+        if k == 9 && std.num.max(worst_base,worst_alt) > 0.93 { ok = false }
+        if !ok { pass = false }
+        let gated = all && g.alternative == 3 && (k < 4 || k == 9)
+        let decision = if gated { "$ok" } else { "-" }
+        let id = "$layout\t$arm\t$flow\t${g.n}\t${g.rate}\t${METRICS[k]}\t${select.len()}"
+        report.push("$id\t$lower\t$higher\t$left\t$right\t$delta\t$worst_base\t$worst_alt\t$decision\n")
+    }
+    pass
+}
+
+priv fn pairs(rows: [Row]) -> str {
+    let out = "n,seed,flow,divisor,layout,method,steps,time,markers"
+    for key in METRICS { out.push(",base_$key,trial_$key") }
+    out.push(",base_energy_ratio,trial_energy_ratio,exact_energy_ratio\n")
+    for j in 0..rows.len()/4 {
+        let a = rows[4*j]
+        let layout = if a.seed == 0 { "lattice" } else { "jitter" }
+        for variant in 1..4u64 {
+            let b = rows[4*j+variant]
+            assert a.n == b.n && a.seed == b.seed && a.rate == b.rate && a.flow == b.flow
+            for k in [7u64,8,9,18] { assert a.values[k] == b.values[k] }
+            out.push("${a.n},${a.seed},${FLOWS[a.flow]},${a.rate},$layout,${ARMS[variant]},${a.values[7]},${a.values[8]},${a.values[9]}")
+            for k in 0..METRICS.len() { out.push(",${metric(a,k)},${metric(b,k)}") }
+            out.push(",${a.values[17]},${b.values[17]},${a.values[18]}\n")
+        }
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    assert args.len() == 7
+    let cases = args[0]
+    let data = args[1]
+    let report = args[2]
+    let dev = std.text.lines(std.sys.Fs.read_text("$cases/development")?)
+    let keys = std.text.lines(std.sys.Fs.read_text("$cases/reserved")?)
+    let plan = expected()
+    assert plan.len() == 240 && dev.len() == 226 && keys.len() == plan.len()
+    for i in 0..plan.len() { assert keys[i] == plan[i] }
+    let training = std.sys.Fs.read_text("$data/development.tsv")?
+    let checks = parse(training,dev)?
+    for row in checks { assert row.n != 24 && row.n != 40 && row.flow == 0 }
+    let observations = trajectory(std.sys.Fs.read_text("$data/reserved.tsv")?,keys)?
+    let rows = endpoints(observations)
+    write(report,"energy.tsv",energy_comparison(observations))?
+    let out = "layout\ttrial\tflow\tn\tdivisor\tmetric\tpairs\tlower\thigher\tbase_median\ttrial_median\tmedian_paired_reduction\tbase_max\ttrial_max\tgate\n"
+    let results = "placement\tcriteria_met\n"
+    for jitter in [false,true] {
+        for alternative in 1..4u64 {
+            let g = Group { jitter,alternative }
+            let accept = summary(mut out,rows,g)
+            if alternative != 3 { continue }
+            let label = if jitter { "jitter" } else { "lattice" }
+            results.push("$label\t$accept\n")
+            for k in 0..4u64 {
+                g.flow = k
+                let _ = summary(mut out,rows,g)
+            }
+            g.flow = 4
+            for n in [24u64,40] {
+                g.n = n
+                for rate in [4u64,8] {
+                    if n == 40 && rate == 8 { continue }
+                    g.rate = rate
+                    let _ = summary(mut out,rows,g)
+                }
+            }
+        }
+    }
+    write(report,"decisions.tsv",results)?
+    write(report,"summary.tsv",out)?
+    write(report,"pairs.csv",pairs(rows))?
+    if args[3] == "yes" { write(report,"runtime.tsv",timings(std.sys.Fs.read_text("$data/timing.tsv")?)?)? }
+    if args[4] == "yes" {
+        let keys_fine = std.text.lines(std.sys.Fs.read_text("$cases/refinement")?)
+        let rss = if args[5] == "yes" { std.sys.Fs.read_text("$data/rss.tsv")? } else { "" }
+        let data_fine = std.sys.Fs.read_text("$data/refinement.tsv")?
+        write(report,"refinement.csv",refinement(dev,checks,keys_fine,data_fine,rss)?)?
+    }
+    check_reference(std.sys.Fs.read_text("$data/reference.tsv")?)?
+    let points = ""
+    let cubes = cube_pairs(std.sys.Fs.read_text("$data/cube.tsv")?,mut points)?
+    write(report,"cube-pairs.csv",points)?
+    write(report,"cube-summary.tsv",cube_report(cubes))?
+    let blends = ""
+    let best = blend(std.sys.Fs.read_text("$data/blend.tsv")?,cubes,mut blends)?
+    write(report,"blend-pairs.csv",blends)?
+    write(report,"blend-summary.tsv",best)?
+    let tracks = paths(std.sys.Fs.read_text("$data/paths.tsv")?,std.sys.Fs.read_text("$data/control.tsv")?,
+                       std.sys.Fs.read_text("$data/dye.tsv")?)?
+    write(report,"paths.csv",path_detail(tracks))?
+    write(report,"paths-summary.tsv",path_report(tracks))?
+    write(report,"accuracy.svg",chart(rows,cubes,tracks))?
+    let signals = ""
+    let primary = std.sys.Fs.read_text("$data/waves.tsv")?
+    let waveset = waves(primary,mut signals)?
+    write(report,"wave-pairs.csv",signals)?
+    write(report,"wave-summary.tsv",wave_stats(waveset))?
+    write(report,"waves.svg",wave_plot(waveset))?
+    write(report,"settings.tsv",settings(rows,waveset))?
+    write(report,"sampling.tsv",alignment(rows,waveset))?
+    let modified = ""
+    let full = clock_trials(primary,std.sys.Fs.read_text("$data/clock.tsv")?,waveset,mut modified)?
+    write(report,"clock-pairs.csv",modified)?
+    write(report,"clock-summary.tsv",wave_stats(full))?
+    write(report,"wave-decisions.tsv",wave_gates(waveset,full))?
+    let choices = "test\tforce\tplacement\tleft\tright\tcriteria_met\n"
+    let box = release_rotation(std.sys.Fs.read_text("$data/steps-rotation.tsv")?,training,dev)?
+    if args[6] == "yes" { write(report,"steps-cost.tsv",costs(std.sys.Fs.read_text("$data/steps-cost.tsv")?,box)?)? }
+    let velocities = ""
+    write(report,"steps-rotation.tsv",step_rotation(box,mut velocities,mut choices))?
+    write(report,"steps-rotation.csv",velocities)?
+    let cases_water = ""
+    let surface = release_waves(std.sys.Fs.read_text("$data/steps-water.tsv")?,primary,mut cases_water)?
+    write(report,"steps-water.tsv",step_waves(surface,mut choices))?
+    write(report,"steps-water.csv",cases_water)?
+    write(report,"steps-decisions.tsv",choices)?
+}
+
+test "scores enumerate the cases independently and take the middle two entries" {
+    let keys = expected()
+    assert keys.len() == 240 && keys[0] == "24 0 release volume unit 4"
+    assert keys[239] == "40 1801999 history laplace reverse 4"
+    let a = [4.0f64,2.0,1.0,9.0]
+    assert median(mut a) == 3.0
+    let b = [2.0f64,5.0,0.0]
+    assert median(mut b) == 2.0
+}

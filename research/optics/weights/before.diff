@@ -1,0 +1,63 @@
+--- a/render/denoise.blood
++++ b/render/denoise.blood
+@@ -4,20 +4,6 @@
+ namespace optics
+ 
+ priv const ATROUS_W: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+-
+-// Captures use the 32nd power of a clamped dot product. Square in
+-// binary64 to avoid rounding to binary32 at each step. Keep the general
+-// function for the other exponents accepted by the public filters.
+-@inline(always)
+-priv fn normal_weight(x: f32,exponent: f32) -> f32 {
+-    if exponent != 32.0 { return std.f32.pow(x,exponent) }
+-    let y = x.to_f64()
+-    let a = y*y
+-    let b = a*a
+-    let c = b*b
+-    let d = c*c
+-    (d*d).to_f32()
+-}
+ 
+ @overflow(wrap)
+ priv fn atrous_pass(src: [f32], mut dst: [f32], width: u64, height: u64, step: i64, inv_sigma2: f32) {
+@@ -133,7 +119,7 @@
+                     let neighbor = read_rgb(normal,qidx)
+                     if surface != (neighbor.dot(neighbor) > 0.25) { continue }
+                     let ndot = saturate(nx*neighbor.x+ny*neighbor.y+nz*neighbor.z)
+-                    let wn = if surface { normal_weight(ndot,sigma_n) } else { 1.0f32 }
++                    let wn = if surface { std.f32.pow(ndot,sigma_n) } else { 1.0f32 }
+                     let dd = cd - depth[qidx]
+                     let wd = std.f32.exp(-(dd * dd) * inv_sd2)
+                     let da = (ar - albedo[q]) * (ar - albedo[q]) + (ag - albedo[q + 1]) * (ag - albedo[q + 1]) + (ab - albedo[q + 2]) * (ab - albedo[q + 2])
+@@ -250,7 +236,7 @@
+                     let neighbor = read_rgb(normal,qidx)
+                     if surface != (neighbor.dot(neighbor) > 0.25) { continue }
+                     let ndot = saturate(nx*neighbor.x+ny*neighbor.y+nz*neighbor.z)
+-                    let wn = if surface { normal_weight(ndot,sigma_n) } else { 1.0f32 }
++                    let wn = if surface { std.f32.pow(ndot,sigma_n) } else { 1.0f32 }
+                     let dd = cd - depth[qidx]
+                     let wd = std.f32.exp(-(dd * dd) * inv_sd2)
+                     let da = (ar - albedo[q]) * (ar - albedo[q]) + (ag - albedo[q + 1]) * (ag - albedo[q + 1]) + (ab - albedo[q + 2]) * (ab - albedo[q + 2])
+--- a/render/denoise_tests.blood
++++ b/render/denoise_tests.blood
+@@ -167,19 +167,3 @@
+     assert out == raw
+     for age in h.age { assert age == 1 }
+ }
+-
+-test "normal weights preserve the general power function and custom exponents" {
+-    for exponent in [1.0f32,2.5,16.0,31.999,32.0,32.001,64.0] {
+-        for x in [0.0f32,0.01,0.03125,0.0388,0.05,0.25,0.5,0.96,0.99,0.9999,1.0] {
+-            assert std.f32.to_bits(normal_weight(x,exponent)) == std.f32.to_bits(std.f32.pow(x,exponent))
+-        }
+-    }
+-    // Sample adjacent floats near zero weight, near alignment and at
+-    // intermediate angles. Compare bits so that subnormal values count.
+-    for base in [0x3d1ef000u32,0x3eb00000,0x3f600000,0x3f7ff000] {
+-        for i in 0..4096u64 {
+-            let x = std.f32.from_bits(base+i.to_u32())
+-            assert std.f32.to_bits(normal_weight(x,32.0)) == std.f32.to_bits(std.f32.pow(x,32.0))
+-        }
+-    }
+-}

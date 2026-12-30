@@ -1,0 +1,6 @@
+Package {
+    name: "versions"
+    entry: "versions.main"
+    caps: [.Env,.Stdio,.Fs,.Scheduler]
+    deps: [Dep { name: "optics", caps: [.Scheduler] }]
+}

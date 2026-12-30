@@ -402,11 +402,21 @@ pub fn Volume.intersect(v: Volume, r: Ray, near: f32, far: f32) -> Option<Crossi
     let (enter,exit) = r.interval(v.lo,v.hi)
     let t0 = std.num.max(enter,near)
     let t1 = std.num.min(exit,far)
-    walk_volume(v,r,t0,t1)
+    walk_volume(v,r,t0,t1,true)
+}
+
+// Reflection chords and occlusion tests only need the first distance.
+// Use the very same cutoffs, block walk, cubic roots and precision.
+priv fn crossing_distance(v: Volume,r: Ray,near: f32,far: f32) -> Option<f32> {
+    let (lo,hi) = r.interval(v.lo,v.hi)
+    if walk_volume(v,r,std.num.max(lo,near),std.num.min(hi,far),false) is .Some(hit) {
+        return .Some(hit.t)
+    }
+    .None
 }
 
 @overflow(wrap)
-priv fn walk_volume(v: Volume, r: Ray, t0: f32, t1: f32) -> Option<Crossing> {
+priv fn walk_volume(v: Volume, r: Ray, t0: f32, t1: f32, normals: bool) -> Option<Crossing> {
     if t1 <= t0 { return .None }
     let f = v.field
     let dir = r.direction
@@ -450,6 +460,7 @@ priv fn walk_volume(v: Volume, r: Ray, t0: f32, t1: f32) -> Option<Crossing> {
             if root >= 0.0 {
                 let distance = t0+lerp(t,end,root)*f.dx
                 let entering = curve.d < 0.0
+                if !normals { return .Some(Crossing { t:distance,normal:ZERO,entering }) }
                 let local = p.mad(off,root)
                 let normal = outward(f,base,ix,iy,iz,local)
                 let geometric = level_normal(f,base,local)

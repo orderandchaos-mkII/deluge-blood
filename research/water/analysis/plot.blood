@@ -1,0 +1,225 @@
+// Figures use the validated observations and the physical reference curves.
+namespace balance
+
+priv const INK: str = "#152f40"
+priv const FAINT: str = "#486273"
+priv const TEAL: str = "#007069"
+priv const RUST: str = "#ad4126"
+
+priv fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x,2) }
+
+priv fn caption(x: f64,y: f64,size: u64,weight: u64,col: str,align: str,v: str) -> str {
+    "<text x='${fixed(x)}' y='${fixed(y)}' font-size='$size' font-weight='$weight' fill='$col' text-anchor='$align'>$v</text>\n"
+}
+
+priv fn segment(x: f64,y: f64,x2: f64,y2: f64,c: str,width: u64) -> str {
+    "<path d='M${fixed(x)} ${fixed(y)} L${fixed(x2)} ${fixed(y2)}' stroke='$c' stroke-width='$width'/>\n"
+}
+
+priv fn original(x: f64,y: f64) -> str {
+    "<circle cx='${fixed(x)}' cy='${fixed(y)}' r='7.5' fill='white' stroke='$RUST' stroke-width='3'/>"
+}
+
+priv fn adjusted(x: f64,y: f64) -> str {
+    "<path d='M${fixed(x)} ${fixed(y-5.0)} l5 5 -5 5 -5 -5 z' fill='$TEAL'/>"
+}
+
+priv fn split_chart(t: Table) -> str {
+    let chart = "<svg xmlns='http://www.w3.org/2000/svg' width='1120' height='838' viewBox='0 0 1120 838' role='img' aria-labelledby='title desc'>\n"
+    chart.push("<title id='title'>Wave error before and after subtracting the zero launch</title>")
+    chart.push("<desc id='desc'>Median RMS over opposite launches, in percent of nominal amplitude. Each value summarises the same eight seeds. Both layouts are compared before and after subtracting the zero-velocity run.</desc>\n")
+    chart.push("<rect width='1120' height='838' fill='white'/><g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>\n")
+    chart.push(caption(36.0,50.0,31,700,INK,"start","How much wave error survives background subtraction?"))
+    chart.push(caption(37.0,87.0,20,400,FAINT,"start","Two opposite launches over four periods   /   10 mm tank   /   16 cells along the wave   /   8 seeds"))
+    chart.push(original(47.0,128.0))
+    chart.push(caption(64.0,134.0,18,600,INK,"start","Measured error"))
+    chart.push(adjusted(236.0,128.0))
+    chart.push(caption(251.0,134.0,18,600,INK,"start","After background subtraction"))
+    chart.push(caption(1082.0,134.0,18,400,FAINT,"end","Median RMS as % of nominal amplitude"))
+    let hi = 0.0f64
+    for a in [0.005f64,0.015] {
+        for force in 0..3u64 {
+            for design in [1u64,4] {
+                let take = wave_rows(t,Window { a,force },design,true)
+                hi = std.num.max(hi,std.num.max(median(t,take,"combined"),median(t,take,"subtracted")))
+            }
+        }
+    }
+    let tick = std.num.max(2.0f64,std.f64.ceil(100.0*hi/6.0))
+    let scale = 510.0/(6.0*tick)
+    for section in 0..2u64 {
+        let y = 184.0+305.0*section.to_f64()
+        let amp = if section == 0 { 0.005f64 } else { 0.015f64 }
+        let name = if section == 0 { "A/L = 0.005" } else { "A/L = 0.015" }
+        chart.push(segment(36.0,y-25.0,1084.0,y-25.0,"#cddbdd",1))
+        chart.push(caption(37.0,y+5.0,19,700,INK,"start",name))
+        chart.push(caption(955.0,y+5.0,17,700,RUST,"end","Measured"))
+        chart.push(caption(1080.0,y+5.0,17,700,TEAL,"end","Remaining"))
+        for j in 0..=6u64 {
+            let x = 320.0+85.0*j.to_f64()
+            let tick_value = (tick*j.to_f64()).to_u64()
+            chart.push(caption(x,y+5.0,16,400,FAINT,"middle","$tick_value%"))
+            chart.push(segment(x,y+19.0,x,y+260.0,"#dae4e7",1))
+        }
+        for force in 0..3u64 {
+            let y0 = y+48.0+83.0*force.to_f64()
+            let kind = ["Gravity","Capillarity","Both"][force]
+            chart.push(caption(37.0,y0+22.0,20,700,INK,"start",kind))
+            let w = Window { force,a:amp }
+            for j in 0..2u64 {
+                let design = if j == 0 { 1u64 } else { 4u64 }
+                let title = if j == 0 { "Original" } else { "Four passes" }
+                let take = wave_rows(t,w,design,true)
+                let left = 100.0*median(t,take,"combined")
+                let right = 100.0*median(t,take,"subtracted")
+                let a = 320.0+scale*left
+                let b = 320.0+scale*right
+                let h = y0+32.0*j.to_f64()
+                chart.push(caption(180.0,h+6.0,17,400,FAINT,"start",title))
+                chart.push(segment(a,h,b,h,"#899fa5",3))
+                chart.push(original(a,h))
+                chart.push(adjusted(b,h))
+                chart.push(caption(955.0,h+6.0,19,600,RUST,"end",fixed(left)))
+                chart.push(caption(1080.0,h+6.0,19,600,TEAL,"end",fixed(right)))
+            }
+        }
+    }
+    chart.push(segment(36.0,768.0,1084.0,768.0,"#cddbdd",1))
+    chart.push(caption(37.0,796.0,17,400,FAINT,"start","The background run starts with the same particles and forces, with zero velocity. Subtraction is diagnostic only."))
+    chart.push(caption(37.0,820.0,17,400,FAINT,"start","The two symbols overlap when the effect is small. Lower values mean closer agreement with the linear wave."))
+    chart.push("</g></svg>\n")
+    chart
+}
+
+// Each bar covers the same interval from zero to the continuum target.
+// Blank positions are outside the corresponding experimental design.
+priv fn impulse_cell(t: Table,n: u64,order: u64,x: f64,y: f64) -> str {
+    let seen = 0u64
+    let value = 0.0f64
+    for i in 0..t.rows.len() {
+        if index(t,i,"n") == n && index(t,i,"mode") == order && index(t,i,"map") == 1 && get(t,i,"cells") == 0.03125 {
+            seen += 1
+            value = get(t,i,"jump")
+        }
+    }
+    if seen == 0 { return caption(x,y,21,400,FAINT,"middle","—") }
+    assert seen == 1
+    let tint = if order < 3 { TEAL } else { "#4057a4" }
+    let num = fixed(100.0*value)
+    let s = caption(x,y,22,600,INK,"middle","$num")
+    s.push(segment(x-49.0,y+19.0,x+49.0,y+19.0,"#dce6e8",9))
+    s.push(segment(x-49.0,y+19.0,x-49.0+98.0*value,y+19.0,tint,9))
+    s
+}
+
+priv fn impulse_chart(t: Table,m: Table) -> str {
+    let s = "<svg xmlns='http://www.w3.org/2000/svg' width='1120' height='605' viewBox='0 0 1120 605' role='img' aria-labelledby='title desc'>\n"
+    s.push("<title id='title'>Pressure jump at the start of a capillary wave</title>")
+    s.push("<desc id='desc'>Measured jump in percent of linear theory by mode and grid length. The first two modes informed the calculation. Modes three and five were predicted before measurement.</desc>\n")
+    s.push("<rect width='1120' height='605' fill='white'/><g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>\n")
+    s.push(caption(36.0,51.0,32,700,INK,"start","Pressure jump at the start of a capillary wave"))
+    s.push(caption(37.0,91.0,20,400,FAINT,"start","Measured jump as a percentage of linear theory. Each bar runs from zero to the 100% target."))
+    s.push(caption(37.0,145.0,18,600,FAINT,"start","Cells along tank"))
+    let sizes = [16u64,24,32,40,48,56,64]
+    for j in 0..sizes.len() {
+        let n = sizes[j]
+        s.push(caption(246.0+130.0*j.to_f64(),145.0,21,700,INK,"middle","$n"))
+    }
+    s.push(segment(36.0,161.0,1084.0,161.0,"#cddbdd",1))
+    for k in 0..4u64 {
+        let order = [1u64,2,3,5][k]
+        let y = 201.0+82.0*k.to_f64()
+        let tint = if k < 2 { TEAL } else { "#4057a4" }
+        let note = if k < 2 { "Original cases" } else { "Predicted first" }
+        s.push(caption(37.0,y,22,700,tint,"start","Mode $order"))
+        s.push(caption(37.0,y+25.0,16,400,FAINT,"start",note))
+        for j in 0..sizes.len() {
+            let x = 246.0+130.0*j.to_f64()
+            if k < 2 { s.push(impulse_cell(t,sizes[j],order,x,y+4.0)) }
+            else { s.push(impulse_cell(m,sizes[j],order,x,y+4.0)) }
+        }
+        if k == 1 { s.push(segment(36.0,y+49.0,1084.0,y+49.0,"#cddbdd",1)) }
+    }
+    s.push(segment(36.0,497.0,1084.0,497.0,"#cddbdd",1))
+    s.push(caption(37.0,529.0,17,400,FAINT,"start","Each mode fits that many half wavelengths along the 10 mm tank. Dashes indicate unmeasured combinations."))
+    s.push(caption(37.0,557.0,17,400,FAINT,"start","Regular markers, potential displacement of ±1/32 cell, zero initial velocity, no gravity or viscosity."))
+    s.push(caption(37.0,585.0,17,400,FAINT,"start","All entries are measurements. Predictions for modes 3 and 5 were recorded separately before those runs."))
+    s.push("</g></svg>\n")
+    s
+}
+
+// Plot measured particle displacements at their actual times. The reference
+// extends to one quarter period, even when the last step falls just short.
+priv fn motion_curve(t: Table,offset: u64,x: f64,style: u64) -> str {
+    let p = ""
+    let omega = get(t,offset,"omega")
+    let stop = if style == 0 { 129u64 } else { 34u64 }
+    for i in 0..stop {
+        let j = offset+i
+        let fraction = if style == 0 { i.to_f64()/128.0 } else { 2.0*omega*get(t,j,"time")/std.f64.PI }
+        let value = if style == 0 { std.f64.cos(0.5*std.f64.PI*fraction) }
+            else { 0.5*(get(t,j,"height")-get(t,j+34,"height")) }
+        let px = x+439.0*fraction
+        let py = 232.0+222.0*(1.0-value)
+        if style == 2 {
+            if i == 0 || (i > 1 && i%2 == 1) {
+                p.push("<circle cx='${fixed(px)}' cy='${fixed(py)}' r='4.5' fill='$TEAL' stroke='white' stroke-width='1'/>\n")
+            }
+        } else {
+            let tag = if i == 0 { "M" } else { "L" }
+            p.push("$tag${fixed(px)} ${fixed(py)} ")
+        }
+    }
+    if style == 2 { return p }
+    let stroke = if style == 0 { "stroke='#192d3b' stroke-dasharray='10 7' stroke-width='2.5'" }
+        else { "stroke='#4057a4' stroke-width='4'" }
+    "<path d='$p' fill='none' $stroke/>\n"
+}
+
+priv fn crossing_chart(t: Table) -> str {
+    let s = "<svg xmlns='http://www.w3.org/2000/svg' width='1120' height='692' viewBox='0 0 1120 692' role='img' aria-labelledby='title desc'>\n"
+    s.push("<title id='title'>Two waves at the first expected flat crossing</title>")
+    s.push("<desc id='desc'>Signed particle displacement from opposite releases. The water example approaches the expected crossing. The short capillary wave retains about half of its displacement on both layouts.</desc>\n")
+    s.push("<rect width='1120' height='692' fill='white'/><g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>\n")
+    s.push(caption(36.0,50.0,32,700,INK,"start","Two waves at the first expected flat crossing"))
+    s.push(caption(37.0,89.0,20,400,FAINT,"start","Displacement from opposite releases as a percentage of the imposed amplitude. Each tank is 10 mm long."))
+    s.push("<path d='M37 128 L89 128' stroke='#192d3b' stroke-dasharray='10 7' stroke-width='2.5'/>")
+    s.push(caption(101.0,134.0,18,600,INK,"start","Linear theory"))
+    s.push(segment(287.0,128.0,337.0,128.0,"#4057a4",4))
+    s.push(caption(350.0,134.0,18,600,INK,"start","Regular lattice"))
+    for x in [548u64,564,580] { s.push("<circle cx='$x' cy='128' r='4.5' fill='$TEAL'/>") }
+    s.push(caption(596.0,134.0,18,600,INK,"start","Seed 42"))
+    s.push(caption(1083.0,134.0,17,400,FAINT,"end","Crest displacement of 1/32 cell"))
+    s.push(segment(36.0,158.0,1084.0,158.0,"#cddbdd",1))
+    for side in 0..2u64 {
+        let x = 96.0+535.0*side.to_f64()
+        let start = side*1020
+        let title = if side == 0 { "Water, mode 1, 48 cells" } else { "Capillary, mode 5, 32 cells" }
+        s.push(caption(x+219.5,199.0,22,700,INK,"middle",title))
+        for j in 0..=4u64 {
+            let y = 232.0+55.5*j.to_f64()
+            let label = 100-25*j
+            let color = if j == 4 { "#708890" } else { "#d3dfe4" }
+            s.push(segment(x,y,x+439.0,y,color,1))
+            s.push(caption(x-12.0,y+6.0,17,400,FAINT,"end","$label%"))
+            let px = x+109.75*j.to_f64()
+            s.push(segment(px,232.0,px,478.0,"#d3dfe4",1))
+            s.push(caption(px,507.0,17,400,FAINT,"middle",["0","1/16","1/8","3/16","1/4"][j]))
+        }
+        s.push(motion_curve(t,start,x,1))
+        s.push(motion_curve(t,start,x,0))
+        s.push(motion_curve(t,start+102,x,2))
+        let lattice = crossing(t,start)
+        let seed = crossing(t,start+102)
+        let end = fixed(100.0*std.f64.cos(lattice.end*get(t,start,"omega")))
+        let a = fixed(100.0*lattice.h)
+        let b = fixed(100.0*seed.h)
+        s.push(caption(x+219.5,552.0,17,600,INK,"middle","Target $end%   /   Lattice $a%   /   Seed 42 $b%"))
+    }
+    s.push(caption(560.0,591.0,19,600,FAINT,"middle","Time as a fraction of the predicted period"))
+    s.push(segment(36.0,613.0,1084.0,613.0,"#cddbdd",1))
+    s.push(caption(37.0,643.0,17,400,FAINT,"start","Water uses the default tolerances. The capillary trial uses tighter tolerances and zero gravity and viscosity."))
+    s.push(caption(37.0,672.0,17,400,FAINT,"start","The last sample is the step nearest a quarter period. Targets use those actual times. Traces overlap where they agree."))
+    s.push("</g></svg>\n")
+    s
+}

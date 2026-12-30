@@ -88,8 +88,14 @@ test "warmed serial refresh through denoised PNG takes no heap allocations for a
     s.fill(deluge.bounds(0.0,0.375,0.25,0.375,0.375,0.375),0.0,0.0,0.0)
     let frame = s.snapshot()
     let work = RenderWorkspace.new()
-    for quality in [Quality.Preview,Quality.Standard,Quality.Final] {
-        let cfg = RenderSettings.new(quality,33,21)
+    for k in 0..5u64 {
+        let cfg = match k {
+            0 => RenderSettings.new(.Preview,33,21),
+            1 => RenderSettings.fast(33,21),
+            2 => RenderSettings.new(.Standard,33,21),
+            3 => RenderSettings.new(.Final,33,21),
+            _ => RenderSettings.detail(33,21),
+        }
         let view = cfg.prepare_serial(frame.xyz,g.h,Liquid.emerald(),test_scene(),[])?
         let ref = cfg.render_serial(view)
         let image = develop_with(ref,33,21,.AgX)
@@ -127,4 +133,170 @@ test "serial PNG workspace handles textures, one-sample variance, spray and foam
     cfg.exposure.width = 0
     assert (try cfg.render_png_serial(mut work,view,.Clamp)) is .Err(Error { kind:.InvalidExposure })
     assert work.png_bytes == original
+}
+
+test "camera batches preserve all six outputs through a partial run and resize" {
+    // Exercise the full buffer on a textured floor. Test the batch code
+    // even on a single worker, where public calls take the serial path.
+    let cfg = RenderSettings.fast(411,321)
+    cfg.exposure.samples = 1
+    let view = cfg.prepare_serial([],0.02,Liquid.water(),ramp_scene(),[])?
+    let batch = Vec.new<PixelAov>()
+    assert 411*321 > AOV_BATCH && (411*321-AOV_BATCH)%CAMERA_RUN != 0
+    for h in [321u64,13] {
+        cfg.exposure.height = h
+        let ex = cfg.exposure
+        let ref = view.expose_aov_serial_with(ex,Ramp {})
+        let out = empty_aovs(ex.width,ex.height,view.scene.far_clip)
+        let drops = spray_index(view.drops,view.scene.projection,ex)
+        let foam = build_foam_index(view.foam,view.volume.field.dx*2.0)
+        provide { std.tasks.PoolTasks } {
+            fill_aov_parallel(view,drops,foam,ex,Ramp {},mut out,mut batch)
+        }
+        assert batch.len() == AOV_BATCH
+        assert out.beauty == ref.beauty && out.albedo == ref.albedo
+        assert out.normal == ref.normal && out.depth == ref.depth
+        assert out.variance == ref.variance && out.sample_count == ref.sample_count
+    }
+}
+
+test "pooled PNG reuses the camera across spray, exposure switches and resize" {
+    let view = View { volume:unit_sphere(),liquid:Liquid.water(),scene:ramp_scene() }
+    view.drops.push(deluge.Droplet { id:1,radius:0.1,body:deluge.Particle { x:0.55,y:-0.86,z:0.61,vx:0.2 } })
+    let work = RenderWorkspace.new()
+    // Keep adaptive sampling above the 4096-pixel pooled cutoff on
+    // Standard, then try Detail, the singleton and a pooled pass again.
+    for k in 0..6u64 {
+        let cfg = match k {
+            0 => RenderSettings.fast(93,77),
+            1 => RenderSettings.new(.Preview,97,79),
+            2 => RenderSettings.new(.Standard,75,55),
+            3 => RenderSettings.detail(33,23),
+            4 => RenderSettings.fast(1,7),
+            _ => RenderSettings.fast(79,55),
+        }
+        if k == 0 {
+            cfg.exposure.samples = 1
+            cfg.denoise_passes = 3
+        }
+        cfg.exposure.shutter = 0.025
+        cfg.exposure.focus = 2.2
+        cfg.exposure.aperture_radius = 0.001
+        let ex = cfg.exposure
+        let ref = cfg.render_serial_with(view,Ramp {})
+        let expected = develop_with(ref,ex.width,ex.height,.AgX)
+        provide { std.tasks.PoolTasks } {
+            cfg.render_png_parallel_with(mut work,view,.AgX,Ramp {})?
+            let expected_batch = if std.tasks.Tasks.width() > 1 { 93*77u64 } else { 0u64 }
+            assert work.camera.batch.len() == expected_batch
+            assert work.camera.image.beauty == ref
+            assert work.png_bytes == expected.png()
+            assert cfg.render_parallel_with(view,Ramp {}) == ref
+        }
+    }
+    let before = work.png_bytes.clone()
+    let bad = RenderSettings.fast(65,73)
+    bad.exposure.width = 0xffff_ffff_ffff_ffffu64
+    provide { std.tasks.PoolTasks } {
+        assert (try bad.render_png_parallel(mut work,view,.Aces)) is .Err(Error { kind:.InvalidExposure })
+        assert work.png_bytes == before
+        bad.exposure.width = 61
+        bad.denoise_sigma = std.f32.from_bits(0x7fc00000u32)
+        assert (try bad.render_png_parallel(mut work,view,.Aces)) is .Err(Error { kind:.InvalidExposure })
+        assert work.png_bytes == before
+    }
+}
+
+test "a cancelled pooled capture never exposes old frame data" {
+    let cfg = RenderSettings.fast(87,73)
+    let view = cfg.prepare_serial([],0.02,Liquid.water(),test_scene(),[])?
+    let work = RenderWorkspace.new()
+    provide { std.tasks.PoolTasks } {
+        for width in [87u64,19] {
+            cfg.exposure.width = width
+            cfg.render_png_parallel(mut work,view,.Clamp)?
+            assert work.camera.image.beauty[0] > 0.0
+            let empty = scope {
+                std.tasks.scope_token().cancel()
+                let result = try cfg.render_png_parallel(mut work,view,.Clamp)
+                assert result.is_ok()
+                view.expose_aov(cfg.exposure)
+            }
+            assert empty.beauty == work.camera.image.beauty
+            assert work.png_bytes == develop(empty.beauty,width,73).png()
+            for c in empty.beauty { assert c == 0.0 }
+            for i in 0..empty.depth.len() {
+                assert empty.depth[i] == view.scene.far_clip && empty.sample_count[i] == 0
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn warmed_linear(cfg: RenderSettings,mut work: RenderWorkspace,v: View,
+                      mut rgb: Vec<f32>,mut image: Image) fails { Error } {
+    cfg.render_serial_into_with(mut work,v,mut rgb,Ramp {})?
+    image.develop_serial(rgb,cfg.exposure.width,cfg.exposure.height,.AgX)
+}
+
+test "linear workspace reuses caller RGB and display buffers, including across PNG exposures" {
+    let work = RenderWorkspace.new()
+    let view = View { volume:unit_sphere(),liquid:Liquid.water(),scene:ramp_scene() }
+    let display = Image.black(4,3,4)
+    let rgb = Vec.new<f32>()
+    // Cross the 4096-pixel pooled camera and filter cutoffs in both
+    // directions. Exercise the larger display cutoff independently below.
+    let h = 55u64
+    let cfg = RenderSettings.fast(83,h)
+    for w in [83u64,17,1,23,83] {
+        cfg.exposure.width = w
+        let ref = cfg.render_serial_with(view,Ramp {})
+        let display_ref = develop_with(ref,w,h,.AgX)
+        cfg.render_serial_into_with(mut work,view,mut rgb,Ramp {})?
+        display.develop_serial(rgb,w,h,.AgX)
+        assert display.width == w && display.height == h && display.channels == 3
+        assert rgb == ref && display.pixels == display_ref.pixels
+        if w == 83 && work.png_bytes.is_empty() {
+            assert work.camera.pixels.is_empty() && work.camera.image.beauty.is_empty()
+        }
+        warmed_linear(cfg,mut work,view,mut rgb,mut display)?
+        assert rgb == ref && display.pixels == display_ref.pixels
+        cfg.render_png_serial(mut work,view,.Reinhard)?
+        let preserved = work.png_bytes.clone()
+        let previous = work.camera.image.beauty.clone()
+        assert previous == cfg.render_serial(view)
+        provide { std.tasks.PoolTasks } {
+            cfg.render_parallel_into_with(mut work,view,mut rgb,Ramp {})?
+            display.develop_parallel(rgb,w,h,.AgX)
+            assert rgb == ref && display.pixels == display_ref.pixels
+            assert work.png_bytes == preserved && work.camera.image.beauty == previous
+            cfg.render_parallel_into(mut work,view,mut rgb)?
+            assert rgb == previous
+            cfg.exposure.width = 0
+            assert (try cfg.render_parallel_into(mut work,view,mut rgb)) is .Err(Error { kind:.InvalidExposure })
+            assert (try cfg.render_serial_into(mut work,view,mut rgb)) is .Err(Error { kind:.InvalidExposure })
+            assert rgb == previous && work.png_bytes == preserved
+        }
+    }
+}
+
+test "caller display reuses storage below, at and above the parallel development cutoff" {
+    let image = Image.black(4,3,4)
+    let linear = Vec.with_capacity<f32>(3*187*97)
+    for i in 0..(3*187*97u64) {
+        linear.push(((i*37%1021).to_f32()-100.0)*0.002)
+    }
+    provide { std.tasks.PoolTasks } {
+        // 129×127 is one pixel below 128×128. The 97th row ends a
+        // partially filled four-row task, including after shrinking.
+        for size in [[187u64,97],[129,127],[128,128],[1,7],[187,97]] {
+            let w = size[0]
+            let h = size[1]
+            let rgb = linear[..3*w*h]
+            let reference = develop_with(rgb,w,h,.AgX)
+            image.develop_parallel(rgb,w,h,.AgX)
+            assert image.width == w && image.height == h && image.channels == 3
+            assert image.pixels == reference.pixels
+        }
+    }
 }

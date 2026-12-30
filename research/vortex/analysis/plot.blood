@@ -1,0 +1,154 @@
+// Draw only the medians computed from the validated trajectories.
+namespace scores
+
+priv const INK: str = "#102f41"
+priv const FAINT: str = "#445e70"
+priv const COLOURS: [str;3] = ["#a6421f","#006b8e","#6744a8"]
+priv const GRID: str = "#d5dfe4"
+
+priv fn fmt(x: f64) -> str { std.text.fmt_f64_fixed(x,2) }
+
+priv fn label(x: f64,y: f64,size: u64,weight: u64,c: str,anchor: str,msg: str) -> str {
+    "<text x='${fmt(x)}' y='${fmt(y)}' font-size='$size' font-weight='$weight' fill='$c' text-anchor='$anchor'>$msg</text>\n"
+}
+
+priv fn rect(x: f64,y: f64,w: f64,h: f64,col: str) -> str {
+    "<rect x='${fmt(x)}' y='${fmt(y)}' width='${fmt(w)}' height='${fmt(h)}' fill='$col'/>\n"
+}
+
+priv fn rotation_chart(mut svg: str,rows: [Row]) {
+    svg.push(label(42.0,126.0,23,700,INK,"start","Particle velocity in a whirlpool"))
+    svg.push(label(42.0,155.0,17,400,FAINT,"start","Median relative error at time 2"))
+    let medians = [0.0f64;4]
+    let top = 0.0f64
+    for group in 0..2u64 {
+        for side in 0..2u64 {
+            let errors = Vec.new<f64>()
+            for i in 0..rows.len()/4 {
+                let r = rows[i*4+side*3]
+                if (group == 0) == (r.seed == 0) { errors.push(r.values[11]) }
+            }
+            let mid = median(mut errors)
+            medians[group*2+side] = mid
+            top = std.num.max(top,mid)
+        }
+    }
+    let max = std.num.max(0.08f64,top)
+    for j in 0..2u64 {
+        let y = 194.0+j.to_f64()*107.0
+        let group = if j == 0 { "Regular lattice   ·   12 pairs" } else { "Stratified jitter   ·   48 pairs" }
+        svg.push(label(42.0,y,17,600,INK,"start",group))
+        for side in 0..2u64 {
+            let v = medians[2*j+side]
+            let width = v/max*353.0
+            let h = y+12.0+side.to_f64()*30.0
+            svg.push(rect(42.0,h,353.0,19.0,"#eef3f5"))
+            svg.push(rect(42.0,h,width,19.0,COLOURS[side]))
+            svg.push(label(471.0,h+16.0,18,700,COLOURS[side],"end","${fmt(100.0*v)}%"))
+        }
+    }
+}
+
+priv fn cube_chart(mut svg: str,rows: [Cube]) {
+    svg.push(label(560.0,126.0,23,700,INK,"start","Grid velocity in a 3D vortex"))
+    svg.push(label(560.0,155.0,17,400,FAINT,"start","Median relative error at time 0.25   ·   3 pairs per width"))
+    let medians = [0.0f64;8]
+    let top = 0.0f64
+    for i in 0..4u64 {
+        for side in 0..2u64 {
+            let v = Vec.new<f64>()
+            for r in rows {
+                if r.n == CUBE_SIZES[i] && r.m == 2 {
+                    v.push(if side == 0 { r.release[0] } else { r.history[0] })
+                }
+            }
+            assert v.len() == 3
+            let mid = median(mut v)
+            top = std.num.max(top,mid)
+            medians[2*i+side] = mid
+        }
+    }
+    svg.push(rect(549.0,348.0,538.0,1.0,GRID))
+    for i in 0..4u64 {
+        let x = 615.0+134.0*i.to_f64()
+        for side in 0..2u64 {
+            let v = medians[2*i+side]
+            let height = v/std.num.max(0.000001f64,top)*140.0
+            let cx = x-30.0+side.to_f64()*60.0
+            svg.push(rect(cx-19.0,348.0-height,38.0,height,COLOURS[side]))
+            svg.push(label(cx,340.0-height,16,700,COLOURS[side],"middle","${fmt(100.0*v)}%"))
+        }
+        svg.push(label(x,373.0,16,600,INK,"middle","${CUBE_SIZES[i]} cells"))
+    }
+}
+
+priv fn path_chart(mut svg: str,rows: [Path]) {
+    svg.push(label(42.0,447.0,23,700,INK,"start","How far did particles drift from their reference positions?"))
+    svg.push(label(42.0,477.0,17,400,FAINT,"start","Median of nine RMS position errors, as a percentage of tank width   ·   1,009 tracks per run"))
+    let tracks = Vec.filled<f64>(3*17,0.0)
+    let high = 0.0f64
+    for arm in 0..3u64 {
+        for h in 1..17u64 {
+            let v = Vec.new<f64>()
+            for r in rows {
+                if r.half != h { continue }
+                if arm == 0 { v.push(r.base[16]) }
+                else if arm == 1 { v.push(r.trial[16]) }
+                else { v.push(r.trial[23]) }
+            }
+            assert v.len() == 9
+            let mid = median(mut v)*100.0
+            tracks[arm*17+h] = mid
+            high = std.num.max(high,mid)
+        }
+    }
+    let step = std.num.max(1.0f64,std.f64.ceil(high/20.0)*5.0)
+    for i in 0..5u64 {
+        let y = 740.0-54.0*i.to_f64()
+        svg.push(rect(102.0,y,705.0,1.0,GRID))
+        svg.push(label(88.0,y+6.0,16,500,FAINT,"end","${(step*i.to_f64()).to_u64()}%"))
+        svg.push(label(102.0+176.25*i.to_f64(),768.0,16,500,FAINT,"middle","${2*i}"))
+    }
+    svg.push(label(455.0,798.0,17,600,INK,"middle","Model time"))
+    for arm in 0..3u64 {
+        let colour = COLOURS[arm]
+        let dash = if arm == 2 { " stroke-dasharray='8 6'" } else { "" }
+        let points = ""
+        for h in 0..17u64 {
+            let x = 102.0+705.0*h.to_f64()/16.0
+            let y = 740.0-54.0*tracks[arm*17+h]/step
+            points.push("${fmt(x)},${fmt(y)} ")
+            if h > 0 {
+                svg.push("<circle cx='${fmt(x)}' cy='${fmt(y)}' r='3.2' fill='$colour'/>\n")
+            }
+        }
+        svg.push("<polyline fill='none' stroke='$colour' stroke-width='3.5'$dash points='$points'/>\n")
+        let cy = 540.0+76.0*arm.to_f64()
+        let legend = ["Release markers","Trial markers","Trial passive dye"][arm]
+        svg.push(label(852.0,cy,17,600,INK,"start",legend))
+        svg.push(label(852.0,cy+30.0,25,700,colour,"start","${fmt(tracks[arm*17+16])}%"))
+    }
+    svg.push(label(852.0,769.0,15,500,FAINT,"start","Values at time 8"))
+}
+
+priv fn chart(rows: [Row],cubes: [Cube],tracks: [Path]) -> str {
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='1120' height='840' viewBox='0 0 1120 840' role='img' aria-labelledby='title desc'>\n"
+    svg.push("<title id='title'>Deluge velocity and position errors in fully filled tanks</title>\n")
+    svg.push("<desc id='desc'>The trial reduces median particle and grid velocity errors. Median position error grows over time. Separate passive dye uses cubic interpolation of the same trial fields. The three charts have independent vertical scales.</desc>\n")
+    svg.push(rect(0.0,0.0,1120.0,840.0,"#ffffff"))
+    svg.push("<g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>\n")
+    svg.push(label(42.0,56.0,32,700,INK,"start","Closed tanks   /   Error against reference flows"))
+    for i in 0..2u64 {
+        let x = 790.0+i.to_f64()*175.0
+        svg.push(rect(x,39.0,16.0,16.0,COLOURS[i]))
+        svg.push(label(x+25.0,54.0,17,600,INK,"start",["v1.2.3","Trial"][i]))
+    }
+    svg.push(rect(42.0,80.0,1036.0,1.0,GRID))
+    svg.push(rect(516.0,107.0,1.0,269.0,GRID))
+    svg.push(rect(42.0,403.0,1036.0,1.0,GRID))
+    rotation_chart(mut svg,rows)
+    cube_chart(mut svg,cubes)
+    path_chart(mut svg,tracks)
+    svg.push("</g></svg>\n")
+    svg
+}

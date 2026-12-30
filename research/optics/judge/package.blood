@@ -1,0 +1,6 @@
+Package {
+    name: "judge"
+    entry: "judge.main"
+    caps: [.Env,.Stdio,.Fs,.Scheduler]
+    deps: [Dep { name: "optics", caps: [.Scheduler] }]
+}

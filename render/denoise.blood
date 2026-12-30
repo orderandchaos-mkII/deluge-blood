@@ -5,6 +5,20 @@ namespace optics
 
 priv const ATROUS_W: [f32; 5] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
 
+// Captures use the 32nd power of a clamped dot product. Square in
+// binary64 to avoid rounding to binary32 at each step. Keep the general
+// function for the other exponents accepted by the public filters.
+@inline(always)
+priv fn normal_weight(x: f32,exponent: f32) -> f32 {
+    if exponent != 32.0 { return std.f32.pow(x,exponent) }
+    let y = x.to_f64()
+    let a = y*y
+    let b = a*a
+    let c = b*b
+    let d = c*c
+    (d*d).to_f32()
+}
+
 @overflow(wrap)
 priv fn atrous_pass(src: [f32], mut dst: [f32], width: u64, height: u64, step: i64, inv_sigma2: f32) {
     let wi = width.to_i64()
@@ -119,7 +133,7 @@ priv fn atrous_aov_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32]
                     let neighbor = read_rgb(normal,qidx)
                     if surface != (neighbor.dot(neighbor) > 0.25) { continue }
                     let ndot = saturate(nx*neighbor.x+ny*neighbor.y+nz*neighbor.z)
-                    let wn = if surface { std.f32.pow(ndot,sigma_n) } else { 1.0f32 }
+                    let wn = if surface { normal_weight(ndot,sigma_n) } else { 1.0f32 }
                     let dd = cd - depth[qidx]
                     let wd = std.f32.exp(-(dd * dd) * inv_sd2)
                     let da = (ar - albedo[q]) * (ar - albedo[q]) + (ag - albedo[q + 1]) * (ag - albedo[q + 1]) + (ab - albedo[q + 2]) * (ab - albedo[q + 2])
@@ -166,17 +180,10 @@ pub fn denoise_atrous_aov(aovs: AovBuffers, passes: u64, sigma_color: f32, sigma
 }
 
 @overflow(wrap)
-priv fn blur_variance_3x3(var_in: [f32], width: u64, height: u64) -> Vec<f32> {
-    let out = Vec.filled<f32>(width*height,0.0)
-    blur_into(var_in,width,height,mut out)
-    out
-}
-
-@overflow(wrap)
-priv fn blur_into(var_in: [f32],width: u64,height: u64,mut out: [f32]) {
+priv fn blur_into(var_in: [f32],width: u64,height: u64,first: u64,mut out: [f32]) {
     let wi = width.to_i64()
     let hi = height.to_i64()
-    for y in 0..height {
+    for y in first..first+out.len()/width {
         let yi = y.to_i64()
         let row = y * width
         for x in 0..width {
@@ -195,19 +202,21 @@ priv fn blur_into(var_in: [f32],width: u64,height: u64,mut out: [f32]) {
                     w += kw
                 }
             }
-            out[row + x] = if w > 0.0 { s / w } else { var_in[row + x] }
+            out[row + x-first*width] = if w > 0.0 { s / w } else { var_in[row + x] }
         }
     }
 }
 
 @overflow(wrap)
 priv fn atrous_svgf_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32], depth: [f32],
-                         var_in: [f32], mut var_out: [f32], width: u64, height: u64,
+                         var_in: [f32], width: u64, height: u64,
                          step: i64, sigma_color: f32, sigma_n: f32, inv_sd2: f32,
                          smooth_v: [f32],first_y: u64) {
     let wi = width.to_i64()
     let hi = height.to_i64()
-    for y in first_y..first_y+var_out.len()/width {
+    // Each band owns three channels of RGB followed by one of variance.
+    let size = dst.len()/4
+    for y in first_y..first_y+size/width {
         let yi = y.to_i64()
         let row = y * width
         for x in 0..width {
@@ -241,7 +250,7 @@ priv fn atrous_svgf_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32
                     let neighbor = read_rgb(normal,qidx)
                     if surface != (neighbor.dot(neighbor) > 0.25) { continue }
                     let ndot = saturate(nx*neighbor.x+ny*neighbor.y+nz*neighbor.z)
-                    let wn = if surface { std.f32.pow(ndot,sigma_n) } else { 1.0f32 }
+                    let wn = if surface { normal_weight(ndot,sigma_n) } else { 1.0f32 }
                     let dd = cd - depth[qidx]
                     let wd = std.f32.exp(-(dd * dd) * inv_sd2)
                     let da = (ar - albedo[q]) * (ar - albedo[q]) + (ag - albedo[q + 1]) * (ag - albedo[q + 1]) + (ab - albedo[q + 2]) * (ab - albedo[q + 2])
@@ -257,10 +266,10 @@ priv fn atrous_svgf_pass(src: [f32], mut dst: [f32], albedo: [f32], normal: [f32
             if sw > 1.0e-12 {
                 let inv_w = 1.0 / sw
                 dst[at] = sr * inv_w; dst[at + 1] = sg * inv_w; dst[at + 2] = sb * inv_w
-                var_out[local] = sv * inv_w * inv_w
+                dst[3*size+local] = sv * inv_w * inv_w
             } else {
                 dst[at] = cr; dst[at + 1] = cg; dst[at + 2] = cb
-                var_out[local] = var_in[idx]
+                dst[3*size+local] = var_in[idx]
             }
         }
     }
@@ -279,30 +288,31 @@ priv fn same_surface(n: V3,m: V3) -> bool {
 // same surface only, so an object's silhouette does not create noise.
 priv fn estimate_variance(a: AovBuffers,depth_tolerance: f32) -> Vec<f32> {
     let v = a.variance.clone()
-    estimate_variance_into(a,depth_tolerance,mut v)
+    estimate_variance_into(a.width,a.height,a.beauty,a.normal,a.albedo,a.depth,a.sample_count,depth_tolerance,mut v)
     v
 }
 
-priv fn estimate_variance_into(a: AovBuffers,depth_tolerance: f32,mut v: [f32]) {
-    if a.sample_count.is_empty() { return }
-    assert a.sample_count.len() == v.len()
+priv fn estimate_variance_into(width: u64,height: u64,beauty: [f32],normals: [f32],albedo: [f32],
+                               depth: [f32],counts: [u64],depth_tolerance: f32,mut v: [f32]) {
+    if counts.is_empty() { return }
+    assert counts.len() == v.len()
     for i in 0..v.len() {
-        if a.sample_count[i] != 1 || v[i] > 0.0 { continue }
-        let normal = read_rgb(a.normal,i)
-        let base = read_rgb(a.albedo,i)
-        let x = i%a.width
-        let y = i/a.width
+        if counts[i] != 1 || v[i] > 0.0 { continue }
+        let normal = read_rgb(normals,i)
+        let base = read_rgb(albedo,i)
+        let x = i%width
+        let y = i/width
         let count = 0.0f32
         let mean = 0.0f32
         let m2 = 0.0f32
-        for row in std.num.max(1u64,y)-1..std.num.min(y+2,a.height) {
-            for col in std.num.max(1u64,x)-1..std.num.min(x+2,a.width) {
-                let j = row*a.width+col
-                if !same_surface(normal,read_rgb(a.normal,j)) ||
-                    std.f32.abs(a.depth[i]-a.depth[j]) > depth_tolerance { continue }
-                let diff = base.sub(read_rgb(a.albedo,j))
+        for row in std.num.max(1u64,y)-1..std.num.min(y+2,height) {
+            for col in std.num.max(1u64,x)-1..std.num.min(x+2,width) {
+                let j = row*width+col
+                if !same_surface(normal,read_rgb(normals,j)) ||
+                    std.f32.abs(depth[i]-depth[j]) > depth_tolerance { continue }
+                let diff = base.sub(read_rgb(albedo,j))
                 if diff.dot(diff) > 0.04 { continue }
-                let value = luma(read_rgb(a.beauty,j))
+                let value = luma(read_rgb(beauty,j))
                 count += 1.0
                 let residual = value-mean
                 mean += residual/count
@@ -331,81 +341,106 @@ pub fn denoise_atrous_svgf(aovs: AovBuffers, passes: u64, sigma_color: f32, sigm
     a
 }
 
+/// Pooled spatial variance-guided filter, with identical accumulation order.
+pub fn denoise_atrous_svgf_parallel(aovs: AovBuffers,passes: u64,sigma_color: f32,sigma_normal: f32,
+                                    sigma_depth: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = aovs.width*aovs.height
+    assert aovs.beauty.len() == 3*n && aovs.albedo.len() == 3*n && aovs.normal.len() == 3*n && aovs.depth.len() == n
+    if aovs.variance.len() != n {
+        return denoise_atrous_aov(aovs,passes,sigma_color,sigma_normal,sigma_depth)
+    }
+    let pixels = aovs.beauty.clone()
+    if passes == 0 || aovs.width < 3 || aovs.height < 3 || sigma_color <= 0.0 { return pixels }
+    let variance = estimate_variance(aovs,sigma_depth)
+    let scratch = WaveletScratch {}
+    filter_spatial(aovs.width,aovs.height,aovs.albedo,aovs.normal,aovs.depth,passes,
+                   sigma_color,sigma_normal,sigma_depth,mut pixels,mut variance,mut scratch)
+    pixels
+}
+
 priv struct WaveletScratch {
-    rgb: Vec<f32> = []
-    variance: Vec<f32> = []
+    next: Vec<f32> = []
     smooth: Vec<f32> = []
+}
+
+// Camera captures are owned by the caller. Filter them without cloning
+// the frame. Only a one-sample exposure needs a local variance estimate.
+priv fn prepare_filter(cfg: RenderSettings,mut a: AovBuffers) -> bool {
+    if cfg.denoise_passes == 0 || a.width < 3 || a.height < 3 || cfg.denoise_sigma <= 0.0 { return false }
+    if cfg.exposure.samples == 1 {
+        estimate_variance_into(a.width,a.height,a.beauty,a.normal,a.albedo,a.depth,a.sample_count,0.20,mut a.variance)
+    }
+    true
+}
+
+priv fn filter_capture_serial(cfg: RenderSettings,mut a: AovBuffers,mut scratch: WaveletScratch) {
+    if !prepare_filter(cfg,mut a) { return }
+    filter_serial(a.width,a.height,a.albedo,a.normal,a.depth,cfg.denoise_passes,cfg.denoise_sigma,32.0,0.20,
+                  mut a.beauty,mut a.variance,mut scratch)
+}
+
+priv fn filter_capture(cfg: RenderSettings,mut a: AovBuffers,mut scratch: WaveletScratch) needs { std.tasks.Tasks } {
+    if !prepare_filter(cfg,mut a) { return }
+    filter_spatial(a.width,a.height,a.albedo,a.normal,a.depth,cfg.denoise_passes,cfg.denoise_sigma,32.0,0.20,
+                   mut a.beauty,mut a.variance,mut scratch)
 }
 
 priv fn filter_serial(width: u64,height: u64,albedo: [f32],normal: [f32],depth: [f32],passes: u64,
                       sigma_color: f32,sigma_normal: f32,sigma_depth: f32,mut pixels: Vec<f32>,
                       mut variance: Vec<f32>,mut scratch: WaveletScratch) {
     let n = width*height
-    resize_f32(mut scratch.rgb,3*n)
-    resize_f32(mut scratch.variance,n)
+    resize_f32(mut scratch.next,4*n)
     resize_f32(mut scratch.smooth,n)
-    // Larger strides sample only the centre and can overflow the step.
-    let step = 1i64
     let sig_n = std.num.max(1.0f32,sigma_normal)
     let inv_sd2 = 1.0/std.num.max(1.0e-6f32,sigma_depth*sigma_depth)
+    let step = 1i64
     for _ in 0..std.num.min(passes,32u64) {
-        blur_into(variance,width,height,mut scratch.smooth)
-        atrous_svgf_pass(pixels,mut scratch.rgb,albedo,normal,depth,variance,mut scratch.variance,
+        blur_into(variance,width,height,0,mut scratch.smooth)
+        atrous_svgf_pass(pixels,mut scratch.next,albedo,normal,depth,variance,
                          width,height,step,sigma_color,sig_n,inv_sd2,scratch.smooth,0)
-        std.mem.swap(mut pixels,mut scratch.rgb)
-        std.mem.swap(mut variance,mut scratch.variance)
+        std.slice.copy_from(mut pixels,scratch.next[..3*n])
+        std.slice.copy_from(mut variance,scratch.next[3*n..])
         step *= 2
     }
 }
 
-// Each band reads the full previous level, including the halo across
-// its boundaries. Every pixel uses the scalar tap order at every level.
-priv fn wavelet_bands(a: AovBuffers,src: [f32],mut dst: [f32],variance: [f32],mut next: [f32],
-                      step: i64,color: f32,normal: f32,inv_depth: f32) needs { std.tasks.Tasks } {
-    let smooth = blur_variance_3x3(variance,a.width,a.height)
-    let bands = Vec.new<u64>()
-    let y = 0u64
-    while y < a.height { bands.push(y); y += 16 }
-    let results = std.tasks.par_map_dynamic(bands,1) { start =>
-        let n = a.width*std.num.min(16u64,a.height-start)
-        let rgb = Vec.filled<f32>(3*n,0.0)
-        let v = Vec.filled<f32>(n,0.0)
-        atrous_svgf_pass(src,mut rgb,a.albedo,a.normal,a.depth,variance,mut v,a.width,a.height,
-                         step,color,normal,inv_depth,smooth,start)
-        (rgb,v)
+// Each band reads the previous level including its halo. Commit a level
+// only after all readers finish. The same two buffers serve every pass.
+priv fn filter_spatial(width: u64,height: u64,albedo: [f32],normal: [f32],depth: [f32],passes: u64,
+                       sigma_color: f32,sigma_normal: f32,sigma_depth: f32,mut pixels: Vec<f32>,
+                       mut variance: Vec<f32>,mut scratch: WaveletScratch) needs { std.tasks.Tasks } {
+    let n = width*height
+    if n < 4096 || std.tasks.Tasks.width() < 2 {
+        filter_serial(width,height,albedo,normal,depth,passes,sigma_color,sigma_normal,sigma_depth,
+                      mut pixels,mut variance,mut scratch)
+        return
     }
-    for k in 0..bands.len() {
-        let begin = bands[k]*a.width
-        let end = begin+results[k].1.len()
-        std.slice.copy_from(mut dst[3*begin..3*end],results[k].0)
-        std.slice.copy_from(mut next[begin..end],results[k].1)
-    }
-}
-
-/// Pooled spatial variance-guided filter, with identical accumulation order.
-pub fn denoise_atrous_svgf_parallel(aovs: AovBuffers,passes: u64,sigma_color: f32,sigma_normal: f32,
-                                    sigma_depth: f32) -> Vec<f32> needs { std.tasks.Tasks } {
-    let n = aovs.width*aovs.height
-    if n < 4096 || aovs.width < 3 || aovs.height < 3 || std.tasks.Tasks.width() < 2 ||
-        aovs.variance.len() != n || sigma_color <= 0.0 || passes == 0 {
-        return denoise_atrous_svgf(aovs,passes,sigma_color,sigma_normal,sigma_depth)
-    }
-    assert aovs.beauty.len() == 3*n && aovs.albedo.len() == 3*n && aovs.normal.len() == 3*n && aovs.depth.len() == n
-    let a = aovs.beauty.clone()
-    let b = Vec.filled<f32>(3*n,0.0)
-    let va = estimate_variance(aovs,sigma_depth)
-    let vb = Vec.filled<f32>(n,0.0)
-    let levels = std.num.min(passes,32u64)
-    let normal = std.num.max(1.0f32,sigma_normal)
-    let inv_depth = 1.0/std.num.max(1.0e-6f32,sigma_depth*sigma_depth)
+    resize_f32(mut scratch.next,4*n)
+    resize_f32(mut scratch.smooth,n)
+    let rows = 8u64
+    let band = rows*width
+    let sig_n = std.num.max(1.0f32,sigma_normal)
+    let inv_sd2 = 1.0/std.num.max(1.0e-6f32,sigma_depth*sigma_depth)
+    // Larger strides sample only the centre and can overflow the step.
     let step = 1i64
-    for pass in 0..levels {
-        if pass%2 == 0 {
-            wavelet_bands(aovs,a,mut b,va,mut vb,step,sigma_color,normal,inv_depth)
-        } else {
-            wavelet_bands(aovs,b,mut a,vb,mut va,step,sigma_color,normal,inv_depth)
+    for _ in 0..std.num.min(passes,32u64) {
+        std.tasks.par_for_chunks_mut(mut scratch.smooth,band) { k,mut dst =>
+            blur_into(variance,width,height,k*rows,mut dst)
+        }
+        let stride = step
+        let smooth = scratch.smooth.view_of()
+        std.tasks.par_for_chunks_mut(mut scratch.next,4*band) { k,mut dst =>
+            atrous_svgf_pass(pixels,mut dst,albedo,normal,depth,variance,
+                             width,height,stride,sigma_color,sig_n,inv_sd2,smooth,k*rows)
+        }
+        let pos = 0u64
+        while pos < n {
+            let end = std.num.min(n,pos+band)
+            let split = 4*pos+3*(end-pos)
+            std.slice.copy_from(mut pixels.slice_mut(3*pos,3*end),scratch.next[4*pos..split])
+            std.slice.copy_from(mut variance.slice_mut(pos,end),scratch.next[split..4*end])
+            pos = end
         }
         step *= 2
     }
-    if levels%2 == 1 { b } else { a }
 }

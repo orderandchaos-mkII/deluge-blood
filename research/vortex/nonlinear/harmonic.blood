@@ -1,0 +1,85 @@
+// Secondary verification added after the target comparison. The analytic
+// coefficient is obtained from the first variation of the normal derivative.
+// See README.md for the expansion and the independent time-domain solution.
+namespace surface
+
+@derive(Copy)
+priv struct Forced {
+    w2: f64
+    constant: f64
+    cosine: f64
+}
+
+priv fn second_harmonic(t: Tank) -> Forced {
+    let k = std.f64.PI
+    let e = std.f64.exp(4.0*k*t.depth)
+    let lambda = 2.0*k*(e-1.0)/(e+1.0)
+    let w2 = lambda*(t.gravity+4.0*k*k*t.capillary)
+    let constant = lambda*(1.0+k*k*t.launch*t.launch)/8.0
+    let cosine = constant+k*k*t.launch-0.5*lambda
+    assert w2 > 0.0 && std.f64.abs(w2-4.0) > 0.1
+    Forced { w2,constant,cosine }
+}
+
+priv fn prediction(p: Forced,time: f64) -> f64 {
+    let natural = std.f64.cos(std.f64.sqrt(p.w2)*time)
+    p.constant*(1.0-natural)/p.w2+p.cosine*(std.f64.cos(2.0*time)-natural)/(p.w2-4.0)
+}
+
+// Error in the cos(2 pi x) coefficient divided by the square of the
+// launch amplitude. This harmonic is absent from the linear solution.
+priv fn check_harmonic(t: Tank,p: Forced,a: f64,steps: u64) -> f64 {
+    let b = basis_for(12,t)
+    let q = start(b,a)
+    let dt = 2.0*std.f64.PI/steps.to_f64()
+    let worst = 0.0f64
+    assert steps%64 == 0 && steps > 0
+    for j in 1..65u64 {
+        for i in 0..(steps/64) { q = surface_step(b,q,dt) }
+        let sum = 0.0f64
+        for i in 0..b.n { sum += q.eta[i]*b.cosine[i][2] }
+        let actual = 2.0*sum/(b.n.to_f64()*a*a)
+        let expected = prediction(p,std.f64.PI*j.to_f64()/32.0)
+        assert std.f64.is_finite(actual) && std.f64.is_finite(expected)
+        worst = std.num.max(worst,std.f64.abs(actual-expected))
+    }
+    worst
+}
+
+priv fn harmonics() -> str {
+    let out = "n\thalf_layers\tforce\tsecond_frequency_squared\tmax_error_001\tmax_error_0005\tratio\tfine_error_0005\n"
+    for n in [16u64,24] {
+        for layers in [n,n+1] {
+            for kind in 0..3u64 {
+                let t = tank(n,layers,kind)
+                let p = second_harmonic(t)
+                let first = check_harmonic(t,p,0.001,1024)
+                let last = check_harmonic(t,p,0.0005,1024)
+                let fine = check_harmonic(t,p,0.0005,2048)
+                assert first > 0.0 && last > 0.0
+                // Regression tolerances for this diagnostic, set after the
+                // initial comparison. The leading omitted term scales as a^2.
+                assert last/first > 0.2 && last/first < 0.30 && fine < 0.00015
+                assert std.f64.abs(fine-last) < 0.01*last
+                out.push("$n\t$layers\t${FORCES[kind]}\t${p.w2}\t$first\t$last\t${last/first}\t$fine\n")
+            }
+        }
+    }
+    out
+}
+
+test "the predicted second wave obeys the forced equation and its starting values" {
+    for kind in 0..3u64 {
+        let p = second_harmonic(tank(16,17,kind))
+        assert prediction(p,0.0) == 0.0
+        let dx = 0.0001f64
+        assert prediction(p,dx) == prediction(p,-dx)
+        for j in 0..9u64 {
+            let x = j.to_f64()*std.f64.PI/4.0
+            let h = prediction(p,x)
+            let d2 = (prediction(p,x+dx)+prediction(p,x-dx)-2.0*h)/(dx*dx)
+            let rhs = p.constant+p.cosine*std.f64.cos(2.0*x)
+            assert std.f64.abs(d2+p.w2*h-rhs) < 5.0e-6
+        }
+    }
+}

@@ -1,0 +1,98 @@
+namespace vortex
+
+priv fn schedule(mode: str) -> deluge.Schedule fails { std.Malformed } {
+    if mode == "release" { return .Release }
+    if mode == "first" { return .MoveFirst }
+    if mode == "extrapolate" { return .Extrapolate }
+    if mode == "history" || mode == "quadratic" || mode == "tent" { return .History }
+    if mode == "velocity" { return .HistoryV }
+    fail std.Malformed { at:2 }
+}
+
+priv fn domain_policy(name: str) -> deluge.DomainProbe fails { std.Malformed } {
+    if name == "volume" { return .Volume }
+    if name == "full" { return .Full }
+    if name == "known" { return .Known }
+    if name == "prior" { return .Prior }
+    if name == "core" { return .Core }
+    if name == "patched" { return .Patched }
+    if name == "filled" { return .Filled }
+    if name == "advected" { return .Advected }
+    if name == "repair" { return .Repair }
+    if name == "exact" { return .Exact }
+    if name == "memory" { return .Memory }
+    if name == "laplace" { return .Laplace }
+    if name == "weak" { return .Weak }
+    fail std.Malformed { at:3 }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    if args.len() != 6 { fail std.Malformed { at:args.len() } }
+    let n = std.num.parse_u64(args[0])?
+    let seed = std.num.parse_u64(args[1])?
+    let mode = args[2]
+    let policy = args[3]
+    let test_flow = args[4]
+    let div = std.num.parse_u64(args[5])?
+    let order = schedule(mode)?
+    let probe = domain_policy(policy)?
+    if n < 16 || n > 128 || n%8 != 0 { fail std.Malformed { at:0 } }
+    if div != 4 && div != 8 && div != 16 { fail std.Malformed { at:5 } }
+    let a = Flow {}
+    if test_flow == "stretch" { a.q = 2.0 }
+    else if test_flow == "reverse" { a.sign = -1.0 }
+    else if test_flow == "decay" { a.nu = 0.00390625 }
+    else if test_flow != "unit" { fail std.Malformed { at:4 } }
+    let g = deluge.Grid.new(0.25,1.0,1.0,1.0/n.to_f32())
+    let opt = deluge.Options { probe,gravity:0.0,advection:.Midpoint,transfer:.Apic,
+        viscosity:a.nu.to_f32(),ghost_surface:true,preconditioner:.Multigrid,
+        relative_tolerance:1.0e-5,absolute_tolerance:1.0e-9,max_iterations:160 }
+    if mode == "quadratic" { opt.kernel = .Quadratic }
+    if mode == "tent" { opt.kernel = .Tent }
+    if seed != 0 { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    let cells = n*n*n/4
+    let s = deluge.Solver.new(g,8*cells,opt)
+    s.seed { _,y,z =>
+        let q = field(a,y.to_f64(),z.to_f64(),1.0)
+        .Some([0.0f32,q[0].to_f32(),q[1].to_f32()])
+    }
+    assert s.particles.len() == 8*cells
+    let label = Vec.with_capacity<f64>(8*cells)
+    for i in 0..8*cells {
+        let p = s.particles.at(i)
+        label.push(field(a,p.y.to_f64(),p.z.to_f64(),1.0)[2])
+    }
+    let trial = deluge.VortexTrial.new()
+    let before = Vec.with_capacity<f32>(24*cells)
+    s.positions(mut before)
+    let initial = measure(s,a,label,before)
+    assert initial.error < 0.0000001 && initial.stream == 0.0
+    let target = 0.125*(a.p*a.p+a.q*a.q)/std.f64.pow(std.num.max(a.p,a.q),2.0)
+    assert std.f64.abs(initial.energy-target) < 0.003
+    let dt = g.h/div.to_f32()
+    let missing = 0u64
+    let residual = 0.0f32
+    let peak = 0.0f32
+    for j in 1..5u64 {
+        let tick = j*div*n/2
+        while s.tick < tick {
+            if s.tick+1 == tick { s.positions(mut before) }
+            trial.advance(mut s,dt,order)
+            assert s.wet <= cells && s.particles.len() == 8*cells
+            if policy == "full" || policy == "known" || policy == "exact" { assert s.wet == cells }
+            missing = std.num.max(missing,cells-s.wet)
+            assert std.f32.is_finite(s.stats.final_rms)
+            residual = std.num.max(residual,s.stats.final_rms)
+            let speed = s.speed()
+            assert std.f32.is_finite(speed)
+            peak = std.num.max(peak,speed)
+        }
+        assert std.f64.abs(s.time-0.5*j.to_f64()) < 0.000001
+        let m = measure(s,a,label,before)
+        let energy = m.energy/initial.energy
+        let expected = decay(a,s.time)*decay(a,s.time)
+        let cfl = std.num.max(peak*dt/g.h,trial.peak_move)
+        std.sys.Stdio.write_out("$n\t$seed\t$mode\t$policy\t$test_flow\t$div\t$j\t${s.tick}\t${s.time}\t${s.particles.len()}\t$missing\t${m.error}\t${m.grid}\t${m.previous}\t${m.maximum}\t${m.cross}\t${m.stream}\t$energy\t$expected\t${m.divergence}\t$residual\t$peak\t$cfl\n")?
+    }
+}

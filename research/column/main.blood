@@ -1,0 +1,175 @@
+// Independent reduction of the released water clients' six-place measurements.
+namespace station
+
+// Table 2. Rectangular reservoir with height 2a, a = 2 1/4 inches.
+// Values are in hundredths. Blank entries at the later station are left out.
+priv const NEAR: [u64;9] = [238,240,247,255,257,260,263,266,250]
+priv const FAR: [u64;7] = [313,321,338,337,346,341,335]
+priv const ORIGINAL: [f64;5] = [1.320,2.140,0.806,0.500,0.306]
+priv const BANDS: [f64;5] = [0.16,0.14,0.05,0.05,0.05]
+priv const METHODS: [str;3] = ["APIC","FLIP98","filtered"]
+priv const SIZES: [u64;3] = [12,24,48]
+
+priv fn interval(values: [u64],omit: u64) -> f64 {
+    let n = 0u64
+    let sum = 0u64
+    for i in 0..values.len() {
+        if i == omit { continue }
+        n += 1
+        sum += values[i]
+    }
+    assert n > 0 && sum > 119*n
+    (sum-119*n).to_f64()/(100*n).to_f64()
+}
+
+priv fn alternative() -> [f64;5] {
+    let first = 0.83+(1.0-0.93)*(0.78-0.83)/(1.08-0.93)
+    [interval(NEAR,9),interval(FAR,7),first,0.5,first-0.5]
+}
+
+priv fn closest(times: [f64;3],target: f64) -> u64 {
+    let best = 10.0f64
+    let winner = 3u64
+    for j in 0..3u64 {
+        let d = std.f64.abs(times[j]-target)
+        if d < best-1.0e-12 {
+            best = d
+            winner = j
+        } else if std.f64.abs(d-best) <= 1.0e-12 { winner = 3 }
+    }
+    winner
+}
+
+priv fn label(i: u64) -> str { if i < 3 { METHODS[i] } else { "tie" } }
+
+priv fn rank(mut out: str,id: str,times: [f64;3]) {
+    let base = closest(times,ORIGINAL[0])
+    let alt = closest(times,interval(NEAR,9))
+    let votes = [0u64;4]
+    for i in 0..9u64 {
+        let k = closest(times,interval(NEAR,i))
+        votes[k] += 1
+    }
+    out.push("$id\t${label(base)}\t${label(alt)}")
+    for v in votes { out.push("\t$v") }
+    out.push("\n")
+}
+
+priv fn parse(cols: [str],offset: u64) -> [f64;5] fails { std.Malformed } {
+    let values = [0.0f64;5]
+    for k in 0..5u64 {
+        let v = std.num.parse_f64(cols[offset+k])?
+        if !(v > 0.0 && v <= 5.0) { fail std.Malformed { at:k } }
+        values[k] = v
+    }
+    if values[0] >= values[1] || std.f64.abs(values[2]-values[3]-values[4]) > 1.51e-6 {
+        fail std.Malformed { at:offset }
+    }
+    values
+}
+
+priv fn obtain(slice: [str],square: [str],filtered: [str],wide: bool,i: u64,j: u64) -> [f64;5] fails { std.Malformed } {
+    let n = SIZES[i]
+    if j == 2 {
+        let row = if wide { 2u64 } else { 1u64 }
+        let width = if wide { n } else { 8u64 }
+        let r = std.text.split(filtered[row],",")
+        if r.len() != 8 || r[0] != "$n" || r[1] != "$width" || r[7] != "true" {
+            fail std.Malformed { at:row }
+        }
+        return parse(r,2)?
+    }
+    let transfer = if j == 0 { "APIC" } else { "FLIP" }
+    if wide {
+        let row = 1+2*i+j
+        let r = std.text.split(square[row],",")
+        if r.len() != 12 || r[0] != transfer || r[1] != "$n" || r[2] != "${16*n*n*n}" {
+            fail std.Malformed { at:row }
+        }
+        return parse(r,3)?
+    }
+    let row = 10+i-3*j
+    let r = std.text.split(slice[row]," ")
+    if r.len() != 13+j || r[0] != "Water" || r[1] != transfer || r[2+j] != "$n" ||
+       (j == 1 && r[2] != "0.98") { fail std.Malformed { at:row } }
+    let values = parse(r,3+j)?
+    for k in 0..5u64 {
+        let reported = std.num.parse_f64(r[8+j+k])?
+        let from_print = 100.0*(values[k]/ORIGINAL[k]-1.0)
+        // Allow half a last digit in both columns when cross-checking.
+        if !(std.f64.abs(reported-from_print) <= 0.000501+0.00005/ORIGINAL[k]) { fail std.Malformed { at:row } }
+    }
+    values
+}
+
+priv fn score(mut out: str,ref: [f64;5],values: [f64;5]) {
+    let pass = true
+    for k in 0..5u64 {
+        let diff = values[k]/ref[k]-1.0
+        out.push("\t${100.0*diff}")
+        if std.f64.abs(diff) > BANDS[k] { pass = false }
+    }
+    out.push("\t$pass")
+}
+
+priv fn save(root: str,file: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    std.sys.Fs.write_atomic("$root/$file",bytes)?
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    assert args.len() == 2
+    let dir = args[0]
+    let slice = std.text.lines(std.sys.Fs.read_text("$dir/slice.txt")?)
+    let square = std.text.lines(std.sys.Fs.read_text("$dir/square.csv")?)
+    if square.len() != 7 || slice.len() != 13 ||
+       square[0] != "mode,cells,markers,tip3,tip411,H1,H2,fall,median3,median411,peak_rms_fraction,peak_box_fraction" ||
+       slice[0] != "case mode cells ΔT(3) ΔT(4.11) H(1) H(2) ΔH and signed errors (%)" { fail std.Malformed { at:0 } }
+    let alt = alternative()
+    let result = "domain\tcells\tmethod\ttip3\ttip411\tH1\tH2\tfall"
+    for name in ["benchmark","alternative"] {
+        for key in ["tip3","tip411","H1","H2","fall"] { result.push("\t${name}_${key}_pct") }
+        result.push("\t${name}_pass")
+    }
+    result.push("\n")
+    let ranks = "domain\tcells\tbenchmark_closest\talternative_closest\tomissions_apic\tomissions_flip98\tomissions_filtered\tomissions_tied\n"
+    for wide in [false,true] {
+        let domain = if wide { "square" } else { "slice" }
+        for i in 0..3u64 {
+            let n = SIZES[i]
+            let more = std.text.lines(std.sys.Fs.read_text("$dir/filtered$n.csv")?)
+            if more.len() != 3 || more[0] != "cells,width_cells,tip3,tip411,H1,H2,fall,within_bands" {
+                fail std.Malformed { at:0 }
+            }
+            let id = "$domain\t$n"
+            let times = [0.0f64;3]
+            for method in 0..3u64 {
+                let values = obtain(slice,square,more,wide,i,method)?
+                times[method] = values[0]
+                result.push("$id\t${METHODS[method]}")
+                for v in values { result.push("\t$v") }
+                score(mut result,ORIGINAL,values)
+                score(mut result,alt,values)
+                result.push("\n")
+            }
+            rank(mut ranks,id,times)
+        }
+    }
+    save(args[1],"scores.tsv",result)?
+    save(args[1],"closest.tsv",ranks)?
+}
+
+test "printed arithmetic and missing entries use their own denominators" {
+    let x = alternative()
+    assert std.f64.abs(x[0]-1205.0/900.0) < 1.0e-14 && x[1] == ORIGINAL[1]
+    assert std.f64.abs(x[2]-121.0/150.0) < 1.0e-14 && x[3] == 0.5
+    assert std.f64.abs(x[4]-23.0/75.0) < 1.0e-14
+    assert interval(NEAR,0) == 1.3575 && interval(NEAR,7) == 1.3225
+}
+
+test "tied errors have an explicit category" {
+    assert closest([1.31,1.33,1.4],1.32) == 3
+    assert closest([1.31,1.33,1.32],1.32) == 2
+}

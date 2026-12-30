@@ -1,0 +1,95 @@
+namespace surface
+
+priv fn median(mut x: [f64]) -> f64 {
+    assert !x.is_empty()
+    for i in 1..x.len() {
+        let v = x[i]
+        let j = i
+        while j > 0 && x[j-1] > v {
+            x[j] = x[j-1]
+            j -= 1
+        }
+        x[j] = v
+    }
+    0.5*(x[(x.len()-1)/2]+x[x.len()/2])
+}
+
+priv fn which(left: f64,right: f64) -> str {
+    if left > right { "lower" } else if left == right { "tie" } else { "higher" }
+}
+
+// For two RMS scores, changing the reference can change their difference
+// by at most twice the RMS shift of the target (plus rounding allowance).
+priv fn stable(left: f64,right: f64,shift: f64) -> bool {
+    std.f64.abs(left-right) > 2.0*shift+2.0e-12
+}
+
+priv fn detail(rows: [Pair]) -> str {
+    let result = "comparison\tn\thalf_layers\tforce\tseed\tmetric\tlinear_base\tlinear_alt\tnonlinear_base\tnonlinear_alt\ttarget_rms_shift\tlinear_result\tnonlinear_result\tstable_by_bound\tclose\n"
+    for r in rows {
+        for k in 0..2u64 {
+            let a = r.left.linear[k]
+            let b = r.right.linear[k]
+            let c = r.left.corrected[k]
+            let d = r.right.corrected[k]
+            let shift = r.shift[k]
+            let fixed = stable(a,b,shift)
+            let close = std.f64.abs(c-d) <= 1.0e-8
+            let before = which(a,b)
+            let after = which(c,d)
+            assert !fixed || before == after
+            result.push("${STUDIES[r.comparison]}\t${r.g.n}\t${r.g.layers}\t${FORCES[r.g.force]}\t${r.seed}\t${METRICS[k]}")
+            result.push("\t$a\t$b\t$c\t$d\t$shift\t$before\t$after\t$fixed\t$close\n")
+        }
+    }
+    result
+}
+
+priv fn summaries(rows: [Pair]) -> str {
+    let table = "comparison\tforce\tplacement\tmetric\tpairs\tlinear_base\tlinear_alt\tnonlinear_base\tnonlinear_alt\tlinear_lower\tlinear_tie\tnonlinear_lower\tnonlinear_tie\tchanged\tstable_by_bound\tclose\n"
+    for which_test in 0..3u64 {
+        for group in ["all","gravity","capillary","both"] {
+            for layout in ["all","lattice","jitter"] {
+                for k in 0..2u64 {
+                    let a = Vec.new<f64>()
+                    let b = Vec.new<f64>()
+                    let c = Vec.new<f64>()
+                    let d = Vec.new<f64>()
+                    let count = [0u64;7]
+                    for r in rows {
+                        if r.comparison != which_test || (group != "all" && group != FORCES[r.g.force]) { continue }
+                        if layout != "all" && (layout == "lattice") != (r.seed == 0) { continue }
+                        let u = r.left.linear[k]
+                        let v = r.right.linear[k]
+                        let l = r.left.corrected[k]
+                        let h = r.right.corrected[k]
+                        if v < u { count[0] += 1 }
+                        if v == u { count[1] += 1 }
+                        if h < l { count[2] += 1 }
+                        if h == l { count[3] += 1 }
+                        if which(u,v) != which(l,h) { count[4] += 1 }
+                        if stable(u,v,r.shift[k]) { count[5] += 1 }
+                        if std.f64.abs(l-h) <= 1.0e-8 { count[6] += 1 }
+                        a.push(u)
+                        b.push(v)
+                        c.push(l)
+                        d.push(h)
+                    }
+                    table.push("${STUDIES[which_test]}\t$group\t$layout\t${METRICS[k]}\t${a.len()}")
+                    for v in [median(mut a),median(mut b),median(mut c),median(mut d)] { table.push("\t$v") }
+                    for v in count { table.push("\t$v") }
+                    table.push("\n")
+                }
+            }
+        }
+    }
+    table
+}
+
+test "insufficient margin alone does not mean that the ordering reverses" {
+    assert which(0.4,0.3) == "lower" && which(0.4,0.4) == "tie" && which(0.3,0.4) == "higher"
+    assert !stable(0.4,0.3,0.05) && !stable(0.4,0.4,0.0)
+    assert stable(0.4,0.3,0.04) && stable(0.3,0.4,0.04)
+    let a = [0.1f64,0.6,0.2,0.9]
+    assert median(mut a) == 0.4
+}

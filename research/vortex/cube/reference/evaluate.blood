@@ -1,0 +1,119 @@
+namespace series
+
+// Collapse reflected modes to the positive octant and evaluate by
+// three separable sums. A component is sine in its normal coordinate
+// and cosine in both transverse coordinates, sampled at its MAC faces.
+priv fn evaluate(s: Series,n: u64,tau: f64,order: u64) -> Vec<f64> {
+    let r = order+2
+    let out = Vec.filled<f64>(3*n*n*n,0.0)
+    let mode = Vec.filled<[f64;3]>(r*r*r,[0.0;3])
+    let factor = 1.0f64
+    for j in 0..order+1 {
+        for p in s.terms[j] {
+            let k = p.k
+            if k[0] < 0.0 || k[1] < 0.0 || k[2] < 0.0 { continue }
+            let slot = k[0].to_u64()+r*(k[1].to_u64()+r*k[2].to_u64())
+            let weight = factor
+            for w in k { if w > 0.0 { weight *= 2.0 } }
+            for a in 0..3u64 { mode[slot][a] += weight*p.a[a] }
+        }
+        factor *= tau
+    }
+    let normal = Vec.filled<f64>(n*r,0.0)
+    let across = Vec.filled<f64>(n*r,0.0)
+    for i in 0..n {
+        for j in 0..r {
+            let u = std.f64.PI*j.to_f64()/n.to_f64()
+            normal[r*i+j] = std.f64.sin(u*i.to_f64())
+            across[r*i+j] = std.f64.cos(u*(i.to_f64()+0.5))
+        }
+    }
+    let line = Vec.filled<f64>(r*r*n,0.0)
+    let plane = Vec.filled<f64>(r*n*n,0.0)
+    for a in 0..3u64 {
+        for k in 0..r {
+            for j in 0..r {
+                for x in 0..n {
+                    let v = 0.0f64
+                    for i in 0..r {
+                        let phi = if a == 0 { normal[r*x+i] } else { across[r*x+i] }
+                        v += mode[i+r*(j+r*k)][a]*phi
+                    }
+                    line[x+n*(j+r*k)] = v
+                }
+            }
+        }
+        for k in 0..r {
+            for y in 0..n {
+                for x in 0..n {
+                    let v = 0.0f64
+                    for j in 0..r {
+                        let phi = if a == 1 { normal[r*y+j] } else { across[r*y+j] }
+                        v += line[x+n*(j+r*k)]*phi
+                    }
+                    plane[x+n*(y+n*k)] = v
+                }
+            }
+        }
+        for z in 0..n {
+            for y in 0..n {
+                for x in 0..n {
+                    let v = 0.0f64
+                    for k in 0..r {
+                        let phi = if a == 2 { normal[r*z+k] } else { across[r*z+k] }
+                        v += plane[x+n*(y+n*k)]*phi
+                    }
+                    out[3*(x+n*(y+n*z))+a] = v
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn check_direct(s: Series,values: [f64],n: u64,tau: f64,order: u64) -> f64 {
+    let worst = 0.0f64
+    for offset in [[0u64,1,0],[1,3,2],[n/2,n/3,2*n/3],[n-1,n-3,n-2]] {
+        for a in 0..3u64 {
+            let p = [0.0f64;3]
+            for d in 0..3u64 {
+                let t = if d == a { 0.0f64 } else { 0.5f64 }
+                p[d] = std.f64.PI*(offset[d].to_f64()+t)/n.to_f64()
+            }
+            let full = 0.0f64
+            let power = 1.0f64
+            for j in 0..order+1 {
+                full += power*direct(s.terms[j],p)[a]
+                power *= tau
+            }
+            let face = 3*(offset[0]+n*(offset[1]+n*offset[2]))+a
+            worst = std.num.max(worst,std.f64.abs(full-values[face]))
+        }
+    }
+    worst
+}
+
+priv fn difference(lo: [f64],hi: [f64]) -> (f64,f64) {
+    assert lo.len() == hi.len()
+    let diff = 0.0f64
+    let norm = 0.0f64
+    let vertical = 0.0f64
+    let ref_z = 0.0f64
+    for i in 0..hi.len() {
+        let d = lo[i]-hi[i]
+        diff += d*d
+        norm += hi[i]*hi[i]
+        if i%3 == 2 {
+            vertical += d*d
+            ref_z += hi[i]*hi[i]
+        }
+    }
+    assert norm > 0.0 && ref_z > 0.0
+    (std.f64.sqrt(diff/norm),std.f64.sqrt(vertical/ref_z))
+}
+
+test "cube reference: separated evaluation agrees with every signed mode at staggered samples" {
+    let s = series(6)
+    let v = evaluate(s,8,0.44,6)
+    assert check_direct(s,v,8,0.44,6) < 1.0e-13
+}

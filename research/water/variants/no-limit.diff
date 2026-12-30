@@ -1,0 +1,11 @@
+--- a/fluid/volume.blood
++++ b/fluid/volume.blood
+@@ -68,7 +68,7 @@
+ priv fn scale_defects(mut s: Solver,dt: f32) {
+     let g = s.grid
+     let weighted = s.is_multiphase()
+-    let capillary = if s.config.surface_tension > 0.0 { std.f32.sqrt(s.config.surface_tension/g.h) } else { 0.0f32 }
++    let capillary = 0.0f32
+     for slot in s.active[..s.wet] {
+         let i = slot.to_u64()
+         let defect = s.surface_pressure.defect[i]

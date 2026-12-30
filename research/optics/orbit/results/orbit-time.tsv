@@ -1,0 +1,11 @@
+scene	setting	workers	refresh_ms	trace_ms	cached_ms	cached_over_refresh	cached_over_trace	faster_refresh	faster_trace	compared_with	cached_ratio	faster_control
+break	preview	12	92.0941	17.7413	23.3449	0.2384	1.1947	10	4	-	-	-
+break	fast	12	269.4933	64.0556	76.8690	0.3086	1.1172	10	3	standard	0.5805	10
+break	standard	12	257.9015	108.3792	137.4560	0.5165	1.2208	10	2	-	-	-
+break	final	12	729.7365	417.9132	437.9296	0.6348	1.0801	10	4	-	-	-
+break	detail	12	1285.1882	937.3376	962.4907	0.7579	1.0332	10	1	final	2.3644	0
+twist	preview	12	45.1952	10.9369	10.2938	0.2217	0.9143	10	6	-	-	-
+twist	fast	12	132.6856	45.0721	42.8362	0.3415	0.8274	10	6	standard	0.3488	10
+twist	standard	12	202.4221	111.0919	127.1088	0.5964	1.1407	10	3	-	-	-
+twist	final	12	529.9177	329.1851	342.4839	0.6439	1.0368	10	2	-	-	-
+twist	detail	12	914.3227	708.3562	773.4745	0.8149	1.0526	10	3	final	2.3196	0

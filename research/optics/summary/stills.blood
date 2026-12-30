@@ -1,0 +1,41 @@
+namespace comparison
+
+// Output order is fixed: six jobs for the crown, six for the collision,
+// then the exact reverse. Match the CRCs to the scoring input and to the
+// separate memory run for each original setting.
+priv fn stills_report(src: str,dst: str)
+        needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let q = std.text.lines(std.sys.Fs.read_text("$src/quality-1920.tsv")?)
+    let t = std.text.lines(std.sys.Fs.read_text("$src/stills.tsv")?)
+    let m = std.text.lines(std.sys.Fs.read_text("$src/memory.tsv")?)
+    assert q.len() == 15 && q[0] == "scene\tsetting\tlinear_rms\trgb_rms\tedge_rms\tlarge_pct\trgb_vs_A\trgb_vs_B\tcrc_png"
+    assert t.len() == 25 && t[0] == "order\tscene\tframe\twidth\tsetting\tworkers\tseconds\tmax_rss_bytes\tcrc_pfm\tcrc_png"
+    assert m.len() == 13
+    let out = "scene\tsetting\tseconds_up\tseconds_down\tpeak_MiB\trgb_rms\tedge_rms\n"
+    for s in 0..2u64 {
+        for j in 0..7u64 {
+            let p = std.text.split(q[1+s*7+j],"\t")
+            assert p.len() == 9 && p[0] == SHOTS[s] && p[1] == SETTINGS[j]
+            for k in 2..8u64 { let _ = value(p[k])? }
+            assert value(p[5])? <= 100.0 && std.num.parse_u64(p[8])? <= 4294967295
+            if j == 0 { assert p[7] == p[3] && value(p[6])? == 0.0; continue }
+            let i = s*6+j
+            let a = std.text.split(t[i],"\t")
+            let b = std.text.split(t[25-i],"\t")
+            assert a.len() == 10 && b.len() == 10 && a[0] == "up" && b[0] == "down"
+            for k in [1u64,2,3,4,5,8,9] { assert a[k] == b[k] }
+            assert a[1] == p[0] && a[2] == "3" && a[3] == "1920" && a[4] == p[1] && a[5] == "12"
+            assert value(a[6])? > 0.0 && value(b[6])? > 0.0 && value(a[7])? > 0.0 && value(b[7])? > 0.0
+            assert std.num.parse_u64(a[8])? <= 4294967295 && a[9] == p[8]
+            if j == 1 || j == 3 || j == 4 {
+                let idx = index_of(JOBS[6..],p[1])?
+                let ref = std.text.split(m[2+6*s+2*idx-s],"\t")
+                assert ref.len() == 8 && ref[0] == "shutter" && ref[1] == p[0] && ref[4] == p[1]
+                assert ref[6] == a[8] && ref[7] == a[9]
+            }
+            let peak = std.num.max(value(a[7])?,value(b[7])?)/1048576.0
+            out.push("${p[0]}\t${p[1]}\t${a[6]}\t${b[6]}\t${fixed(peak)}\t${fixed(value(p[3])?)}\t${fixed(value(p[4])?)}\n")
+        }
+    }
+    save("$dst/stills-summary.tsv",out)?
+}

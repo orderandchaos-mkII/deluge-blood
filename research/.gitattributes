@@ -1,0 +1,9 @@
+# Study manifests hash the exact bytes of inputs, code and results.
+* text=auto eol=lf
+*.gz binary
+*.png binary
+
+# A blank context line in a unified patch consists of one space.
+*.diff whitespace=-blank-at-eol
+# This frozen patch ends on such a context line.
+wave-components/components.diff whitespace=-blank-at-eol,-blank-at-eof

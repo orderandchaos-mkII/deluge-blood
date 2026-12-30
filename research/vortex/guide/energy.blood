@@ -1,0 +1,48 @@
+namespace guide
+
+priv fn meter(title: str,ratio: f64,target: f64,class_name: str) -> str {
+    let value = fixed(100.0*ratio,2)
+    let mark = fixed(100.0*target,2)
+    "<div class='measure $class_name'><span>$title</span><div class='track' aria-hidden='true'><i style='width:$value%'></i><b style='left:$mark%'></b></div><strong>$value%</strong></div>"
+}
+
+priv fn paired_metric(title: str,base: f64,trial: f64,unit: str) -> str {
+    "<div><dt>$title</dt><dd><span>${fixed(100.0*base,2)}$unit</span> → <strong>${fixed(100.0*trial,2)}$unit</strong></dd></div>"
+}
+
+priv fn energy_table(data: str) -> str fails { std.Malformed } {
+    let lines = std.text.lines(data)
+    if lines.len() != 9 || lines[0] != "flow\ttime\tpairs\texact_energy\tbase_energy\ttrial_energy\tbase_particle_l2\ttrial_particle_l2\tbase_face_l2\ttrial_face_l2\tbase_energy_error\ttrial_energy_error\tcloser_energy\tlower_particle_l2\tlower_face_l2" { fail std.Malformed { at:0 } }
+    let times = ["0.5","1.0","1.5","2.0"]
+    let out = choices("visc","Viscosity",["Off · Euler","On · Navier–Stokes"],1)
+    out.push(choices("time","Simulation time",times,3))
+    for i in 0..8u64 {
+        let kind = i/4
+        let q = i%4
+        let row = std.text.split(lines[i+1],"\t")
+        if row.len() != 15 || row[0] != ["unit","decay"][kind] || row[1] != times[q] || row[2] != "15" {
+            fail std.Malformed { at:i+1 }
+        }
+        let t = number(row[1])?
+        let target = number(row[3])?
+        let theory = if kind == 0 { 1.0f64 } else { std.f64.exp(-std.f64.PI*std.f64.PI*t/64.0) }
+        if std.f64.abs(theory-target) > 1.0e-7 { fail std.Malformed { at:i+1 } }
+        let baseline = number(row[4])?
+        let trial = number(row[5])?
+        let label = if kind == 0 { "Inviscid" } else { "Viscous" }
+        out.push("<div class='sample visc$kind time$q'><h3>$label roll at <i>t</i> = ${times[q]}</h3>")
+        out.push(meter("Exact",target,target,"ideal"))
+        out.push(meter("v1.2.3",baseline,target,"prior"))
+        out.push(meter("Trial",trial,target,"new"))
+        out.push("<dl class='readout'>")
+        out.push(paired_metric("Energy error · points",number(row[10])?,number(row[11])?,""))
+        out.push(paired_metric("Marker velocity error",number(row[6])?,number(row[7])?,"%"))
+        out.push(paired_metric("Grid velocity error",number(row[8])?,number(row[9])?,"%"))
+        out.push("</dl></div>")
+    }
+    out
+}
+
+test "a lone energy row cannot stand in for the two complete time series" {
+    assert (try energy_table("unit\t2.0\t15\t1.0\n")).is_err()
+}

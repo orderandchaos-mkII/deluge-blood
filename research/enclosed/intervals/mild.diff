@@ -1,0 +1,23 @@
+--- a/probe.blood.in
++++ b/probe.blood.in
+@@ -79,7 +79,7 @@
+ priv fn interval(mode: u64,step: u64,base: f32) -> f32 {
+     if mode == 0 { return base }
+     let length = if mode <= 2 { 8u64 } else { 1u64 }
+-    if step/length%2 == (mode-1)%2 { base*0.5 } else { base*1.5 }
++    if step/length%2 == (mode-1)%2 { base*0.75 } else { base*1.25 }
+ }
+ 
+ priv fn run(n: u64,seed: u64,rate: u64,mode: u64)
+@@ -153,9 +153,9 @@
+         for i in 0..16u64 {
+             let t = interval(mode,i,1.0)
+             total += t
+-            if t == 0.5 { small += 1 }
++            if t == 0.75 { small += 1 }
+             if mode != 0 {
+-                assert t == 0.5 || t == 1.5
++                assert t == 0.75 || t == 1.25
+                 assert t+interval(mode,i+(if mode <= 2 { 8u64 } else { 1u64 }),1.0) == 2.0
+             }
+         }

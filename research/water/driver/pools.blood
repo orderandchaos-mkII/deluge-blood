@@ -1,0 +1,188 @@
+// Only the build script selects a temporary change to the solver.
+namespace waves
+
+priv const POOL_HEADER: str = "mm\twidth\tn\thalf_layers\tlayout\tseed\tgravity\ttension\tviscosity\ttight\tsteps\tmarkers\tdt\tfirst\tpeak\tlast\trms\tdrift\tflux\treported\titerations\tpeak_iterations\tinitial_bias\n"
+
+@derive(Copy)
+priv struct PoolBox {
+    mm: u64 = 10
+    width: u64 = 4
+    n: u64 = 16
+    layers: u64 = 16
+    rate: u64 = 1
+}
+
+@derive(Copy)
+priv struct Physics {
+    gravity: bool = true
+    tension: bool = true
+    viscosity: bool = true
+    tight: bool = false
+}
+
+priv fn pool_grid(box: PoolBox) -> deluge.Grid {
+    let h = (box.mm.to_f32()/1000.0)/box.n.to_f32()
+    // Preserve the intended cell count across upward rounding in Grid.new.
+    let g = deluge.Grid.new((box.width.to_f32()-0.25)*h,(box.n.to_f32()-0.25)*h,(box.n.to_f32()-0.25)*h,h)
+    assert g.nx == box.width+4 && g.ny == box.n+4 && g.nz == box.n+4
+    g
+}
+
+priv fn pool_options(seed: u64,f: Physics) -> deluge.Options {
+    let opt = deluge.Options.water()
+    if seed == 0 { opt.seeding = .Lattice }
+    else { opt.seeding = .Stratified { seed,jitter:0.72 } }
+    if !f.gravity { opt.gravity = 0.0 }
+    if !f.tension { opt.surface_tension = 0.0 }
+    if !f.viscosity { opt.viscosity = 0.0 }
+    if f.tight {
+        opt.relative_tolerance = 1.0e-5
+        opt.absolute_tolerance = 1.0e-9
+        opt.max_iterations = 160
+    }
+    opt
+}
+
+priv fn pool_start(box: PoolBox,seed: u64,f: Physics) -> deluge.Solver {
+    start_layout(box,seed,f,"plain")
+}
+
+priv fn start_layout(box: PoolBox,seed: u64,f: Physics,design: str) -> deluge.Solver {
+    let g = pool_grid(box)
+    let count = box.width*box.n*4*box.layers
+    let opt = pool_options(seed,f)
+    if design == "half" {
+        assert seed != 0
+        opt.seeding = .Stratified { seed,jitter:0.36 }
+    }
+    let s = deluge.Solver.new(g,count,opt)
+    let depth = box.layers.to_f32()*0.5*g.h
+    s.seed { _,_,z => if z < depth { .Some([0.0,0.0,0.0]) } else { .None } }
+    assert s.particles.len() == count && s.speed() == 0.0
+    s
+}
+
+// Mean vertical position in cells and mean square speed of all markers.
+priv fn pool_sample(s: deluge.Solver) -> (f64,f64) {
+    let p = s.particles.view_of()
+    let z = 0.0f64
+    let v2 = 0.0f64
+    for i in 0..p.x.len() {
+        z += p.z[i].to_f64()
+        let u = p.vx[i].to_f64()
+        let v = p.vy[i].to_f64()
+        let w = p.vz[i].to_f64()
+        v2 += u*u+v*v+w*w
+    }
+    let count = p.x.len().to_f64()
+    assert count > 0.0 && s.particle_weights.is_empty()
+    (z/(count*s.grid.h.to_f64()),v2/count)
+}
+
+priv fn pool_case(box: PoolBox,seed: u64,f: Physics,design: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let s = start_layout(box,seed,f,design)
+    if design != "matrix" {
+        let fit = s.fit_initial(updates(design))
+        std.sys.Stdio.write_out("${fit.before}\t${fit.after}\t${fit.scatter}\t${fit.shift}\t${fit.clipped}\t")?
+    }
+    let reference = deluge.Solver.new(s.grid,0,deluge.Options.water())
+    let dt = (0.2*reference.step_bound(0.0,0.75))/box.rate.to_f32()
+    let steps = 100*box.rate
+    let volume = s.volume()
+    let count = s.particles.len()
+    let (start,speed0) = pool_sample(s)
+    assert speed0 == 0.0
+    let bias = start-0.25*box.layers.to_f64()
+    let first = 0.0f32
+    let peak = 0.0f32
+    let drift = 0.0f64
+    let sum = 0.0f64
+    let flux = 0.0f64
+    let reported = 0.0f32
+    let iterations = 0u64
+    let max_iterations = 0u64
+    for step in 0..steps {
+        assert dt <= s.step_bound(peak,0.75)
+        s.step(dt)
+        let speed = s.speed()
+        if step == 0 { first = speed }
+        peak = std.num.max(peak,speed)
+        let (z,v2) = pool_sample(s)
+        drift = std.num.max(drift,std.f64.abs(z-start))
+        sum += v2
+        let (net,_) = actual_flux(s)
+        flux = std.num.max(flux,net)
+        reported = std.num.max(reported,s.stats.final_rms)
+        iterations += s.stats.iterations
+        max_iterations = std.num.max(max_iterations,s.stats.iterations)
+        assert s.particles.len() == count && std.f32.is_finite(speed) && std.f64.is_finite(z)
+    }
+    let rms = std.f64.sqrt(sum/steps.to_f64())
+    assert std.f64.is_finite(rms) && s.volume() == volume && s.tick == steps
+    if !f.gravity && !f.tension { assert peak == 0.0 && rms == 0.0 && drift == 0.0 }
+    let layout = if design != "matrix" { design } else if seed == 0 { "lattice" } else { "jitter" }
+    let key = "${box.mm}\t${box.width}\t${box.n}\t${box.layers}\t$layout\t$seed"
+    let flags = "${f.gravity}\t${f.tension}\t${f.viscosity}\t${f.tight}"
+    let metrics = "$steps\t$count\t$dt\t$first\t$peak\t${s.speed()}\t$rms\t$drift"
+    std.sys.Stdio.write_out("$key\t$flags\t$metrics\t$flux\t$reported\t$iterations\t$max_iterations\t$bias\n")?
+}
+
+priv fn pool_matrix(id: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(POOL_HEADER)?
+    for layers in [16u64,17] {
+        let box = PoolBox { layers }
+        for tension in [true,false] {
+            for viscosity in [true,false] {
+                for tight in [false,true] {
+                    pool_case(box,id,Physics { tension,viscosity,tight },"matrix")?
+                }
+            }
+            pool_case(box,id,Physics { gravity:false,tension },"matrix")?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio,std.sys.Env } fails { std.sys.IoError,std.Overflow,std.Malformed } {
+    let args = std.os.args()
+    if args.len() == 2 && (args[0] == "placement" || args[0] == "transfer" || args[0] == "matrix") {
+        let seed = std.num.parse_u64(args[1])?
+        if seed >= 2147483646 { fail std.Malformed { at:1 } }
+        if args[0] == "placement" { placement_trial(seed)? }
+        else if args[0] == "transfer" { transfer_trial(seed)? }
+        else { pool_matrix(seed)? }
+        return
+    }
+    if !args.is_empty() && (args[0] == "response" || args[0] == "reversal" || args[0] == "refine") { response_run(args)?; return }
+    if !args.is_empty() && args[0] == "mix" { mixed_run(args)?; return }
+    fail std.Malformed { at:0 }
+}
+
+test "pool study holds volume and count constant across every switch" {
+    for seed in [0u64,42] {
+        for level in [16u64,17] {
+            let s = pool_start(PoolBox { layers:level },seed,Physics {})
+            let t = pool_start(PoolBox { layers:level },seed,Physics { gravity:false,tension:false,viscosity:false,tight:true })
+            assert s.volume() == t.volume()
+            let (x,a) = pool_sample(s)
+            let (y,b) = pool_sample(t)
+            assert x == y && a == 0.0 && b == 0.0
+            for i in 0..s.particles.len() {
+                let p = s.particles.at(i)
+                let q = t.particles.at(i)
+                assert p.x == q.x && p.y == q.y && p.z == q.z
+            }
+        }
+    }
+}
+
+test "pool study measures the RMS of a known marker field" {
+    let s = pool_start(PoolBox {},0,Physics {})
+    for i in 0..s.particles.len()/2 {
+        let p = s.particles.at(i)
+        p.vx = 3.0
+        p.vz = -4.0
+        s.particles.put(i,p)
+    }
+    let (_,v2) = pool_sample(s)
+    assert v2 == 12.5 && s.speed() == 5.0
+}

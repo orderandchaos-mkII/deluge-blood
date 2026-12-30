@@ -1,0 +1,31 @@
+namespace showcase
+
+// A single camera path, glass, floor, photon pattern and material for every recipe.
+priv const W: u64 = 320
+priv const H: u64 = 200
+
+priv fn recipe(mode: str,frame: u64) -> optics.RenderSettings fails { std.Malformed } {
+    let q: optics.Quality = if mode == "preview" { .Preview }
+        else if mode == "fast" || mode == "standard" { .Standard }
+        else { .Final }
+    let cfg = preset(q,mode)?
+    cfg.surface.floor = true
+    cfg.surface.smoothing = 10
+    cfg.surface.radius = 1.28
+    cfg.surface.centering = 0.54
+    cfg.transport.shadow_floor = 0.44
+    cfg.exposure.seed = 32119+151*frame
+    if mode == "target" || mode == "check" {
+        cfg.exposure.seed = if mode == "target" { 143909+353*frame } else { 205267+379*frame }
+        cfg.exposure.samples = 128
+        cfg.exposure.noise_limit = 0.0
+        cfg.denoise_passes = 0
+    }
+    cfg
+}
+
+priv fn save(name: str,linear: [f32],png: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for value in linear { assert std.f32.is_finite(value) }
+    std.sys.Fs.write_atomic("$name.pfm",optics.encode_pfm(linear,W,H))?
+    std.sys.Fs.write_atomic("$name.png",png)?
+}

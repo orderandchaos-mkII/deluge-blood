@@ -1,0 +1,97 @@
+namespace balance
+
+priv fn close(x: f64,y: f64) -> bool {
+    abs(x-y) <= 1.0e-12*(1.0+abs(x)+abs(y))
+}
+
+// All rest arms, including those with forces removed, share the water bound.
+priv fn check_rest(t: Table,placement: bool) {
+    for i in 0..t.rows.len() {
+        let h = get(t,i,"mm")/(1000.0*get(t,i,"n"))
+        let capillary = std.f64.sqrt(h*h*h/(2.0*std.f64.PI*0.0000728))
+        let gravity = std.f64.sqrt(0.75*h/9.81)
+        let duration = 20.0*std.num.min(capillary,gravity)
+        assert abs(get(t,i,"dt")*get(t,i,"steps")/duration-1.0) < 1.0e-6
+        let peak = get(t,i,"peak")
+        for key in ["first","last","rms","drift","flux","reported"] {
+            assert get(t,i,key) >= 0.0
+        }
+        for key in ["first","last","rms"] { assert get(t,i,key) <= peak*(1.0+1.0e-6) }
+        let bound = if get(t,i,"tight") == 1.0 { 160u64 } else { 60u64 }
+        let most = index(t,i,"peak_iterations")
+        let total = index(t,i,"iterations")
+        assert most <= bound && most <= total && total <= most*index(t,i,"steps")
+        if get(t,i,"gravity")+get(t,i,"tension") == 0.0 {
+            assert peak == 0.0 && get(t,i,"drift") == 0.0 && get(t,i,"flux") == 0.0
+        }
+        if placement {
+            let layout = index(t,i,"layout")
+            for key in ["before","after","scatter","shift","clips"] { assert get(t,i,key) >= 0.0 }
+            let passes = [0u64,0,0,1,4,16,64][layout]
+            assert index(t,i,"clips") <= passes*index(t,i,"markers")*3
+            assert get(t,i,"scatter") <= std.f64.sqrt(3.0)*0.241
+            if passes == 0 {
+                assert get(t,i,"before") == get(t,i,"after") && get(t,i,"shift") == 0.0
+            }
+        }
+    }
+}
+
+// Independent units and constants in f64. The driver calls the actual f32
+// step_bound and uses a duration rounded only when taking each step.
+priv fn check_schedule(t: Table,i: u64) {
+    let force = index(t,i,"force")
+    let g = if force == 1 { 0.0f64 } else { 9.81f64 }
+    let s = if force == 0 { 0.0f64 } else { 0.0000728f64 }
+    let k = std.f64.PI/0.01
+    let u = std.f64.exp(-std.f64.PI)
+    let th = (1.0-u)/(1.0+u)
+    let omega = std.f64.sqrt(k*(g+s*k*k)*th)
+    let period = 2.0*std.f64.PI/omega
+    assert abs(get(t,i,"period")/period-1.0) < 1.0e-6
+    let h = 0.01/get(t,i,"n")
+    let speed = 0.01*get(t,i,"amplitude")*omega/th
+    let dt = 1.5*h/(speed+std.f64.sqrt(speed*speed+3.0*h*g))
+    if s > 0.0 { dt = std.num.min(dt,std.f64.sqrt(h*h*h/(2.0*std.f64.PI*s))) }
+    let steps = std.num.max(192u64,std.f64.ceil(2.2*period/dt).to_u64())
+    assert index(t,i,"intervals") == steps*index(t,i,"rate")
+    let clock = get(t,i,"clock_error")
+    assert clock >= 0.0 && clock < 1.0e-9 && get(t,i,"peak") > 0.0
+    assert get(t,i,"strength") > 0.0 && abs(get(t,i,"lead")) <= 0.5
+}
+
+priv fn check_waves(t: Table) {
+    for i in 0..t.rows.len() {
+        check_schedule(t,i)
+        assert close(get(t,i,"height_error"),abs(get(t,i,"strength")-1.0))
+        assert close(get(t,i,"phase_error"),abs(get(t,i,"lead")))
+        let rms = get(t,i,"rms")
+        assert rms >= 0.0 && rms <= get(t,i,"maximum")
+        if index(t,i,"cycle") > 1 {
+            for key in ["peak","clock_error","maximum"] { assert get(t,i,key) >= get(t,i-1,key) }
+            let c = get(t,i,"cycle")
+            let prev = get(t,i-1,"rms")
+            assert c*rms*rms+1.0e-14 >= (c-1.0)*prev*prev
+        }
+    }
+}
+
+priv fn check_split(t: Table) {
+    for i in 0..t.rows.len() {
+        check_schedule(t,i)
+        for key in ["plus","minus","odd","even","zero","remainder","combined","subtracted","velocity"] {
+            assert get(t,i,key) >= 0.0
+        }
+        let a = get(t,i,"plus")
+        let b = get(t,i,"minus")
+        let c = get(t,i,"combined")
+        let d = get(t,i,"subtracted")
+        let o = get(t,i,"odd")
+        let e = get(t,i,"even")
+        let z = get(t,i,"zero")
+        let r = get(t,i,"remainder")
+        assert close(0.5*(a*a+b*b),o*o+e*e)
+        assert close(c*c,o*o+e*e) && close(d*d,o*o+r*r)
+        assert r <= e+z+1.0e-12 && abs(e-z) <= r+1.0e-12
+    }
+}

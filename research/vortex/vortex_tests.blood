@@ -1,0 +1,202 @@
+namespace deluge
+
+@derive(Copy,Eq,Hash)
+priv struct Neighbour {
+    cell: u64 = 0
+    kind: u64 = 0
+    obeys: bool = true
+}
+
+@derive(Copy,Eq)
+priv enum VaryNeighbour { Next, Toggle }
+@derive(Copy)
+priv struct MemoryProbe {}
+
+// One of the 27 old cells is liquid, air or a wall. Evaluate the actual
+// feedback from the previous classification before checking the next
+// case on the same storage.
+priv fn neighbourhood(mut s: Solver,a: Neighbour) -> bool {
+    let g = s.grid
+    let i = 4*(1+g.nx+g.slab)
+    let p = a.cell
+    let j = 3*(1+g.nx+g.slab)+p%3+((p/3)%3)*g.nx+(p/9)*g.slab
+    s.solid = g.boundary()
+    if a.kind == 2 { s.solid[j] = 1u8 }
+    for k in 0..g.size { s.occupied[k] = 1u8-s.solid[k] }
+    if a.kind == 1 { s.occupied[j] = 0u8 }
+    remember_liquid(mut s)
+    std.slice.fill(mut s.occupied,0u8)
+    prior_support(mut s)
+    let expect = a.kind == 0 || (a.kind == 2 && p != 13)
+    (s.occupied[i] != 0) == expect
+}
+
+impl verify.Model<Neighbour,VaryNeighbour> for MemoryProbe {
+    fn init(_m: MemoryProbe,mut out: Vec<Neighbour>) { out.push(Neighbour {}) }
+    fn actions(_m: MemoryProbe,_s: Neighbour,mut out: Vec<VaryNeighbour>) {
+        out.push(.Next)
+        out.push(.Toggle)
+    }
+    fn step(_m: MemoryProbe,a: Neighbour,op: VaryNeighbour) -> Option<Neighbour> {
+        let b = a
+        match op {
+            .Next => { b.cell = (a.cell+1)%27 },
+            .Toggle => { b.kind = (a.kind+1)%3 },
+        }
+        let g = Grid.new(5.0,5.0,5.0,1.0)
+        let s = Solver.new(g,0,Options { ghost_surface:true,probe:.Laplace })
+        s.surface_pressure.color = Vec.filled<f32>(g.size,0.0)
+        b.obeys = neighbourhood(mut s,a) && neighbourhood(mut s,b)
+        .Some(b)
+    }
+    fn check(_m: MemoryProbe,a: Neighbour,mut broken: Vec<verify.FailureId>) {
+        if !a.obeys { broken.push(verify.FailureId.invariant("previous_liquid",.Custom("crossed_air"))) }
+    }
+}
+
+test "vortex study: previous coverage respects every neighbouring air direction and box wall" {
+    let spec = verify.spec<MemoryProbe,Neighbour,VaryNeighbour>(MemoryProbe {})
+    let graph = spec.explore(verify.ExploreOptions { name:"coverage" })
+    assert graph.is_exhausted() && graph.states_len() == 81 && graph.generated_edges() == 162
+}
+
+test "vortex study: a one-cell air pocket and an open layer stay dry at rest" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let empty = g.cell(-0.0625,0.4375,0.3125)
+    let s = Solver.new(g,3072,Options { gravity:0.0,transfer:.Apic,advection:.Midpoint,
+                                       ghost_surface:true,probe:.Laplace })
+    s.seed { x,y,z =>
+        if z < 0.75 && g.cell(x,y,z) != empty { .Some([0.0,0.0,0.0]) } else { .None }
+    }
+    let t = VortexTrial.new()
+    for _ in 0..8u64 {
+        t.advance(mut s,0.002,.History)
+        assert s.particles.len() == 383*8 && s.wet == 383 && s.occupied[empty] == 0
+        assert s.speed() == 0.0 && s.study.voids.is_empty()
+        for i in 0..g.size {
+            let wet = s.solid[i] == 0 && i/g.slab < 8 && i != empty
+            assert (s.occupied[i] != 0) == wet
+        }
+    }
+}
+
+test "vortex study: harmonic extension reconstructs a block of missing affine velocities" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options { probe:.Laplace })
+    for i in 0..g.size {
+        let (x,y,z) = g.center(i)
+        s.occupied[i] = 1u8-s.solid[i]
+        for a in 0..3u64 {
+            s.velocity[3*i+a] = a.to_f32()*0.125+0.5*x+0.25*y-0.5*z
+            s.mass[3*i+a] = 8.0
+        }
+    }
+    for k in 5..7u64 {
+        for j in 5..7u64 {
+            for i in 5..7u64 {
+                let cell = i+g.nx*j+g.slab*k
+                for a in 0..3u64 {
+                    s.mass[3*cell+a] = 0.0
+                    s.velocity[3*cell+a] = 0.0
+                }
+            }
+        }
+    }
+    extend_faces(mut s)
+    assert s.study.voids.len() == 24
+    for i in 0..g.size {
+        let (x,y,z) = g.center(i)
+        for a in 0..3u64 {
+            let ref = a.to_f32()*0.125+0.5*x+0.25*y-0.5*z
+            let f = 3*i+a
+            if s.mass[f] > 0.0 { assert s.velocity[f] == ref }
+            else { assert std.f32.abs(s.velocity[f]-ref) < 0.000001 }
+        }
+    }
+}
+
+// Directly test the velocity extrapolation and the sign of the BDF term.
+// The first drift uses the supplied velocity, with no fictitious history.
+test "vortex study: velocity and affine history and the midpoint use distinct coefficients" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let p = Particle.SoA.with_capacity(1)
+    p.push(Particle { x:0.0,y:0.5,z:0.5,vx:0.25,vy:0.0,vz:-0.25 })
+    let wall = g.boundary()
+    let t = VortexTrial.new()
+    let c = [0.125f32;9]
+    let dt = 0.03125f32
+    let empty = Vec.new<f32>()
+    drift_trial(mut t,mut p,mut c,wall,empty,g,dt,true,.History)
+    assert p.x[0] == dt*0.25 && p.z[0] == 0.5-dt*0.25 && p.vx[0] == 0.25
+    p.vx[0] = 0.625
+    p.vy[0] = -0.375
+    p.vz[0] = -0.25
+    c[3] = 0.5
+    drift_trial(mut t,mut p,mut c,wall,empty,g,dt,false,.History)
+    assert p.x[0] == dt*(0.25+0.8125) && p.y[0] == 0.5-dt*0.5625 && p.z[0] == 0.5-dt*0.5
+    assert p.vx[0] == 0.75 && p.vy[0] == -0.5 && p.vz[0] == -0.25
+    assert c[3] == 0.625 && c[0] == 0.125 && t.last[0] == 0.625 && t.last[6] == 0.5
+}
+
+test "vortex study: weight, first and second moments across all polynomial pieces" {
+    for small in [false,true] {
+        for k in 0..513u64 {
+            let x = 4.0f32+k.to_f32()/512.0
+            let shape = spline3(x,small)
+            let mass = 0.0f32
+            let first = 0.0f32
+            let second = 0.0f32
+            for i in 0..3u64 {
+                let w = shape.weights[i]
+                let d = (shape.base+i).to_f32()-x
+                assert w >= 0.0
+                mass += w
+                first += w*d
+                second += w*d*d
+            }
+            assert std.f32.abs(mass-1.0) <= 0.000001 && std.f32.abs(first) < 0.000001
+            assert std.f32.abs(second*shape.inverse-1.0) < 0.000001
+        }
+    }
+}
+
+test "vortex study: an interior affine field survives both wider transfers" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let p = Particle { x:0.041,y:0.516,z:0.422,vx:-0.16,vy:0.25,vz:0.34 }
+    let grad = [0.0625f32,-0.25,0.125,0.125,0.0,-0.125,0.0,0.1875,-0.0625]
+    for kernel in [TransferProbe.Quadratic,TransferProbe.Tent] {
+        let s = Solver.new(g,1,Options { transfer:.Apic,kernel })
+        s.particles.push(p)
+        for v in grad { s.gradients.push(v) }
+        spline_deposit(mut s)
+        for i in 0..s.velocity.len() {
+            if s.mass[i] > 0.0 { s.velocity[i] /= s.mass[i] }
+        }
+        spline_gather(mut s,0.015625)
+        for i in 0..9u64 { assert std.f32.abs(s.gradients[i]-grad[i]) < 0.000001 }
+        let q = s.particles.at(0)
+        assert std.f32.abs(p.vx-q.vx) < 0.000001
+        assert std.f32.abs(p.vy-q.vy) < 0.000001
+        assert std.f32.abs(p.vz-q.vz) < 0.000001
+    }
+}
+
+test "vortex study: a reflected corner has even mass and odd normal velocity" {
+    let g = Grid.new(1.0,1.0,1.0,0.125)
+    let s = Solver.new(g,0,Options {})
+    for a in 0..3u64 {
+        let i = 1+g.nx+g.slab
+        let mirror = 2*(1+g.nx+g.slab)+[1u64,g.nx,g.slab][a]
+        let src = 3*i+a
+        let dst = 3*mirror+a
+        s.mass[src] = 1.5
+        s.velocity[src] = 1.25
+        mirror_trial(mut s,true)
+        assert s.velocity[dst] == -1.25 && s.mass[dst] == 1.5
+        s.velocity[dst] = 0.75
+        mirror_trial(mut s,false)
+        assert s.velocity[src] == -0.75
+        std.slice.fill(mut s.mass,0.0)
+        std.slice.fill(mut s.velocity,0.0)
+    }
+}

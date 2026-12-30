@@ -1,0 +1,67 @@
+namespace comparison
+
+priv struct BufferInputs {
+    pairs: str
+    poses: str
+    times: str
+}
+
+// Index by the same shot, mode and pose as the main comparisons. Each
+// group is intentionally even and alternates which call comes first.
+priv fn buffer_report(input: BufferInputs,dst: str)
+        needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let data = std.text.lines(std.sys.Fs.read_text(input.pairs)?)
+    let q = std.text.lines(std.sys.Fs.read_text(input.poses)?)
+    let samples = timings(std.sys.Fs.read_text(input.times)?)?
+    assert data.len() == 161 && q.len() == 61
+    assert data[0] == "scene\twidth\tsetting\tpair\tpose\tfirst\tworkers\treturn_ns\treuse_ns\tcrc_pfm\tcrc_rgb\tcrc_png"
+    let out = "scene\twidth\tsetting\tpairs\treturn_ms\treuse_ms\tpaired_ratio\treturn_first_ratio\treuse_first_ratio\tfaster\n"
+    let at = 1u64
+    for s in 0..2u64 {
+        for width in [240u64,640] {
+            let n = if width == 240 { 10u64 } else { 6u64 }
+            for j in 1..6u64 {
+                let mode = ORBIT_MODES[j]
+                let job = index_of(JOBS[..6],mode)?
+                let control = samples[s*216+job*24+8]
+                let x = Vec.new<f64>()
+                let y = Vec.new<f64>()
+                let paired = Vec.new<f64>()
+                let first = Vec.new<f64>()
+                let second = Vec.new<f64>()
+                let wins = 0u64
+                let crc = [[0u64;3];5]
+                for k in 0..n {
+                    let row = std.text.split(data[at],"\t")
+                    at += 1
+                    let pose = if width == 640 { 2u64 } else if k < 5 { k } else { 9-k }
+                    let order = if k%2 == 0 { "return" } else { "reuse" }
+                    assert row.len() == 12 && row[0] == SHOTS[s] && row[1] == "$width" && row[2] == mode
+                    assert row[3] == "$k" && row[4] == "$pose" && row[5] == order && row[6] == "${control.workers}"
+                    let a = value(row[7])?
+                    let b = value(row[8])?
+                    assert a > 0.0 && b > 0.0
+                    x.push(a/1.0e6)
+                    y.push(b/1.0e6)
+                    paired.push(b/a)
+                    if k%2 == 0 { first.push(b/a) } else { second.push(b/a) }
+                    if b < a { wins += 1 }
+                    let key = [std.num.parse_u64(row[9])?,std.num.parse_u64(row[10])?,std.num.parse_u64(row[11])?]
+                    for c in key { assert c <= 4294967295 }
+                    if width == 240 {
+                        let p = std.text.split(q[1+30*s+5*j+pose],"\t")
+                        assert p.len() == 9 && p[7] == row[9] && p[8] == row[10]
+                    } else {
+                        assert key[0] == control.pfm && key[2] == control.png
+                    }
+                    if k < (if width == 240 { 5u64 } else { 1u64 }) { crc[pose] = key }
+                    else { assert crc[pose] == key }
+                }
+                out.push("${SHOTS[s]}\t$width\t$mode\t$n\t${fixed(median(mut x))}\t${fixed(median(mut y))}")
+                out.push("\t${fixed(median(mut paired))}\t${fixed(median(mut first))}\t${fixed(median(mut second))}\t$wins\n")
+            }
+        }
+    }
+    assert at == data.len()
+    save("$dst/buffer-time.tsv",out)?
+}

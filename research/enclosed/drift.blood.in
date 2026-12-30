@@ -1,0 +1,17 @@
+// Independent diagnostic matching the frozen trial's maximum axis travel,
+// measured before contact and the bounded volume correction.
+priv fn drift_cfl(s: deluge.Solver,dt: f32,mut old: [f32]) -> f32 {
+    let peak = 0.0f32
+    let inv = 1.0/s.grid.h
+    for i in 0..s.particles.len() {
+        let p = s.particles.at(i)
+        let v = [p.vx,p.vy,p.vz]
+        for j in 0..3u64 {
+            let k = 3*i+j
+            let diff = if s.tick == 0 { 0.0f32 } else { v[j]-old[k] }
+            peak = std.num.max(peak,std.f32.abs(v[j]+0.5*diff)*dt*inv)
+            old[k] = v[j]
+        }
+    }
+    peak
+}

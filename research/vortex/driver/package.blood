@@ -1,0 +1,5 @@
+Package {
+    name: "vortex"
+    entry: "vortex.main"
+    deps: [ Dep { name: "deluge", caps: [.Scheduler] } ]
+}

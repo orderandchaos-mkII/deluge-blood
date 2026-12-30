@@ -1,0 +1,36 @@
+namespace showcase
+
+// Use the written PFM for linear scores. Verify its AgX development against
+// the original PNG before measuring display, spatial and temporal errors.
+priv fn picture(folder: str,frame: u64,mode: str) -> Picture
+        needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let base = "$folder/$frame-$mode"
+    let p = load("$base.pfm",320)?
+    assert upright(p,320) == std.sys.Fs.read("$base.png")?
+    p
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Stdio }
+        fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 { fail std.Malformed { at:0 } }
+    std.sys.Stdio.write_out("setting\tframe\tlinear_rms\trgb_rms\tedge_rms\tchange_rms\tlarge_pct\tmean_png_crc\n")?
+    for name in ["A-B","preview","fast","standard","final","fine","detail"] {
+        let previous = Vec.new<f64>()
+        for frame in 6..18u64 {
+            let a = picture(args[0],frame,"target")?
+            let b = picture(args[0],frame,"check")?
+            let mean = combine(a,b,320)
+            let png = upright(mean,320)
+            let d = if name == "A-B" {
+                std.sys.Fs.write_atomic("${args[0]}/$frame-mean.png",png)?
+                compare(a,b,320,mut previous)
+            } else {
+                let actual = picture(args[1],frame,name)?
+                compare(actual,mean,320,mut previous)
+            }
+            let temporal = if d.change < 0.0 { "-" } else { "${d.change}" }
+            std.sys.Stdio.write_out("$name\t$frame\t${d.linear}\t${d.display}\t${d.edge}\t$temporal\t${d.large}\t${std.hash.crc32(png)}\n")?
+        }
+    }
+}

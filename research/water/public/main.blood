@@ -1,0 +1,123 @@
+namespace facecheck
+
+priv const SEEDS: [u64;10] = [0,42,11817853,15097351,19285459,24742831,29312923,34916111,41592043,53492093]
+priv const KEYS: str = "n\thalf_layers\tmode\tcells\tliquid"
+priv const CASES: str = "\tseed\tmarkers\tdt\treference\tplus\tminus\tzero\todd\teven\tdifference\tover_01\tover_05\tupper_plus\tupper_minus\tupper_zero\tchanged\tpeak\tmax_iterations\tresidual\n"
+priv const GROUPS: str = "\tlattice\tseed42\tminimum\tmedian\tmaximum\tmedian_abs_gap\tover_01\tover_05\tchanged_sets\n"
+
+// Exactly eight new seeds contribute to each range, median and count.
+priv fn median(mut values: [f64]) -> f64 {
+    assert values.len() == 8
+    for i in 1..8u64 {
+        let x = values[i]
+        let j = i
+        while j > 0 && values[j-1] > x {
+            values[j] = values[j-1]
+            j -= 1
+        }
+        values[j] = x
+    }
+    0.5*(values[3]+values[4])
+}
+
+priv fn changed(a: [u8],b: [u8]) -> u64 {
+    assert a.len() == b.len()
+    let count = 0u64
+    for i in 0..a.len() { if a[i] != b[i] { count += 1 } }
+    count
+}
+
+priv fn group(mut cases: str,mut groups: str,c: Setting) {
+    let liquid = if c.water { ["water","rel","abs","both"][c.solve] } else { "capillary" }
+    let key = "${c.n}\t${c.layers}\t${c.order}\t${c.cells}\t$liquid"
+    let regular = 0.0f64
+    let preset = 0.0f64
+    let one = 0u64
+    let five = 0u64
+    let changes = 0u64
+    let gains = Vec.with_capacity<f64>(8)
+    let gaps = Vec.with_capacity<f64>(8)
+    for seed in SEEDS {
+        let a = run(c,seed,1.0)
+        let b = run(c,seed,-1.0)
+        let z = run(c,seed,0.0)
+        assert a.dt == b.dt && a.dt == z.dt && a.reference == b.reference && a.reference == z.reference
+        let odd = 0.5*(a.face-b.face)
+        let even = 0.5*(a.face+b.face)
+        let diff = changed(a.mask,b.mask)
+        if seed == 0 {
+            regular = odd
+            if c.layers == c.n && c.cells == 0.03125 && !c.water {
+                assert std.f64.abs(odd-overlap(c.n,c.order)) <= 0.00001
+            }
+        }
+        if seed == 42 { preset = odd }
+        let difference = odd-regular
+        let gap = std.f64.abs(difference)
+        let f1 = if gap > 0.01 { 1u64 } else { 0u64 }
+        let f5 = if gap > 0.05 { 1u64 } else { 0u64 }
+        if seed > 42 {
+            gains.push(odd)
+            gaps.push(gap)
+            one += f1
+            five += f5
+            if diff > 0 { changes += 1 }
+        }
+        let peak = std.num.max(z.speed,std.num.max(a.speed,b.speed))
+        let it = std.num.max(z.iterations,std.num.max(a.iterations,b.iterations))
+        let residual = std.num.max(z.residual,std.num.max(a.residual,b.residual))
+        let count = c.n*c.n*c.layers
+        cases.push("$key\t$seed\t$count\t${a.dt}\t${a.reference}\t${a.face}\t${b.face}\t${z.face}\t$odd\t$even\t")
+        cases.push("$difference\t$f1\t$f5\t${a.upper}\t${b.upper}\t${z.upper}\t$diff\t$peak\t$it\t$residual\n")
+    }
+    let gain = median(mut gains)
+    let gap = median(mut gaps)
+    groups.push("$key\t$regular\t$preset\t${gains[0]}\t$gain\t${gains[7]}\t$gap\t$one\t$five\t$changes\n")
+}
+
+priv fn save(name: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    std.sys.Fs.write_atomic(name,bytes)?
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Stdio,std.sys.Env } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    if !args.is_empty() {
+        if args.len() != 2 || args[0] != "motion" { fail std.Malformed { at:0 } }
+        let id = std.num.parse_u64(args[1])?
+        if id >= 36 { fail std.Malformed { at:1 } }
+        track(id)?
+        return
+    }
+    let cases = "$KEYS$CASES"
+    let groups = "$KEYS$GROUPS"
+    let controls = "$KEYS$CASES"
+    let settings = "$KEYS$GROUPS"
+    // Require each of the four signed controls to pass before measuring
+    // the corresponding grid and mode at a different depth or amplitude.
+    for n in [32u64,48] {
+        for order in [1u64,5] {
+            for layers in [n,n+1] {
+                for cells in [0.03125f64,0.0625] {
+                    for water in [false,true] {
+                        group(mut cases,mut groups,Setting { n,layers,order,cells,water })
+                    }
+                    for solve in 1..4u64 {
+                        group(mut controls,mut settings,Setting { n,layers,order,cells,water:true,solve })
+                    }
+                }
+            }
+        }
+    }
+    save("cases.tsv",cases)?
+    save("groups.tsv",groups)?
+    save("controls.tsv",controls)?
+    save("settings.tsv",settings)?
+}
+
+test "public face check counts changed centres even if the two totals agree" {
+    assert changed([1u8,0,1,0],[1u8,1,0,0]) == 2
+    let v = [1.0f64,9.0,3.0,2.0,4.0,-1.0,3.5,8.0]
+    assert median(mut v) == 3.25 && v[0] == -1.0 && v[7] == 9.0
+}

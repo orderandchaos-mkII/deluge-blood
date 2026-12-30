@@ -1,0 +1,109 @@
+namespace sampling
+
+@derive(Copy)
+priv struct Terms {
+    velocity: f64 = 0.0
+    sampling: f64 = 0.0
+    initial: f64 = 0.0
+    total: f64 = 0.0
+    count: u64 = 0
+    larger: u64 = 0
+}
+
+priv fn split(m0: f64,q0: f64,m: f64,q: f64,target: f64) -> Terms {
+    let r = Terms { velocity:(m-q)/m0,sampling:(q-target*q0)/m0,initial:target*(q0-m0)/m0,total:m/m0-target }
+    assert std.f64.abs(r.total-r.velocity-r.sampling-r.initial) < 1.0e-12
+    r
+}
+
+priv fn positive(s: str) -> f64 fails { std.Malformed } {
+    let x = std.num.parse_f64(s)?
+    if !std.f64.is_finite(x) || x <= 0.0 { fail std.Malformed { at:0 } }
+    x
+}
+
+priv fn points(x: f64,n: u64) -> str {
+    std.text.fmt_f64_fixed(100.0*x/n.to_f64(),9)
+}
+
+priv fn report(base: str,observations: str) -> str fails { std.Malformed } {
+    let original = std.text.lines(base)
+    let rows = std.text.lines(observations)
+    if original.len() != 241 || rows.len() != 121 ||
+        rows[0] != "n\tseed\tflow\tdivisor\tquarter\tmarker0\tanalytic0\tmarker\tanalytic" {
+        fail std.Malformed { at:0 }
+    }
+    let groups = Vec.new<Terms>()
+    for _ in 0..8u64 { groups.push(Terms {}) }
+    let i = 0u64
+    let first = 0.0f64
+    let exact = 0.0f64
+    for j in 1..original.len() {
+        let b = std.text.split(original[j],"\t")
+        if b.len() != 23 || b[2] != "history" || b[3] != "laplace" { fail std.Malformed { at:j } }
+        if b[4] != "unit" && b[4] != "decay" { continue }
+        let quarter = i%4
+        let group = quarter+(if b[4] == "unit" { 0u64 } else { 4u64 })
+        i += 1
+        if i >= rows.len() { fail std.Malformed { at:i } }
+        let s = std.text.split(rows[i],"\t")
+        if s.len() != 9 || b[6] != "${quarter+1}" { fail std.Malformed { at:i } }
+        for k in 0..5u64 {
+            if s[k] != b[[0u64,1,4,5,6][k]] { fail std.Malformed { at:i } }
+        }
+        let m0 = positive(s[5])?
+        let q0 = positive(s[6])?
+        let m = positive(s[7])?
+        let q = positive(s[8])?
+        if quarter == 0 { first = m0; exact = q0 }
+        if m0 != first || q0 != exact || std.f64.abs(m0-0.25) >= 0.003 || std.f64.abs(q0/m0-1.0) > 1.0e-6 {
+            fail std.Malformed { at:i }
+        }
+        let target = positive(b[18])?
+        let time = positive(b[8])?
+        let analytic = if group < 4 { 1.0f64 } else { std.f64.exp(-std.f64.PI*std.f64.PI*time/64.0) }
+        // Reverse triangle inequality for the two sampled velocity vectors.
+        if std.f64.abs(m/m0-positive(b[17])?) > 1.0e-12 || std.f64.abs(target-analytic) > 1.0e-12 ||
+            std.f64.abs(std.f64.sqrt(m/q)-1.0) > positive(b[11])?+1.0e-10 {
+            fail std.Malformed { at:i }
+        }
+        let x = split(m0,q0,m,q,target)
+        groups[group].velocity += x.velocity
+        groups[group].sampling += x.sampling
+        groups[group].initial += x.initial
+        groups[group].total += x.total
+        groups[group].count += 1
+        if std.f64.abs(x.velocity) > std.f64.abs(x.sampling) { groups[group].larger += 1 }
+    }
+    if i != 120 { fail std.Malformed { at:i } }
+    let out = "flow\ttime\truns\tvelocity_pp\tsampling_pp\tinitial_pp\ttotal_pp\tvelocity_larger\n"
+    for g in 0..8u64 {
+        let a = groups[g]
+        let n = a.count
+        if n != 15 { fail std.Malformed { at:g } }
+        let flow = if g < 4 { "unit" } else { "decay" }
+        let time = (1+g%4).to_f64()*0.5
+        out.push("$flow\t$time\t$n\t${points(a.velocity,n)}\t${points(a.sampling,n)}\t${points(a.initial,n)}\t${points(a.total,n)}\t${a.larger}\n")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 2 { fail std.Malformed { at:0 } }
+    let rows = report(std.sys.Fs.read_text(args[0])?,std.sys.Fs.read_text(args[1])?)?
+    std.sys.Stdio.write_out(rows)?
+}
+
+test "a shifted sample can disguise an error of equal magnitude in marker speed" {
+    let a = split(0.25,0.25,0.125,0.15,0.50)
+    assert a.total == 0.0 && a.velocity < 0.0 && a.sampling > 0.0 && a.initial == 0.0
+    let b = split(0.25,0.26,0.13,0.13,0.50)
+    assert b.velocity == 0.0 && b.sampling == 0.0 && std.f64.abs(b.total-b.initial) < 1.0e-14
+}
+
+test "reject missing observations and non-positive kinetic energy" {
+    assert (try report("","")).is_err()
+    assert (try positive("0.0")).is_err()
+    assert (try positive("-4")).is_err()
+}

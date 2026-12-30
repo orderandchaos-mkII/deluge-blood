@@ -1,0 +1,41 @@
+--- a/cube/main.blood
++++ b/cube/main.blood
+@@ -5 +5 @@
+-priv fn score(s: deluge.Solver,raw: [u8],n: u64,m: u64) -> [f64;5] {
++priv fn score(s: deluge.Solver,before: [f32],raw: [u8],n: u64,m: u64) -> [f64;9] {
+@@ -14,0 +15,4 @@
++    let change = 0.0f64
++    let half = 0.0f64
++    let change_z = 0.0f64
++    let half_z = 0.0f64
+@@ -26,0 +31,5 @@
++                    let prior = before[start+a].to_f64()
++                    let delta = value-prior
++                    let mid = 0.5*(value+prior)-ref
++                    change += delta*delta
++                    half += mid*mid
+@@ -33,0 +43,2 @@
++                        change_z += delta*delta
++                        half_z += mid*mid
+@@ -43 +54,3 @@
+-               std.f64.sqrt(ref_z/z_count),std.f64.sqrt(sum_z/z_count)]
++               std.f64.sqrt(ref_z/z_count),std.f64.sqrt(sum_z/z_count),
++               std.f64.sqrt(change/norm),std.f64.sqrt(half/norm),
++               std.f64.sqrt(change_z/ref_z),std.f64.sqrt(half_z/ref_z)]
+@@ -74,0 +88 @@
++    let before = Vec.filled<f32>(s.velocity.len(),0.0)
+@@ -75,0 +90 @@
++        let first = [0.0f64;9]
+@@ -89,3 +104,9 @@
+-            let v = score(s,raw,n,m)
+-            let count = 3*(n-1)*n*n
+-            std.sys.Stdio.write_out("$n\t$seed\t$mode\t$m\t$extra\t$tick\t${s.time}\t${s.particles.len()}\t$count\t$missing\t${v[0]}\t${v[1]}\t${v[2]}\t${v[3]}\t${v[4]}\t$residual\t$cfl\n")?
++            if extra == 0 {
++                let _ = std.slice.copy_from(mut before.slice_mut(0,3*g.size),s.velocity)
++                first = score(s,before,raw,n,m)
++                assert first[5] == 0.0 && first[7] == 0.0
++                continue
++            }
++            let next = score(s,before,raw,n,m)
++            assert missing <= cells && std.f32.is_finite(residual) && cfl < 0.93
++            std.sys.Stdio.write_out("$n\t$seed\t$m\t${first[0]}\t${next[0]}\t${next[5]}\t${next[6]}\t${first[1]}\t${next[1]}\t${next[7]}\t${next[8]}\n")?

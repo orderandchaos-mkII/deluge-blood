@@ -82,7 +82,7 @@ pub fn RenderWorkspace.encode_png(mut rws: RenderWorkspace, img: Image) {
     png_encode_into(img.pixels, img.width, img.height, img.channels, mut rws.png_scratch, mut rws.png_bytes)
 }
 
-/// Serial exposure and development buffers. Storage is grown on demand.
+/// Serial and pooled exposure and development buffers. Storage is grown on demand.
 pub struct CameraScratch {
     priv image: AovBuffers = AovBuffers { width:0,height:0,beauty:[],albedo:[],normal:[],depth:[],variance:[] }
     priv filter: WaveletScratch = WaveletScratch {}
@@ -91,6 +91,72 @@ pub struct CameraScratch {
     priv foam: FoamIndex = FoamIndex {}
     priv cursor: Vec<u32> = []
     priv pixels: Vec<u8> = []
+    priv batch: Vec<PixelAov> = []
+}
+
+// The PNG path uses the workspace's own RGB buffer. For linear output
+// put the caller's vector in the same slot just for capture, including
+// filtering. All fallible checks precede the swap.
+priv fn capture_serial<T: Texture>(settings: RenderSettings,mut camera: CameraScratch,
+                                   view: View,shader: T,filter: bool) {
+    let ex = settings.exposure
+    resize_f32(mut camera.image.beauty,3*ex.width*ex.height)
+    if filter {
+        fill_aov_serial(view,camera.spray,camera.foam,ex,shader,mut camera.image)
+        filter_capture_serial(settings,mut camera.image,mut camera.filter)
+    } else {
+        draw_rows(view,camera.spray,camera.foam,ex,0,mut camera.image.beauty,shader)
+    }
+}
+
+priv fn capture_parallel<T: Texture + std.Shareable>(settings: RenderSettings,mut camera: CameraScratch,
+                                                     view: View,shader: T,filter: bool) needs { std.tasks.Tasks } {
+    let ex = settings.exposure
+    resize_f32(mut camera.image.beauty,3*ex.width*ex.height)
+    let pooled = std.tasks.Tasks.width() > 1 && ex.width*ex.height >= 4096
+    if std.tasks.scope_cancelled() {
+        std.slice.fill(mut camera.image.beauty,0.0)
+    } else if filter {
+        if pooled {
+            fill_aov_parallel(view,camera.spray,camera.foam,ex,shader,mut camera.image,mut camera.batch)
+        } else {
+            fill_aov_serial(view,camera.spray,camera.foam,ex,shader,mut camera.image)
+        }
+        filter_capture(settings,mut camera.image,mut camera.filter)
+    } else if pooled {
+        draw_parallel(view,camera.spray,camera.foam,ex,mut camera.image.beauty,shader)
+    } else {
+        draw_rows(view,camera.spray,camera.foam,ex,0,mut camera.image.beauty,shader)
+    }
+}
+
+/// Write interleaved linear RGB into a caller-owned vector. A successful
+/// call resizes it to width * height * 3. The last PNG stays untouched.
+pub fn RenderSettings.render_serial_into(settings: RenderSettings,mut rws: RenderWorkspace,view: View,
+                                         mut rgb: Vec<f32>) fails { Error } {
+    settings.render_serial_into_with(mut rws,view,mut rgb,SolidColour {})?
+}
+
+pub fn RenderSettings.render_serial_into_with<T: Texture>(settings: RenderSettings,mut rws: RenderWorkspace,
+                                              view: View,mut rgb: Vec<f32>,shader: T) fails { Error } {
+    let filter = begin_frame(settings,mut rws.camera,view)?
+    std.mem.swap(mut rws.camera.image.beauty,mut rgb)
+    capture_serial(settings,mut rws.camera,view,shader,filter)
+    std.mem.swap(mut rws.camera.image.beauty,mut rgb)
+}
+
+/// Pooled version of render_serial_into. Task scheduling may allocate.
+pub fn RenderSettings.render_parallel_into(settings: RenderSettings,mut rws: RenderWorkspace,view: View,
+                                           mut rgb: Vec<f32>) needs { std.tasks.Tasks } fails { Error } {
+    settings.render_parallel_into_with(mut rws,view,mut rgb,SolidColour {})?
+}
+
+pub fn RenderSettings.render_parallel_into_with<T: Texture + std.Shareable>(settings: RenderSettings,mut rws: RenderWorkspace,
+                                   view: View,mut rgb: Vec<f32>,shader: T) needs { std.tasks.Tasks } fails { Error } {
+    let filter = begin_frame(settings,mut rws.camera,view)?
+    std.mem.swap(mut rws.camera.image.beauty,mut rgb)
+    capture_parallel(settings,mut rws.camera,view,shader,filter)
+    std.mem.swap(mut rws.camera.image.beauty,mut rgb)
 }
 
 /// Expose, optionally denoise, develop and encode to rws.png_bytes.
@@ -104,45 +170,51 @@ pub fn RenderSettings.render_png_serial(settings: RenderSettings,mut rws: Render
 pub fn RenderSettings.render_png_serial_with<T: Texture>(settings: RenderSettings,mut rws: RenderWorkspace,
                                                          view: View,mode: ToneMap,shader: T) fails { Error } {
     let ex = settings.exposure
+    let filter = begin_frame(settings,mut rws.camera,view)?
+    capture_serial(settings,mut rws.camera,view,shader,filter)
+    rws.camera.pixels.resize_u8(rws.camera.image.beauty.len(),0)
+    develop_into(rws.camera.image.beauty,mode,mut rws.camera.pixels)
+    png_encode_into(rws.camera.pixels,ex.width,ex.height,3,mut rws.png_scratch,mut rws.png_bytes)
+}
+
+/// Reuse camera, guide, filter and PNG buffers between pooled frames.
+/// Task scheduling may allocate. Consume rws.png_bytes before the next call.
+pub fn RenderSettings.render_png_parallel(settings: RenderSettings,mut rws: RenderWorkspace,view: View,mode: ToneMap)
+                                          needs { std.tasks.Tasks } fails { Error } {
+    settings.render_png_parallel_with(mut rws,view,mode,SolidColour {})?
+}
+
+pub fn RenderSettings.render_png_parallel_with<T: Texture + std.Shareable>(settings: RenderSettings,mut rws: RenderWorkspace,
+                                            view: View,mode: ToneMap,shader: T) needs { std.tasks.Tasks } fails { Error } {
+    let ex = settings.exposure
+    let filter = begin_frame(settings,mut rws.camera,view)?
+    capture_parallel(settings,mut rws.camera,view,shader,filter)
+    rws.camera.pixels.resize_u8(rws.camera.image.beauty.len(),0)
+    develop_into_parallel(rws.camera.image.beauty,ex.width,mode,mut rws.camera.pixels)
+    png_encode_into(rws.camera.pixels,ex.width,ex.height,3,mut rws.png_scratch,mut rws.png_bytes)
+}
+
+priv fn begin_frame(settings: RenderSettings,mut camera: CameraScratch,view: View) -> bool fails { Error } {
+    let ex = settings.exposure
     ex.validate()?
     view.validate()?
     if settings.denoise_passes > 0 && !std.f32.is_finite(settings.denoise_sigma) {
         fail Error { kind:.InvalidExposure,field:"denoise_sigma",detail:"expected a finite filter width" }
     }
-    render_frame(settings,mut rws.camera,view,mode,shader)
-    png_encode_into(rws.camera.pixels,ex.width,ex.height,3,mut rws.png_scratch,mut rws.png_bytes)
-}
-
-priv fn render_frame<T: Texture>(settings: RenderSettings,mut camera: CameraScratch,view: View,mode: ToneMap,shader: T) {
-    let ex = settings.exposure
     let n = ex.width*ex.height
     fill_spray(mut camera.spray,mut camera.rects,view.drops,view.scene.projection,ex)
     fill_foam(mut camera.foam,mut camera.cursor,view.foam,view.volume.field.dx*2.0)
     camera.image.width = ex.width
     camera.image.height = ex.height
-    resize_f32(mut camera.image.beauty,3*n)
-    if settings.denoise_passes == 0 || settings.denoise_sigma <= 0.0 || ex.width < 3 || ex.height < 3 {
-        draw_rows(view,camera.spray,camera.foam,ex,0,mut camera.image.beauty,shader)
-    } else {
+    let filter = settings.denoise_passes > 0 && settings.denoise_sigma > 0.0 && ex.width >= 3 && ex.height >= 3
+    if filter {
         resize_f32(mut camera.image.albedo,3*n)
         resize_f32(mut camera.image.normal,3*n)
         resize_f32(mut camera.image.depth,n)
         resize_f32(mut camera.image.variance,n)
         resize_u64(mut camera.image.sample_count,n)
-        let tile = TileRect { x0:0,y0:0,x1:ex.width,y1:ex.height }
-        fill_aov_tile(view,camera.spray,camera.foam,ex,tile,shader,mut camera.image)
-        // The capture belongs to the workspace. Filter its beauty and
-        // variance in place, leaving the guides untouched for every scale.
-        resize_f32(mut camera.filter.variance,n)
-        std.slice.copy_from(mut camera.filter.variance,camera.image.variance)
-        estimate_variance_into(camera.image,0.20,mut camera.filter.variance)
-        std.mem.swap(mut camera.image.variance,mut camera.filter.variance)
-        filter_serial(ex.width,ex.height,camera.image.albedo,camera.image.normal,camera.image.depth,
-                      settings.denoise_passes,settings.denoise_sigma,32.0,0.20,
-                      mut camera.image.beauty,mut camera.image.variance,mut camera.filter)
     }
-    camera.pixels.resize_u8(3*n,0)
-    develop_into(camera.image.beauty,mode,mut camera.pixels)
+    filter
 }
 
 priv fn resize_f32(mut dst: Vec<f32>,size: u64) {

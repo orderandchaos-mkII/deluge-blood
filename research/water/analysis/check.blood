@@ -1,0 +1,44 @@
+// Analytic predictions contain transcendental evaluations. Permit a small
+// numerical difference across native math libraries. All labels, counts,
+// decisions, table shapes and the measured columns must agree exactly.
+namespace balance
+
+priv fn close_tables(a: str,b: str,first: u64,last: u64) -> bool fails { std.Malformed } {
+    let x = std.text.lines(a)
+    let y = std.text.lines(b)
+    if x.len() != y.len() || x.len() < 2 || x[0] != y[0] { return false }
+    let width = std.text.split(x[0],"\t").len()
+    for i in 1..x.len() {
+        let s = std.text.split(x[i],"\t")
+        let t = std.text.split(y[i],"\t")
+        if s.len() != width || t.len() != width { return false }
+        for j in 0..width {
+            if s[j] == t[j] { continue }
+            if j < first || j > last || (width == 13 && (j == 7 || j == 10)) { return false }
+            let u = read_value("numeric",s[j])?
+            let v = read_value("numeric",t[j])?
+            if abs(u-v) > 1.0e-10*(1.0+abs(u)+abs(v)) { return false }
+        }
+    }
+    true
+}
+
+priv fn compare_report(a: str,b: str) needs { std.sys.Fs } fails { std.Malformed,std.sys.IoError } {
+    for key in ["predictions","linear","extra-modes"] {
+        let x = std.sys.Fs.read_text("$a/$key.tsv")?
+        let y = std.sys.Fs.read_text("$b/$key.tsv")?
+        let first = if key == "extra-modes" { 5u64 } else { 3u64 }
+        let last = if key == "linear" { 5u64 } else if key == "predictions" { 8u64 } else { 12u64 }
+        if !close_tables(x,y,first,last)? { fail std.Malformed { at:0 } }
+    }
+}
+
+test "prediction comparison requires ordered identifiers and stable decisions" {
+    let a = "id\tvalue\trejected\n9\t0.41\t0\n"
+    let .Ok(ok) = try close_tables(a,"id\tvalue\trejected\n9\t0.410000000001\t0\n",1,1) else { assert false; return }
+    assert ok
+    for bad in ["9\t0.411\t0","9\t0.41\t1","8\t0.41\t0","9\t0.41\t0\t0"] {
+        let .Ok(v) = try close_tables(a,"id\tvalue\trejected\n$bad\n",1,1) else { assert false; return }
+        assert !v
+    }
+}

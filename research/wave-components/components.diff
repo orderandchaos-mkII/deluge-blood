@@ -1,0 +1,70 @@
+--- raw/fluid/solver.blood
++++ patched/fluid/solver.blood
+@@ -45,6 +45,7 @@
+ }
+ 
+ pub struct Options {
++    pub omit_shift: bool = false
+     pub probe: DomainProbe = .Volume
+     pub kernel: TransferProbe = .Linear
+     pub gravity: f32 = 9.81
+@@ -461,6 +462,7 @@
+ 
+ priv fn finish_grid(mut s: Solver,dt: f32) {
+     if s.config.ghost_surface { scale_defects(mut s,dt) }
++    if s.config.omit_shift { std.slice.fill(mut s.surface_pressure.defect,0.0) }
+     if s.config.ghost_surface || s.config.surface_tension > 0.0 { project_surface(mut s) }
+     let inertia = momentum_weights(s.is_multiphase(),s.mass,s.face_inertia)
+     free_slip(mut s.velocity,mut s.original,inertia,s.solid,s.grid.nx,s.grid.slab)
+--- raw/fluid/trial.blood
++++ patched/fluid/trial.blood
+@@ -2,7 +2,7 @@
+ namespace deluge
+ 
+ @derive(Copy)
+-pub enum Schedule { Release, MoveFirst, Extrapolate, History, HistoryV }
++pub enum Schedule { Release, MoveFirst, Drift, Extrapolate, History, HistoryV }
+ 
+ pub struct VortexTrial {
+     priv last: Vec<f32> = []
+@@ -23,7 +23,7 @@
+     let inv = 1.0/g.h
+     let half = 0.5*nx.to_f32()
+     let limit = 0.97/(dt*inv)
+-    let extrapolate = !boot && !(order is .MoveFirst)
++    let extrapolate = !boot && !(order is .MoveFirst) && !(order is .Drift)
+     let bdf = !boot && (order is .History || order is .HistoryV)
+     if boot { t.last = Vec.filled<f32>(12*n,0.0) }
+     assert t.last.len() == n*12 && c.len() == n*9
+--- raw/challenge/main.blood
++++ patched/challenge/main.blood
+@@ -68,9 +68,13 @@
+     opt.relative_tolerance = 1.0e-5
+     opt.absolute_tolerance = 1.0e-9
+     opt.max_iterations = 160
+-    let history = method == "history"
+-    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
+-    if history { opt.probe = .Laplace }
++    let order: deluge.Schedule = if method == "drift" { .Drift }
++        else if method == "ab" { .Extrapolate }
++        else if method == "velocity" { .HistoryV }
++        else if method == "affine" || method == "history" || method == "unshifted" { .History }
++        else { .Release }
++    if method == "history" || method == "support" || method == "unshifted" { opt.probe = .Laplace }
++    opt.omit_shift = method == "fixed" || method == "unshifted"
+     let m = mode(n,layers,g,opt)
+     let count = n*n*layers
+     let s = deluge.Solver.new(g,count,opt)
+@@ -129,7 +133,11 @@
+     if n != 16 && n != 24 { fail std.Malformed { at:0 } }
+     if layers != n && layers != n+1 { fail std.Malformed { at:1 } }
+     if force != "gravity" && force != "capillary" && force != "both" { fail std.Malformed { at:2 } }
+-    if method != "release" && method != "history" { fail std.Malformed { at:4 } }
++    let known = false
++    for label in ["release","support","drift","ab","velocity","affine","history","fixed","unshifted"] {
++        if method == label { known = true }
++    }
++    if !known { fail std.Malformed { at:4 } }
+     for sign in [1.0f64,-1.0,0.0] { launch(n,layers,force,seed,method,sign)? }
+ }
+ 

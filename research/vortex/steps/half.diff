@@ -1,0 +1,5 @@
+--- a/challenge/main.blood
++++ b/challenge/main.blood
+@@ -87 +87 @@
+-    let steps = 64*std.num.max(3u64,std.f64.ceil(2.5*period/(64.0*bound)).to_u64())
++    let steps = 128*std.num.max(3u64,std.f64.ceil(2.5*period/(64.0*bound)).to_u64())

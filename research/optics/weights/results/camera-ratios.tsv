@@ -1,0 +1,7 @@
+run	scene	setting	paired_ratio	up_ratio	down_ratio	faster_of_12
+replay	break	preview	0.8143	0.7990	0.8528	12
+replay	break	standard	0.8715	0.9006	0.8431	10
+replay	break	final	0.8694	0.8033	0.9103	10
+replay	twist	preview	0.8032	0.8895	0.7271	12
+replay	twist	standard	0.9109	0.9005	0.9259	9
+replay	twist	final	0.8158	0.8132	0.8158	12

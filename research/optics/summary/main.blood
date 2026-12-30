@@ -1,0 +1,349 @@
+namespace comparison
+
+priv const SHOTS: [str;2] = ["break","twist"]
+priv const SETTINGS: [str;7] = ["A-B","preview","fast","standard","final","fine","detail"]
+priv const JOBS: [str;9] = ["preview","fast","standard","final","fine","detail","preview","standard","final"]
+
+priv fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x,4) }
+
+priv fn save(file: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = Vec.new<u8>()
+    buf.push_str(data)
+    std.sys.Fs.write_atomic(file,buf)?
+}
+
+priv fn index_of(values: [str],x: str) -> u64 fails { std.Malformed } {
+    for i in 0..values.len() { if values[i] == x { return i } }
+    fail std.Malformed { at:0 }
+}
+
+priv fn value(x: str) -> f64 fails { std.Malformed } {
+    let v = std.num.parse_f64(x)?
+    if !std.f64.is_finite(v) || v < 0.0 { fail std.Malformed { at:0 } }
+    v
+}
+
+priv fn summarize_quality(data: str,width: u64,mut out: str) fails { std.Malformed,std.Overflow } {
+    let lines = std.text.lines(data)
+    assert lines.len() == 85
+    assert lines[0] == "scene\tframe\twidth\tsetting\tlinear_rms\trgb_rms\tedge_rms\tchange_rms\tlarge_pct\trgb_vs_A\trgb_vs_B"
+    let at = 1u64
+    for shot in SHOTS {
+        for mode in SETTINGS {
+            let totals = [0.0f64,0.0,0.0,0.0,0.0,0.0,0.0]
+            for k in 0..6u64 {
+                let row = std.text.split(lines[at],"\t")
+                at += 1
+                assert row.len() == 11 && row[0] == shot && row[3] == mode
+                assert std.num.parse_u64(row[1])? == k && std.num.parse_u64(row[2])? == width
+                for j in 0..7u64 {
+                    if j == 3 && k == 0 { assert row[j+4] == "-"; continue }
+                    let v = value(row[j+4])?
+                    if j == 4 { assert v <= 100.0 }
+                    // Frame changes require contiguous frames. All other
+                    // scores use just the three withheld ones.
+                    if j == 3 || k%2 == 1 { totals[j] += v }
+                }
+            }
+            out.push("$width\t$shot\t$mode")
+            for j in 0..7u64 {
+                let n = if j == 3 { 5.0f64 } else { 3.0f64 }
+                out.push("\t${fixed(totals[j]/n)}")
+            }
+            out.push("\n")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Sample {
+    workers: u64 = 0
+    row: u64 = 0
+    prep: u64 = 0
+    camera: u64 = 0
+    total: u64 = 0
+    voxels: u64 = 0
+    pfm: u64 = 0
+    png: u64 = 0
+}
+
+priv fn same(a: Sample,b: Sample) -> bool {
+    a.voxels == b.voxels && a.pfm == b.pfm && a.png == b.png
+}
+
+// Subtract one stage at a time so an impossible duration cannot wrap
+// around to a plausible total.
+priv fn valid_duration(total: u64,a: u64,b: u64,c: u64,d: u64) -> bool {
+    if b == 0 || c == 0 || d == 0 || a >= total || b >= total-a { return false }
+    let rest = total-a-b
+    c < rest && rest-c == d
+}
+
+// Only the first capture skips a refresh. Every capture develops the
+// image and encodes a PNG, even when the output goes straight to a CRC.
+priv fn valid_capture(s: Sample,rep: u64,develop: u64,png: u64) -> bool {
+    if s.voxels == 0 || s.pfm > 4294967295 || s.png > 4294967295 { return false }
+    if rep > 0 && s.prep == 0 { return false }
+    valid_duration(s.total,s.prep,s.camera,develop,png)
+}
+
+priv fn timings(data: str) -> Vec<Sample> fails { std.Malformed,std.Overflow } {
+    let lines = std.text.lines(data)
+    assert lines.len() == 433
+    assert lines[0] == "order\tbuild\tscene\tframe\twidth\tsetting\trep\tworkers\tmarkers\tvoxels\tprepare_ns\tcamera_ns\tdevelop_ns\tpng_ns\ttotal_ns\tcrc_pfm\tcrc_png"
+    let samples = Vec.filled<Sample>(432,Sample {})
+    let workers = 0u64
+    for i in 1..lines.len() {
+        let a = std.text.split(lines[i],"\t")
+        assert a.len() == 17
+        let order = index_of(["up","down"],a[0])?
+        let shot = index_of(SHOTS,a[2])?
+        let frame = index_of(["1","3","5"],a[3])?
+        assert a[4] == "640"
+        let job = if a[1] == "before" { 6+index_of(JOBS[6..],a[5])? }
+            else { assert a[1] == "shutter"; index_of(JOBS[..6],a[5])? }
+        let rep = std.num.parse_u64(a[6])?
+        assert rep < 4
+        let w = std.num.parse_u64(a[7])?
+        if workers == 0 { workers = w }
+        assert w > 0 && w == workers
+        assert std.num.parse_u64(a[8])? == (if shot == 0 { 249292u64 } else { 179852u64 })
+        let s = Sample { workers:w,row:i,prep:std.num.parse_u64(a[10])?,camera:std.num.parse_u64(a[11])?,
+                         total:std.num.parse_u64(a[14])?,voxels:std.num.parse_u64(a[9])?,
+                         pfm:std.num.parse_u64(a[15])?,png:std.num.parse_u64(a[16])? }
+        if !valid_capture(s,rep,std.num.parse_u64(a[12])?,std.num.parse_u64(a[13])?) {
+            fail std.Malformed { at:i }
+        }
+        let slot = 216*shot+24*job+8*frame+4*order+rep
+        assert samples[slot].total == 0
+        samples[slot] = s
+    }
+    for i in 0..samples.len() {
+        assert samples[i].total > 0 && same(samples[i],samples[i-i%8])
+        let job = (i/24)%9
+        if job >= 6 {
+            let paired = [0u64,2,3][job-6]
+            assert same(samples[i],samples[i-24*(job-paired)])
+        }
+    }
+    samples
+}
+
+// Each row is stored by scene, build, setting, frame, order and repetition.
+// Timing varies, but the job order, inputs and output must match the first run.
+priv fn check_repeat(first: [Sample],repeat: [Sample]) fails { std.Malformed } {
+    if first.len() != repeat.len() { fail std.Malformed { at:repeat.len() } }
+    for i in 0..first.len() {
+        if first[i].workers != repeat[i].workers || first[i].row != repeat[i].row || !same(first[i],repeat[i]) {
+            fail std.Malformed { at:repeat[i].row }
+        }
+    }
+}
+
+priv fn median(mut x: [f64]) -> f64 {
+    assert !x.is_empty()
+    for i in 1..x.len() {
+        let v = x[i]
+        let j = i
+        while j > 0 && x[j-1] > v {
+            x[j] = x[j-1]
+            j -= 1
+        }
+        x[j] = v
+    }
+    0.5*(x[(x.len()-1)/2]+x[x.len()/2])
+}
+
+priv fn summarize_time(samples: [Sample]) -> str {
+    assert samples.len() == 432
+    let out = "scene\tbuild\tsetting\tmedian_prepare_ms\tmedian_camera_ms\tmedian_total_ms\tmin_total_ms\tmax_total_ms\tcompared_with\tmedian_paired_ratio\tfaster_of_12\n"
+    for shot in 0..2u64 {
+        for job in 0..9u64 {
+            let build = if job < 6 { "shutter" } else { "before" }
+            let control = [6u64,2,7,8,3,3,6,7,8][job]
+            let target = if control < 6 { "shutter" } else { "before" }
+            let prep = Vec.new<f64>()
+            let camera = Vec.new<f64>()
+            let total = Vec.new<f64>()
+            let ratios = Vec.new<f64>()
+            let wins = 0u64
+            for k in 0..24u64 {
+                if k%4 < 2 { continue }
+                let row = 216*shot+k
+                let x = samples[row+24*job]
+                let y = samples[row+24*control]
+                prep.push(x.prep.to_f64()/1.0e6)
+                camera.push(x.camera.to_f64()/1.0e6)
+                total.push(x.total.to_f64()/1.0e6)
+                ratios.push(x.total.to_f64()/y.total.to_f64())
+                if x.total < y.total { wins += 1 }
+            }
+            assert total.len() == 12
+            let mid = median(mut total)
+            out.push("${SHOTS[shot]}\t$build\t${JOBS[job]}\t${fixed(median(mut prep))}\t${fixed(median(mut camera))}")
+            out.push("\t${fixed(mid)}\t${fixed(total[0])}\t${fixed(total[11])}")
+            if job >= 6 { out.push("\t-\t-\t-\n") }
+            else { out.push("\t$target-${JOBS[control]}\t${fixed(median(mut ratios))}\t$wins\n") }
+        }
+    }
+    out
+}
+
+priv fn verify_memory(data: str) fails { std.Malformed,std.Overflow } {
+    let lines = std.text.lines(data)
+    assert lines.len() == 13 && lines[0] == "build\tscene\tframe\twidth\tsetting\tmax_rss_bytes\tcrc_pfm\tcrc_png"
+    for pair in 0..6u64 {
+        let a = std.text.split(lines[1+pair*2],"\t")
+        let b = std.text.split(lines[2+pair*2],"\t")
+        assert a.len() == 8 && b.len() == 8
+        assert a[0] == (if pair < 3 { "before" } else { "shutter" })
+        assert b[0] == (if pair < 3 { "shutter" } else { "before" })
+        assert a[1] == SHOTS[pair/3] && a[2] == "3" && a[3] == "1920" && a[4] == JOBS[6+pair%3]
+        for i in 1..8u64 {
+            if i == 5 { assert std.num.parse_u64(a[i])? > 0 && std.num.parse_u64(b[i])? > 0 }
+            else { assert a[i] == b[i] }
+        }
+        for i in 6..8u64 { assert std.num.parse_u64(a[i])? <= 4294967295 }
+    }
+}
+
+priv fn check_picture(path: str,crc: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let png = std.sys.Fs.read(path)?
+    assert png.len() > 24 && std.bytes.load_u32_be(png,16) == 640 && std.bytes.load_u32_be(png,20) == 400
+    assert std.hash.crc32(png).to_u64() == crc
+}
+
+priv fn verify_pictures(src: str,samples: [Sample]) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let lines = std.text.lines(std.sys.Fs.read_text("$src/materials.tsv")?)
+    assert lines.len() == 22 && lines[0] == "material\tsetting\tlinear_rms\trgb_rms\tedge_rms\tlarge_pct\trgb_vs_A\trgb_vs_B\tcrc_png"
+    let at = 1u64
+    for name in ["water","amber","oil"] {
+        for mode in ["A-B","final","fine","detail","standard","fast","preview"] {
+            let row = std.text.split(lines[at],"\t")
+            at += 1
+            assert row.len() == 9 && row[0] == name && row[1] == mode
+            for i in 2..8u64 { let _ = value(row[i])? }
+            assert value(row[5])? <= 100.0
+            if mode == "A-B" { assert value(row[6])? == 0.0 && row[7] == row[3] }
+            let crc = std.num.parse_u64(row[8])?
+            assert crc <= 4294967295
+            if mode == "final" { check_picture("$src/../../../docs/$name.png",crc)? }
+        }
+    }
+    // The four inline examples are the measured frame 3. The middle
+    // frame starts at index 8 in each block of 24 timing rows.
+    for shot in 0..2u64 {
+        let name = if shot == 0 { "crown" } else { "collision" }
+        for job in [1u64,5] {
+            let mode = JOBS[job]
+            check_picture("$src/../examples/$name-$mode.png",samples[216*shot+24*job+8].png)?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    let args = std.os.args()
+    if args.len() == 4 && args[0] == "weights" {
+        power_report(args[1],args[2],args[3])?
+        return
+    }
+    if args.len() == 3 && args[0] == "motion" {
+        motion_report(args[1],args[2])?
+        return
+    }
+    if args.len() == 3 && args[0] == "tiles" {
+        tiles_report(args[1],args[2])?
+        return
+    }
+    if args.len() == 3 && args[0] == "stills" {
+        stills_report(args[1],args[2])?
+        return
+    }
+    if args.len() == 5 && args[0] == "buffers" {
+        buffer_report(BufferInputs { pairs:args[1].clone(),poses:args[2].clone(),times:args[3].clone() },args[4])?
+        return
+    }
+    if args.len() == 5 && args[0] == "orbit" {
+        orbit_report(OrbitInputs { quality:args[1].clone(),timing:args[2].clone(),original:args[3].clone() },args[4])?
+        return
+    }
+    if args.len() == 4 && args[0] == "replay" {
+        replay(args[1],args[2],args[3])?
+        return
+    }
+    if args.len() == 4 && args[0] == "repeat" {
+        let a = timings(std.sys.Fs.read_text(args[1])?)?
+        let b = timings(std.sys.Fs.read_text(args[2])?)?
+        check_repeat(a,b)?
+        let camera = "run\tscene\tsetting\tpaired_ratio\tup_ratio\tdown_ratio\tfaster_of_12\n"
+        camera_stage(a,"first",mut camera)
+        camera_stage(b,"repeat",mut camera)
+        save("${args[3]}/camera-ratios.tsv",camera)?
+        save("${args[3]}/time-repeat.tsv",summarize_time(b))?
+        return
+    }
+    let local = args.len() == 3 && args[0] == "local"
+    assert local || args.len() == 2
+    let src = if local { args[1] } else { args[0] }
+    let images = if local { "$src/pictures" } else { src }
+    let dst = if local { args[2] } else { args[1] }
+    let quality = "width\tscene\tsetting\tlinear_rms\trgb_rms\tedge_rms\tchange_rms\tlarge_pct\trgb_vs_A\trgb_vs_B\n"
+    for w in [240u64,640] {
+        summarize_quality(std.sys.Fs.read_text("$images/quality-$w.tsv")?,w,mut quality)?
+    }
+    save("$dst/image-summary.tsv",quality)?
+    let samples = timings(std.sys.Fs.read_text("$src/timing.tsv")?)?
+    if local {
+        orbit_report(OrbitInputs { quality:"$src/orbit-q/quality.tsv",timing:"$src/orbit-t/timing.tsv",
+                                   original:"$images/quality-240.tsv" },dst)?
+    } else {
+        verify_memory(std.sys.Fs.read_text("$src/memory.tsv")?)?
+        verify_pictures(src,samples)?
+    }
+    save("$dst/time-summary.tsv",summarize_time(samples))?
+}
+
+test "timed captures must include development and encoding, even during warm-up" {
+    let s = Sample { camera:40,total:50,voxels:2,png:4294967295 }
+    assert valid_capture(s,0,6,4)
+    assert !valid_capture(s,0,0,10)
+    assert !valid_capture(s,0,10,0)
+    assert !valid_capture(s,0,5,4)
+    assert !valid_capture(s,1,6,4)
+    s.prep = 1
+    assert valid_capture(s,1,5,4)
+    s.pfm = 4294967296
+    assert !valid_capture(s,1,5,4)
+    s.pfm = 0
+    s.camera = 0xffff_ffff_ffff_ffff
+    assert !valid_capture(s,1,46,4)
+}
+
+test "repeat requires identical jobs and pixels while allowing elapsed time to vary" {
+    let a = Sample { row:2,workers:12,total:700,pfm:17,png:9,voxels:300 }
+    let b = a
+    b.total = 300
+    assert (try check_repeat([a],[b])).is_ok()
+    b.row = 3
+    assert (try check_repeat([a],[b])).is_err()
+    b.row = a.row
+    b.workers = 6
+    assert (try check_repeat([a],[b])).is_err()
+    b.workers = a.workers
+    b.pfm += 1
+    assert (try check_repeat([a],[b])).is_err()
+}
+
+test "steady timings use only warmed runs and preserve order pairing" {
+    let s = Vec.filled<Sample>(432,Sample { prep:1000,camera:3000,total:4000 })
+    for i in 0..24u64 {
+        if i%4 < 2 { s[i].total = 600000 }
+        else if i%4 == 2 { s[i].total = 8000 }
+    }
+    let rows = summarize_time(s)
+    let lines = std.text.lines(rows)
+    assert lines.len() == 19
+    let row = std.text.split(lines[1],"\t")
+    assert row[2] == "preview" && row[5] == "0.0060" && row[9] == "1.5000" && row[10] == "0"
+    assert (try value("-1.5")).is_err()
+}

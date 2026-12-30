@@ -1,0 +1,191 @@
+// The offline guide is generated entirely from checked tables and figures.
+namespace guide
+
+priv const SEEDS: [str;4] = ["0","42","99013","336037"]
+priv const LAYOUT: [str;4] = ["Lattice","Seed 42","Seed 99013","Seed 336037"]
+priv const FLOWS: [str;4] = ["unit","stretch","decay","reverse"]
+priv const TITLES: [str;4] = ["One roll","Two rolls","Viscous","Reversed"]
+priv const FORCES: [str;3] = ["gravity","capillary","both"]
+priv const NAMES: [str;3] = ["Gravity","Surface tension","Both forces"]
+
+priv fn fixed(v: f64,digits: u64) -> str { std.text.fmt_f64_fixed(v,digits) }
+
+priv fn insert(template: str,key: str,value: str) -> str {
+    let a = std.text.split(template,key)
+    assert a.len() == 2
+    "${a[0]}$value${a[1]}"
+}
+
+priv fn graphic(svg: str,id: str) -> str {
+    let t = insert(svg,"aria-labelledby='title desc'","aria-labelledby='$id-title $id-desc'")
+    let s = insert(t,"id='title'","id='$id-title'")
+    insert(s,"id='desc'","id='$id-desc'")
+}
+
+priv fn number(x: str) -> f64 fails { std.Malformed } {
+    let v = std.num.parse_f64(x)?
+    if !std.f64.is_finite(v) || v < 0.0 { fail std.Malformed { at:0 } }
+    v
+}
+
+priv fn choices(kind: str,title: str,values: [str],default_index: u64) -> str {
+    let out = "<fieldset><legend>$title</legend><div class='options'>"
+    for i in 0..values.len() {
+        let state = if default_index == i { " checked" } else { "" }
+        out.push("<label><input type='radio' name='$kind' id='$kind-$i'$state><span>${values[i]}</span></label>")
+    }
+    out.push("</div></fieldset>\n")
+    out
+}
+
+priv fn vector_field() -> str {
+    let svg = "<svg class='field' role='img' aria-label='Direction and relative speed of the analytic one-roll flow' viewBox='0 0 260 260'>"
+    svg.push("<defs><marker id='arrow' viewBox='0 0 5 5' refX='4.6' refY='2.5' markerWidth='3.5' markerHeight='3.5' orient='auto'><path d='M0 0L5 2.5 0 5Z' fill='#89e4d1'/></marker></defs><g fill='none' stroke='#89e4d1' stroke-width='1.45' stroke-linecap='round' marker-end='url(#arrow)'>")
+    for j in 0..12u64 {
+        for i in 0..12u64 {
+            let y = (i.to_f64()+0.5)/12.0
+            let z = (j.to_f64()+0.5)/12.0
+            let (s,c) = std.f64.sin_cos(std.f64.PI*y)
+            let (a,b) = std.f64.sin_cos(std.f64.PI*z)
+            let x = 10.0+240.0*y
+            let h = 250.0-240.0*z
+            let dx = 8.3*s*b
+            let dy = 8.3*c*a
+            svg.push("<path d='M${fixed(x-dx,2)} ${fixed(h-dy,2)}L${fixed(x+dx,2)} ${fixed(h+dy,2)}'/>")
+        }
+    }
+    svg.push("</g></svg>")
+    svg
+}
+
+priv fn rotation_table(data: str) -> str fails { std.Malformed } {
+    let lines = std.text.lines(data)
+    assert lines.len() == 65
+    assert lines[0] == "flow,seed,n,divisor,markers,steps,marker_updates,particle_l2,face_l2,max_error,energy_error,stream_rms,missing_fraction"
+    let page = choices("flow","Flow",TITLES,0)
+    page.push(choices("rot","Starting placement",LAYOUT,1))
+    let high = 0.0f64
+    for i in 1..65u64 {
+        let row = std.text.split(lines[i],",")
+        assert row.len() == 13
+        let v = number(row[7])?
+        high = std.num.max(high,v)
+    }
+    let scale = std.f64.ceil(20.0*high)/20.0
+    assert scale > 0.0
+    for flow in 0..4u64 {
+        for seed in 0..4u64 {
+            page.push("<div class='entry flow$flow rot$seed'><div class='scroll' tabindex='0'><table><caption>${TITLES[flow]} · ${LAYOUT[seed]}</caption>")
+            page.push("<thead><tr><th>Cells</th><th>Step</th><th>Work</th><th class='chart'>Particle error</th><th>Face error</th><th>Missing cells</th></tr></thead><tbody>")
+            for setting in 0..4u64 {
+                let row = std.text.split(lines[1+16*flow+4*seed+setting],",")
+                let size = [32u64,32,32,48][setting]
+                let divisor = [4u64,8,16,4][setting]
+                assert row[0] == FLOWS[flow] && row[1] == SEEDS[seed] && row[2] == "$size" && row[3] == "$divisor"
+                let work = number(row[6])?/16777216.0
+                let p = number(row[7])?
+                let g = number(row[8])?
+                let count = std.f64.floor(number(row[12])?*(size*size*size/4).to_f64()+0.5).to_u64()
+                page.push("<tr><th>$size</th><td>h/$divisor</td><td>${fixed(work,2)}×</td>")
+                page.push("<td><div class='bar'><span><i style='width:${fixed(p*100.0/scale,3)}%'></i></span>${fixed(100.0*p,2)}%</div></td>")
+                page.push("<td>${fixed(g*100.0,2)}%</td><td>$count</td></tr>")
+            }
+            page.push("</tbody></table></div></div>\n")
+        }
+    }
+    page.push("<p class='note'>Particle bars share a 0 to ${fixed(100.0*scale,0)}% scale. h is one cell width. Work counts marker updates relative to the first row. It excludes the cost of solving pressure. Missing cells is the largest number of cells left out of the pressure solve at once.</p>")
+    page
+}
+priv fn wave_table(data: str,reference: str) -> str fails { std.Malformed } {
+    let lines = std.text.lines(data)
+    assert lines.len() == 49
+    assert lines[0] == "n,half_layers,force,seed,steps,half_steps,dt,half_dt,base_height_rms,half_height_rms,base_velocity_rms,half_velocity_rms,base_field_rms,half_field_rms,base_max_height_error,half_max_height_error,base_height_odd_error,half_height_odd_error,base_rest_peak_mps,half_rest_peak_mps"
+    let page = choices("force","Wave driver",NAMES,2)
+    page.push(choices("wet","Starting placement",LAYOUT,1))
+    let readings = std.text.lines(reference)
+    assert readings.len() == 241 && readings[0] == "comparison\tn\thalf_layers\tforce\tseed\tmetric\tlinear_base\tlinear_alt\tnonlinear_base\tnonlinear_alt\ttarget_rms_shift\tlinear_result\tnonlinear_result\tstable_by_bound\tclose"
+    page.push(choices("target","Reference wave",["Linear","Nonlinear"],0))
+    let names = ["Linear","Nonlinear"]
+    for model in 0..2u64 {
+        let wins = 0u64
+        let changes = 0u64
+        for force in 0..3u64 {
+            for seed in 0..4u64 {
+                page.push("<div class='entry force$force wet$seed target$model'><div class='scroll' tabindex='0'><table><caption>${NAMES[force]} · ${LAYOUT[seed]} <small>· ${names[model]} reference</small></caption>")
+                page.push("<thead><tr><th>Cells</th><th>Depth</th><th>Steps</th><th>Original error</th><th>Half-step error</th><th>Change</th></tr></thead><tbody>")
+                for grid in 0..4u64 {
+                    let r = std.text.split(lines[1+12*grid+4*force+seed],",")
+                    let n = if grid < 2 { 16u64 } else { 24u64 }
+                    let layers = n+grid%2
+                    assert r.len() == 20 && r[0] == "$n" && r[1] == "$layers" && r[2] == FORCES[force] && r[3] == SEEDS[seed]
+                    let steps = number(r[4])?.to_u64()
+                    assert number(r[5])? == (steps*2).to_f64()
+                    let x = std.text.split(readings[13+20*(grid*3+force)+2*seed],"\t")
+                    assert x.len() == 15 && x[0] == "half_step" && x[1] == r[0] && x[2] == r[1] &&
+                           x[3] == r[2] && x[4] == r[3] && x[5] == "height"
+                    assert std.f64.abs(number(x[6])?-number(r[8])?) < 1.0e-13
+                    assert std.f64.abs(number(x[7])?-number(r[9])?) < 1.0e-13
+                    let a = number(x[6+2*model])?*100.0
+                    let b = number(x[7+2*model])?*100.0
+                    let flipped = x[11] != x[12]
+                    if flipped {
+                        assert n == 24 && layers == 24 && force == 2 && seed == 1
+                        changes += 1
+                    }
+                    if b < a { wins += 1 }
+                    let tag = if flipped { " class='flip'" } else { "" }
+                    let sign = if a > b { "−" } else if b > a { "+" } else { "" }
+                    let kind = if a > b { "less" } else if b > a { "more" } else { "" }
+                    let delta = std.f64.abs(a-b)
+                    let digits = if delta > 0.0 && delta < 0.001 { 4u64 } else { 3u64 }
+                    page.push("<tr$tag><th>$n</th><td>${fixed(layers.to_f64()/2.0,1)}</td><td>$steps → ${2*steps}</td><td>${fixed(a,digits)}%</td><td>${fixed(b,digits)}%</td><td class='$kind'>$sign${fixed(delta,digits)}</td></tr>")
+                }
+                page.push("</tbody></table></div></div>\n")
+            }
+        }
+        assert changes == 1 && wins == 20+model
+        page.push("<div class='count target$model'><strong>$wins of 48</strong> wave heights improved with the half step</div>")
+    }
+    page
+}
+
+pub fn main() needs { std.sys.Fs,std.sys.Env } fails { std.sys.IoError,std.Malformed } {
+    let args = std.os.args()
+    assert args.len() == 4 || args.len() == 6
+    let report = args[0]
+    let template = std.sys.Fs.read_text(args[1])?
+    let with_field = insert(template,"@@FIELD@@",vector_field())
+    let controls = rotation_table(std.sys.Fs.read_text("$report/steps-rotation.csv")?)?
+    let rotations = insert(with_field,"@@ROTATION@@",controls)
+    let water = wave_table(std.sys.Fs.read_text("$report/steps-water.csv")?,std.sys.Fs.read_text(args[3])?)?
+    let waves = insert(rotations,"@@WATER@@",water)
+    let curves = graphic(std.sys.Fs.read_text("$report/accuracy.svg")?,"filled")
+    let results = insert(waves,"@@ACCURACY@@",curves)
+    let heat = graphic(std.sys.Fs.read_text("$report/waves.svg")?,"waves")
+    let with_waves = insert(results,"@@WAVES@@",heat)
+    let energy = energy_table(std.sys.Fs.read_text("$report/energy.tsv")?)?
+    let with_energy = insert(with_waves,"@@ENERGY@@",energy)
+    // The standalone v1.2.3 archive contains the four original sections.
+    // The lab on changing intervals uses the working EnclosedFlow library.
+    let section = ""
+    let link = ""
+    if args.len() == 6 {
+        let schedule = schedules(std.sys.Fs.read_text(args[4])?)?
+        section = insert(std.sys.Fs.read_text(args[5])?,"@@SCHEDULES@@",schedule)
+        link = "<a href='#intervals'>Step changes</a>"
+    }
+    let nav = insert(with_energy,"@@INTERVAL_TAB@@",link)
+    let page = insert(nav,"@@INTERVALS@@",section)
+    let bytes = Vec.new<u8>()
+    bytes.push_str(page)
+    std.sys.Fs.write_atomic(args[2],bytes)?
+}
+
+test "figure ids and controls stay independent without client-side code" {
+    assert insert("a@@BEGIN@@z","@@BEGIN@@","b") == "abz"
+    let svg = "<svg aria-labelledby='title desc'><title id='title'/><desc id='desc'/></svg>"
+    assert graphic(svg,"a") == "<svg aria-labelledby='a-title a-desc'><title id='a-title'/><desc id='a-desc'/></svg>"
+    let html = choices("force","Wave driver",NAMES,2)
+    assert std.text.split(html," checked").len() == 2
+    assert std.text.split(html,"type='radio'").len() == 4
+}

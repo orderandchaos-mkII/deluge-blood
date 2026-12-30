@@ -1,0 +1,98 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='1120' height='692' viewBox='0 0 1120 692' role='img' aria-labelledby='title desc'>
+<title id='title'>Two waves at the first expected flat crossing</title><desc id='desc'>Signed particle displacement from opposite releases. The water example approaches the expected crossing. The short capillary wave retains about half of its displacement on both layouts.</desc>
+<rect width='1120' height='692' fill='white'/><g font-family='Helvetica Neue,Arial,sans-serif' style='font-variant-numeric:tabular-nums'>
+<text x='36.00' y='50.00' font-size='32' font-weight='700' fill='#152f40' text-anchor='start'>Two waves at the first expected flat crossing</text>
+<text x='37.00' y='89.00' font-size='20' font-weight='400' fill='#486273' text-anchor='start'>Displacement from opposite releases as a percentage of the imposed amplitude. Each tank is 10 mm long.</text>
+<path d='M37 128 L89 128' stroke='#192d3b' stroke-dasharray='10 7' stroke-width='2.5'/><text x='101.00' y='134.00' font-size='18' font-weight='600' fill='#152f40' text-anchor='start'>Linear theory</text>
+<path d='M287.00 128.00 L337.00 128.00' stroke='#4057a4' stroke-width='4'/>
+<text x='350.00' y='134.00' font-size='18' font-weight='600' fill='#152f40' text-anchor='start'>Regular lattice</text>
+<circle cx='548' cy='128' r='4.5' fill='#007069'/><circle cx='564' cy='128' r='4.5' fill='#007069'/><circle cx='580' cy='128' r='4.5' fill='#007069'/><text x='596.00' y='134.00' font-size='18' font-weight='600' fill='#152f40' text-anchor='start'>Seed 42</text>
+<text x='1083.00' y='134.00' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>Crest displacement of 1/32 cell</text>
+<path d='M36.00 158.00 L1084.00 158.00' stroke='#cddbdd' stroke-width='1'/>
+<text x='315.50' y='199.00' font-size='22' font-weight='700' fill='#152f40' text-anchor='middle'>Water, mode 1, 48 cells</text>
+<path d='M96.00 232.00 L535.00 232.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='84.00' y='238.00' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>100%</text>
+<path d='M96.00 232.00 L96.00 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='96.00' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>0</text>
+<path d='M96.00 287.50 L535.00 287.50' stroke='#d3dfe4' stroke-width='1'/>
+<text x='84.00' y='293.50' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>75%</text>
+<path d='M205.75 232.00 L205.75 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='205.75' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>1/16</text>
+<path d='M96.00 343.00 L535.00 343.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='84.00' y='349.00' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>50%</text>
+<path d='M315.50 232.00 L315.50 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='315.50' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>1/8</text>
+<path d='M96.00 398.50 L535.00 398.50' stroke='#d3dfe4' stroke-width='1'/>
+<text x='84.00' y='404.50' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>25%</text>
+<path d='M425.25 232.00 L425.25 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='425.25' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>3/16</text>
+<path d='M96.00 454.00 L535.00 454.00' stroke='#708890' stroke-width='1'/>
+<text x='84.00' y='460.00' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>0%</text>
+<path d='M535.00 232.00 L535.00 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='535.00' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>1/4</text>
+<path d='M96.00 232.01 L96.55 232.01 L109.79 232.23 L123.57 233.03 L137.36 234.36 L151.14 236.25 L164.38 238.57 L178.17 241.49 L191.95 244.93 L205.74 248.86 L219.52 253.30 L233.31 258.23 L247.10 263.64 L260.88 269.50 L274.12 275.55 L287.90 282.27 L301.69 289.42 L315.48 296.96 L329.26 304.88 L343.05 313.17 L356.84 321.79 L370.62 330.74 L383.86 339.61 L397.64 349.12 L411.43 358.89 L425.22 368.88 L439.00 379.09 L452.79 389.47 L466.57 400.01 L480.36 410.68 L493.59 421.02 L507.38 431.88 L521.17 442.79 L534.95 453.73 ' fill='none' stroke='#4057a4' stroke-width='4'/>
+<path d='M96.00 232.00 L99.43 232.02 L102.86 232.07 L106.29 232.15 L109.72 232.27 L113.15 232.42 L116.58 232.60 L120.01 232.82 L123.44 233.07 L126.87 233.35 L130.30 233.67 L133.73 234.02 L137.16 234.40 L140.59 234.82 L144.02 235.27 L147.45 235.75 L150.88 236.27 L154.30 236.81 L157.73 237.39 L161.16 238.01 L164.59 238.65 L168.02 239.33 L171.45 240.04 L174.88 240.78 L178.31 241.56 L181.74 242.37 L185.17 243.20 L188.60 244.08 L192.03 244.98 L195.46 245.91 L198.89 246.88 L202.32 247.87 L205.75 248.90 L209.18 249.96 L212.61 251.05 L216.04 252.16 L219.47 253.31 L222.90 254.49 L226.33 255.70 L229.76 256.94 L233.19 258.21 L236.62 259.51 L240.05 260.84 L243.48 262.20 L246.91 263.58 L250.34 265.00 L253.77 266.44 L257.20 267.91 L260.63 269.41 L264.05 270.94 L267.48 272.50 L270.91 274.08 L274.34 275.69 L277.77 277.32 L281.20 278.99 L284.63 280.68 L288.06 282.39 L291.49 284.13 L294.92 285.90 L298.35 287.69 L301.78 289.51 L305.21 291.35 L308.64 293.22 L312.07 295.11 L315.50 297.02 L318.93 298.96 L322.36 300.92 L325.79 302.91 L329.22 304.91 L332.65 306.94 L336.08 309.00 L339.51 311.07 L342.94 313.16 L346.37 315.28 L349.80 317.42 L353.23 319.58 L356.66 321.75 L360.09 323.95 L363.52 326.17 L366.95 328.41 L370.38 330.66 L373.80 332.94 L377.23 335.23 L380.66 337.54 L384.09 339.87 L387.52 342.21 L390.95 344.58 L394.38 346.96 L397.81 349.35 L401.24 351.76 L404.67 354.19 L408.10 356.63 L411.53 359.08 L414.96 361.55 L418.39 364.04 L421.82 366.53 L425.25 369.04 L428.68 371.57 L432.11 374.10 L435.54 376.65 L438.97 379.21 L442.40 381.78 L445.83 384.36 L449.26 386.95 L452.69 389.56 L456.12 392.17 L459.55 394.79 L462.98 397.42 L466.41 400.06 L469.84 402.71 L473.27 405.36 L476.70 408.02 L480.13 410.69 L483.55 413.37 L486.98 416.05 L490.41 418.73 L493.84 421.43 L497.27 424.12 L500.70 426.82 L504.13 429.53 L507.56 432.24 L510.99 434.95 L514.42 437.67 L517.85 440.39 L521.28 443.11 L524.71 445.83 L528.14 448.55 L531.57 451.28 L535.00 454.00 ' fill='none' stroke='#192d3b' stroke-dasharray='10 7' stroke-width='2.5'/>
+<circle cx='96.00' cy='232.01' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='123.57' cy='233.28' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='151.14' cy='236.88' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='178.17' cy='242.62' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='205.74' cy='250.60' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='233.31' cy='260.64' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='260.88' cy='272.64' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='287.90' cy='286.23' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='315.48' cy='301.82' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='343.05' cy='319.01' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='370.62' cy='337.63' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='397.64' cy='357.09' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='425.22' cy='377.96' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='452.79' cy='399.60' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='480.36' cy='421.79' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='507.38' cy='443.84' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='534.95' cy='466.41' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<text x='315.50' y='552.00' font-size='17' font-weight='600' fill='#152f40' text-anchor='middle'>Target 0.02%   /   Lattice 0.12%   /   Seed 42 -5.59%</text>
+<text x='850.50' y='199.00' font-size='22' font-weight='700' fill='#152f40' text-anchor='middle'>Capillary, mode 5, 32 cells</text>
+<path d='M631.00 232.00 L1070.00 232.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='619.00' y='238.00' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>100%</text>
+<path d='M631.00 232.00 L631.00 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='631.00' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>0</text>
+<path d='M631.00 287.50 L1070.00 287.50' stroke='#d3dfe4' stroke-width='1'/>
+<text x='619.00' y='293.50' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>75%</text>
+<path d='M740.75 232.00 L740.75 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='740.75' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>1/16</text>
+<path d='M631.00 343.00 L1070.00 343.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='619.00' y='349.00' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>50%</text>
+<path d='M850.50 232.00 L850.50 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='850.50' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>1/8</text>
+<path d='M631.00 398.50 L1070.00 398.50' stroke='#d3dfe4' stroke-width='1'/>
+<text x='619.00' y='404.50' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>25%</text>
+<path d='M960.25 232.00 L960.25 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='960.25' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>3/16</text>
+<path d='M631.00 454.00 L1070.00 454.00' stroke='#708890' stroke-width='1'/>
+<text x='619.00' y='460.00' font-size='17' font-weight='400' fill='#486273' text-anchor='end'>0%</text>
+<path d='M1070.00 232.00 L1070.00 478.00' stroke='#d3dfe4' stroke-width='1'/>
+<text x='1070.00' y='507.00' font-size='17' font-weight='400' fill='#486273' text-anchor='middle'>1/4</text>
+<path d='M631.00 232.56 L638.67 232.63 L646.34 232.78 L661.68 233.29 L669.35 233.66 L684.68 234.61 L700.02 235.86 L715.36 237.40 L723.03 238.28 L738.37 240.25 L753.70 242.50 L769.04 245.03 L784.38 247.83 L792.05 249.33 L807.39 252.54 L822.73 256.00 L838.06 259.73 L853.40 263.70 L861.07 265.78 L876.41 270.12 L891.75 274.69 L907.08 279.49 L914.75 281.97 L930.09 287.10 L945.43 292.44 L960.77 297.98 L976.11 303.71 L983.77 306.65 L999.11 312.66 L1014.45 318.84 L1029.79 325.19 L1037.46 328.42 L1052.80 335.00 L1068.13 341.72 ' fill='none' stroke='#4057a4' stroke-width='4'/>
+<path d='M631.00 232.00 L634.43 232.02 L637.86 232.07 L641.29 232.15 L644.72 232.27 L648.15 232.42 L651.58 232.60 L655.01 232.82 L658.44 233.07 L661.87 233.35 L665.30 233.67 L668.73 234.02 L672.16 234.40 L675.59 234.82 L679.02 235.27 L682.45 235.75 L685.88 236.27 L689.30 236.81 L692.73 237.39 L696.16 238.01 L699.59 238.65 L703.02 239.33 L706.45 240.04 L709.88 240.78 L713.31 241.56 L716.74 242.37 L720.17 243.20 L723.60 244.08 L727.03 244.98 L730.46 245.91 L733.89 246.88 L737.32 247.87 L740.75 248.90 L744.18 249.96 L747.61 251.05 L751.04 252.16 L754.47 253.31 L757.90 254.49 L761.33 255.70 L764.76 256.94 L768.19 258.21 L771.62 259.51 L775.05 260.84 L778.48 262.20 L781.91 263.58 L785.34 265.00 L788.77 266.44 L792.20 267.91 L795.63 269.41 L799.05 270.94 L802.48 272.50 L805.91 274.08 L809.34 275.69 L812.77 277.32 L816.20 278.99 L819.63 280.68 L823.06 282.39 L826.49 284.13 L829.92 285.90 L833.35 287.69 L836.78 289.51 L840.21 291.35 L843.64 293.22 L847.07 295.11 L850.50 297.02 L853.93 298.96 L857.36 300.92 L860.79 302.91 L864.22 304.91 L867.65 306.94 L871.08 309.00 L874.51 311.07 L877.94 313.16 L881.37 315.28 L884.80 317.42 L888.23 319.58 L891.66 321.75 L895.09 323.95 L898.52 326.17 L901.95 328.41 L905.38 330.66 L908.80 332.94 L912.23 335.23 L915.66 337.54 L919.09 339.87 L922.52 342.21 L925.95 344.58 L929.38 346.96 L932.81 349.35 L936.24 351.76 L939.67 354.19 L943.10 356.63 L946.53 359.08 L949.96 361.55 L953.39 364.04 L956.82 366.53 L960.25 369.04 L963.68 371.57 L967.11 374.10 L970.54 376.65 L973.97 379.21 L977.40 381.78 L980.83 384.36 L984.26 386.95 L987.69 389.56 L991.12 392.17 L994.55 394.79 L997.98 397.42 L1001.41 400.06 L1004.84 402.71 L1008.27 405.36 L1011.70 408.02 L1015.13 410.69 L1018.55 413.37 L1021.98 416.05 L1025.41 418.73 L1028.84 421.43 L1032.27 424.12 L1035.70 426.82 L1039.13 429.53 L1042.56 432.24 L1045.99 434.95 L1049.42 437.67 L1052.85 440.39 L1056.28 443.11 L1059.71 445.83 L1063.14 448.55 L1066.57 451.28 L1070.00 454.00 ' fill='none' stroke='#192d3b' stroke-dasharray='10 7' stroke-width='2.5'/>
+<circle cx='631.00' cy='232.41' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='661.68' cy='233.15' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='684.68' cy='234.47' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='715.36' cy='237.27' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='738.37' cy='240.12' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='769.04' cy='244.92' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='792.05' cy='249.24' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='822.73' cy='255.93' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='853.40' cy='263.66' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='876.41' cy='270.10' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='907.08' cy='279.51' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='930.09' cy='287.15' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='960.77' cy='298.08' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='983.77' cy='306.80' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='1014.45' cy='319.05' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='1037.46' cy='328.68' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<circle cx='1068.13' cy='342.05' r='4.5' fill='#007069' stroke='white' stroke-width='1'/>
+<text x='850.50' y='552.00' font-size='17' font-weight='600' fill='#152f40' text-anchor='middle'>Target 0.67%   /   Lattice 50.58%   /   Seed 42 50.43%</text>
+<text x='560.00' y='591.00' font-size='19' font-weight='600' fill='#486273' text-anchor='middle'>Time as a fraction of the predicted period</text>
+<path d='M36.00 613.00 L1084.00 613.00' stroke='#cddbdd' stroke-width='1'/>
+<text x='37.00' y='643.00' font-size='17' font-weight='400' fill='#486273' text-anchor='start'>Water uses the default tolerances. The capillary trial uses tighter tolerances and zero gravity and viscosity.</text>
+<text x='37.00' y='672.00' font-size='17' font-weight='400' fill='#486273' text-anchor='start'>The last sample is the step nearest a quarter period. Targets use those actual times. Traces overlap where they agree.</text>
+</g></svg>

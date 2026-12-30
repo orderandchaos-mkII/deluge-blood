@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<title>Deluge · Fluid accuracy field guide</title>
+<style>
+:root{color-scheme:light;--ink:#102f41;--light:#466276;--rule:#ccd9df;--sea:#00688b;--deep:#0b2c3d;--paper:#f6f7f4;--hot:#a6421f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);font:18px/1.56 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;color:var(--ink);font-variant-numeric:tabular-nums}
+header{background:var(--deep);color:#f8fcff;border-bottom:4px solid #6ed6c0}
+.wrap{margin:auto;max-width:1192px;padding:0 36px}
+nav,.line,.intro,.brand{display:flex;align-items:center}
+nav{justify-content:space-between;gap:16px;padding:24px 0 21px;border-bottom:1px solid #45616d}
+nav a{color:#c8ebf8;text-decoration:none;font-size:15px;font-weight:550}
+nav a:hover{text-decoration:underline}
+.brand{font-size:20px;font-weight:730;gap:14px;letter-spacing:.12em}
+.brand small{letter-spacing:.02em;font-size:14px;font-weight:500;color:#a9c2cd;border-left:1px solid #78909b;padding-left:14px}
+.line{gap:26px}
+.intro{gap:48px;justify-content:space-between;padding:25px 0 28px}
+.field{width:190px;max-width:25%;flex:none}
+.eyebrow,.tag,legend{font:700 13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;letter-spacing:.095em;text-transform:uppercase}
+.eyebrow{color:#96e5d6}
+h1,h2{font:normal clamp(42px,5vw,66px)/1.07 Georgia,"Times New Roman",serif;letter-spacing:-.04em;margin:14px 0 18px}
+h1{max-width:785px;text-wrap:balance}
+h2{font-size:clamp(33px,3.6vw,46px);margin:12px 0 16px}
+.intro p{color:#ddecf3;font-size:19px;max-width:730px;margin:0}
+p{margin:0 0 14px;max-width:78ch}
+section{padding:34px 0 42px;border-bottom:1px solid var(--rule)}
+.tag{color:var(--sea)}
+.tag span{display:inline-block;margin-right:14px;border-right:1px solid var(--rule);padding-right:14px}
+section a,footer a{color:#005f81;text-underline-offset:3px}
+section strong{font-weight:670}
+.panel{margin:26px 0 0;background:white;padding:24px 28px;border:1px solid var(--rule);border-radius:8px}
+.controls{display:grid;grid-template-columns:1fr 1fr;gap:14px 28px}
+fieldset{padding:0;border:none;min-width:0;margin:0}
+legend{color:var(--light);padding:0 0 8px;letter-spacing:.06em;font-size:12px}
+.options{display:flex;flex-wrap:wrap;gap:5px}
+label{position:relative}
+label input{position:absolute;width:1px;height:1px;opacity:0}
+label span{display:block;background:#eff3f5;padding:10px 12px;font-size:15px;line-height:1.3;cursor:pointer;color:var(--ink);border-radius:4px;font-weight:570}
+label span:hover{box-shadow:inset 0 0 0 1px var(--sea)}
+label input:checked + span{color:#fff;background:var(--sea)}
+a:focus-visible,.scroll:focus-visible,label input:focus-visible + span{outline:3px solid #d6882b;outline-offset:3px}
+.entry,.note{grid-column:1/-1;min-width:0}
+.entry{order:2}.note{order:3}
+.count{order:1;align-self:center;font-size:15px;line-height:1.4;color:var(--light)}
+.count strong{display:block;font-size:22px;color:var(--ink)}
+caption small{font-size:14px;font-weight:500;color:var(--light)}
+.flip{background:#fff4dc;box-shadow:inset 3px 0 #c08026}
+.flip th:first-child{padding-left:10px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:17px;text-align:right;white-space:nowrap}
+caption{text-align:left;font-weight:650;font-size:18px;padding:10px 0 5px}
+th,td{padding:11px 12px;border-bottom:1px solid #dce5e9}
+th:first-child{text-align:left;padding-left:0}
+th:last-child,td:last-child{padding-right:0}
+thead th{color:var(--light);font-size:14px;font-weight:550;border-color:#adc4ce}
+tbody th{font-weight:600}
+.chart{width:36%}
+.bar{display:grid;align-items:center;grid-template-columns:1fr 66px;gap:12px}
+.bar span{height:11px;background:#e7f0f3;min-width:80px}
+.bar i{display:block;background:var(--sea);height:100%}
+.note,figcaption{font-size:15px;line-height:1.5;color:var(--light);margin:2px 0 0;max-width:96ch}
+.less,.more{font-weight:670}
+.less{color:var(--sea)}
+.more{color:var(--hot)}
+figure{margin:24px 0 0}
+figure .scroll{background:#fff;border:1px solid var(--rule);border-radius:8px}
+figure svg{display:block;width:100%;min-width:850px;height:auto}
+figcaption{margin-top:12px}
+footer{color:var(--light);font-size:16px;padding:30px 0 50px}
+footer p{max-width:90ch}
+.controls:has(#flow-0:checked) .entry:not(.flow0),.controls:has(#flow-1:checked) .entry:not(.flow1),
+.controls:has(#flow-2:checked) .entry:not(.flow2),.controls:has(#flow-3:checked) .entry:not(.flow3),
+.controls:has(#rot-0:checked) .entry:not(.rot0),.controls:has(#rot-1:checked) .entry:not(.rot1),
+.controls:has(#rot-2:checked) .entry:not(.rot2),.controls:has(#rot-3:checked) .entry:not(.rot3),
+.controls:has(#force-0:checked) .entry:not(.force0),.controls:has(#force-1:checked) .entry:not(.force1),
+.controls:has(#force-2:checked) .entry:not(.force2),.controls:has(#wet-0:checked) .entry:not(.wet0),
+.controls:has(#wet-1:checked) .entry:not(.wet1),.controls:has(#wet-2:checked) .entry:not(.wet2),
+.controls:has(#wet-3:checked) .entry:not(.wet3),
+.controls:has(#target-0:checked) .target1,.controls:has(#target-1:checked) .target0{display:none}
+@media(max-width:1050px){.controls{grid-template-columns:1fr}.intro{gap:14px}.field{width:190px}.line{gap:15px}}
+@media(max-width:760px){.wrap{padding:0 19px}.intro{padding:22px 0}.field{display:none}.line{gap:12px;flex-wrap:wrap}nav{flex-wrap:wrap;padding:18px 0 14px;gap:10px}nav a{font-size:14px}.panel{padding:18px 13px}.controls{gap:13px}label span{font-size:14px;padding:10px}.note{font-size:14px}.intro p,body{font-size:17px}section{padding:35px 0}th,td{padding:10px}table{font-size:16px}figure svg{min-width:820px}}
+@media screen and (max-width:680px){
+ .panel{padding:16px 12px}.controls{gap:11px}fieldset{width:100%}
+ .options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+ #wave fieldset:first-child .options{grid-template-columns:.76fr 1.2fr 1fr}
+ label span{font-size:14px;display:grid;place-items:center;text-align:center;padding:9px 3px;height:100%;min-height:42px}
+ .entry .scroll{overflow:visible}
+ table,caption,tbody{display:block;width:100%}
+ caption{white-space:normal}
+ thead{position:absolute;overflow:hidden;width:1px;height:1px;clip-path:inset(50%)}
+ tbody tr{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:8px;padding:13px 0;border-top:1px solid var(--rule)}
+ tbody tr:nth-child(even){background:#f5f9fa}
+ tbody th,tbody td{padding:0 2px;text-align:left;white-space:normal;font-size:15px;border:0}
+ tbody th:before,tbody td:before{display:block;font-size:12px;line-height:1.35;color:var(--light);font-weight:500;letter-spacing:-.01em;margin-bottom:1px}
+ tbody th:before{content:"Cells"}
+ #box td:nth-child(2):before{content:"Step"}#box td:nth-child(3):before{content:"Work"}
+ #box td:nth-child(4):before{content:"Particle error"}#box td:nth-child(5):before{content:"Face error"}
+ #box td:nth-child(6):before{content:"Missing cells"}
+ #wave td:nth-child(2):before{content:"Depth"}#wave td:nth-child(3):before{content:"Steps"}
+ #wave td:nth-child(4):before{content:"Original"}#wave td:nth-child(5):before{content:"Half step"}
+ #wave td:nth-child(6):before{content:"Change"}
+ .bar{display:flex;flex-direction:column-reverse;align-items:flex-start;gap:3px;font-weight:650;color:var(--sea)}
+ .bar span{width:100%;min-width:0;height:5px}
+ .entry{padding-bottom:3px}
+ .note{border-top:1px solid var(--rule);padding-top:10px;margin-top:0}
+ figure:before{content:"Scroll sideways to see the complete figure.";display:block;color:var(--light);font-size:14px;margin-bottom:6px}
+}
+@media screen and (max-width:390px){
+ #wave tbody td:nth-child(3){font-size:13px;white-space:nowrap}
+}
+.sample{grid-column:1/-1;border-top:1px solid var(--rule);padding-top:16px}
+#energy h3{font:normal 27px/1.24 Georgia,serif;letter-spacing:-.015em;margin:4px 0 18px}
+.measure{display:grid;grid-template-columns:80px minmax(0,1fr) 84px;align-items:center;gap:16px;padding:6px 0}
+.measure strong{text-align:right}
+.measure .track{height:16px;position:relative;background:#edf1f2}
+.measure i,.measure b{display:block;height:100%}
+.measure b{position:absolute;top:-4px;height:24px;border-right:2px solid #0b2c3d;margin-left:-1px}
+.ideal i{background:#a6b9c5}.prior i{background:#c16236}.new i{background:#007867}
+.readout{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin:23px 0 0;border-top:1px solid var(--rule);padding:18px 0 0}
+.readout dt,.sampleHelp,.thought p{color:var(--light);font-size:15px}
+.readout dd{font-size:22px;margin:3px 0}.readout span{color:var(--hot)}.readout strong{color:#006957}
+.sampleHelp{margin:12px 0 0;max-width:96ch}
+#energy:has(#visc-0:checked) .visc1,#energy:has(#visc-1:checked) .visc0,
+#energy:has(#time-0:checked) .sample:not(.time0),#energy:has(#time-1:checked) .sample:not(.time1),
+#energy:has(#time-2:checked) .sample:not(.time2),#energy:has(#time-3:checked) .sample:not(.time3){display:none}
+.thought{background:#e5f1ef;padding:20px 26px;margin-top:26px;display:grid;grid-template-columns:1fr 1fr;gap:10px 34px;align-items:center;border-radius:8px}
+.thought .options{display:flex}.thought label span{padding:8px 14px;background:white}
+.thought p,.thought dl{margin:0}.thought dt,.thought dd{margin:0}
+.thought .vector{display:grid;grid-template-columns:110px minmax(0,1fr);align-items:center;gap:10px}
+.vector svg{display:block;width:100%;height:28px}
+.thought .parallel,.thought:has(#same:checked) .opposite{display:none}
+.thought:has(#same:checked) span.parallel{display:inline}
+.thought:has(#same:checked) p.parallel{display:block}
+.thought:has(#opposite:checked) .computed{transform:rotate(180deg)}
+@media(max-width:840px){.thought{grid-template-columns:1fr}.thought .example{order:2}.readout{gap:8px}.readout dd{font-size:18px}}
+@media(max-width:680px){
+ #energy .panel fieldset:nth-child(2) .options{grid-template-columns:repeat(4,1fr)}
+ .measure{gap:9px;grid-template-columns:59px minmax(0,1fr) 68px;font-size:15px}.measure .track{height:12px}.measure b{height:20px}
+ .readout{grid-template-columns:1fr;gap:14px}.readout dt{font-size:14px}.readout dd{margin:0}
+ .thought{padding:16px}.thought .vector{grid-template-columns:90px minmax(0,1fr);font-size:15px}.thought .options{display:flex}
+}
+#intervals .sampleHelp{margin-bottom:18px}
+.schedulePanel legend{text-transform:none}
+.schedulePanel{display:flex;flex-wrap:wrap;align-items:start;gap:18px 32px}
+.runSet{flex:1 1 100%;min-width:0;font-variant-numeric:tabular-nums}
+.runSet p{margin:0 0 14px;color:var(--light);font-size:16px}
+.runSet p strong{color:var(--deep)}
+.run{display:grid;grid-template-columns:1fr .58fr 1.75fr;gap:24px;align-items:center;border-top:1px solid var(--rule);padding:13px 0;font-size:17px;line-height:1.32}
+.run>span:nth-child(2){text-align:right}
+.run.head{font-size:14px;color:var(--light);padding:10px 0}
+.run small{display:block;color:var(--light);font-size:14px;margin-top:4px}
+.errorBar{display:grid;grid-template-columns:1fr 70px;gap:12px;align-items:center;text-align:right}
+.errorBar i{height:13px;background:#eaf0f3}
+.errorBar b{background:#007867;display:block;height:100%}
+.errorBar.atFace b{background:#00688b}
+#intervals:has(#cells-0:checked) .grid1,#intervals:has(#cells-1:checked) .grid0,
+#intervals:has(#rate-0:checked) .runSet:not(.rate0),#intervals:has(#rate-1:checked) .runSet:not(.rate1),
+#intervals:has(#rate-2:checked) .runSet:not(.rate2),#intervals:has(#rate-3:checked) .runSet:not(.rate3),
+#intervals:has(#where-0:checked) .atFace,#intervals:has(#where-1:checked) .atMarker{display:none}
+@media(max-width:920px){.run{gap:18px;font-size:16px}.line{flex-wrap:wrap}}
+@media(max-width:680px){.schedulePanel{gap:12px}.run{grid-template-columns:1.24fr .75fr 1fr;gap:9px;font-size:14px}.runSet p{font-size:14px}.run small,.run.head{font-size:12px}.errorBar{grid-template-columns:1fr;gap:6px}.errorBar i{height:8px;order:2}.run.head span:last-child{text-align:right}}
+@media(min-width:380px) and (max-width:680px){.schedulePanel fieldset:nth-child(2) .options{grid-template-columns:repeat(4,1fr)}}
+@media print{body{background:white;font-size:12pt}.wrap{padding:0}nav .line,.field{display:none}header,.brand small,.eyebrow,.intro p{color:#102f41;background:white}.intro{padding:16px 0}section{padding:20px 0}.panel,figure{break-inside:avoid}.panel{padding:12px}.scroll{overflow:visible}figure svg{min-width:0}th,td{padding:7px}table,thead th{font-size:10pt}.bar span{min-width:20px}.controls{grid-template-columns:1fr}.options label:not(:has(input:checked)){display:none}label input:checked + span{background:white;color:#102f41;padding:0}.note,figcaption{font-size:10pt}}
+</style>
+</head>
+<body>
+<header id="top"><div class="wrap">
+<nav aria-label="Contents"><div class="brand">DELUGE <small>Research</small></div><div class="line"><a href="#box">Rotating box</a><a href="#wave">Waves</a><a href="#trial">Trial solver</a><a href="#energy">Energy</a>@@INTERVAL_TAB@@<a href="#sources">Sources</a></div></nav>
+<div class="intro"><div><div class="eyebrow">Fluid simulation &nbsp; / &nbsp; Accuracy study</div>
+<h1>Where do extra steps help?</h1>
+<p>In 9 of 12 whirlpools with jittered particles, halving the step on a 32-cell grid gave lower velocity error than refining to 48 cells. See what happens when the particles start in neat rows.</p></div>
+@@FIELD@@</div>
+</div></header>
+<main class="wrap">
+<section id="box">
+<div class="tag"><span>01</span>Released solver · v1.2.3</div>
+<h2>A whirlpool in a full box</h2>
+<p>We know the correct velocity at every point. A <strong>4% particle error</strong> means the root mean square velocity error is 4% of the reference speed measured the same way. Zero is ideal. Face error checks the grid, including places with no nearby particles.</p>
+<p>The lattice puts particles in regular rows. Each seed gives a repeatable set of small random offsets. With offsets, every halving at 32 cells reduced velocity error. Compared with 32 cells at h/8, the 48-cell runs were better at keeping particles on their original streamlines.</p>
+<div class="panel controls">@@ROTATION@@</div>
+</section>
+<section id="wave">
+<div class="tag"><span>02</span>Released solver · v1.2.3</div>
+<h2>Standing waves in a 1 cm tank</h2>
+<p>We measured the first wave mode at 64 times over a period, repeating each test with the initial velocities reversed. The error is the root mean square difference in height as a percentage of the intended amplitude. Halving the step reduced unwanted motion from rest in all 48 comparisons. Wave heights were less consistent.</p>
+<p>Switch the reference from the small-wave approximation to a calculation that follows the moving surface. The same samples are scored again. With <strong>both forces and seed 42</strong>, watch the highlighted 24-cell run at depth 12. Its tiny lead changes sides. The other 47 rankings hold.</p>
+<div class="panel controls">@@WATER@@
+<p class="note">The second run takes twice as many steps over the same period. Depth is in cells. Change is in percentage points of wave amplitude. <span class="less">Negative values</span> mean less error. <span class="more">Positive values</span> mean more. The two errors are rounded separately.</p></div>
+</section>
+<section id="trial">
+<div class="tag"><span>03</span>Experimental solver</div>
+<h2>What if particles remember the last step?</h2>
+<p>A separate Blood implementation moves particles before computing pressure, uses their history, and fills missing velocities inside the liquid. In a stationary full box it also keeps all interior pressure cells active. We tested that assumption separately at a free surface.</p>
+<p>On 60 reserved rotating cases it reduced both particle and grid velocity error every time. A short 3D vortex test also improved. <strong>A good velocity at the wrong position can still give the wrong path.</strong> We tracked individual particles and separate dye points for about four small orbits.</p>
+<figure><div class="scroll" tabindex="0" aria-label="Velocity errors and long particle paths">@@ACCURACY@@</div><figcaption>Each panel has its own scale. The path comparison uses the long side of the tank as the unit of distance. The passive dye points read the velocity field without changing it.</figcaption></figure>
+<h2>Why the preset stayed the same</h2>
+<p>The trial improved wave height in 19 of 36 comparisons under both references. With gravity and surface tension together the median error rose from 2.23% to 2.52% of amplitude under linear theory. The chart uses that reference. It changes the solver while keeping the step fixed, using a lattice and two jittered layouts with different seeds from the tests above.</p>
+<figure><div class="scroll" tabindex="0" aria-label="Changes in all 36 wave comparisons">@@WAVES@@</div><figcaption>The closed-box result does not cover a breaking surface, moving walls or turbulent flow. These are comparisons against mathematical references. They do not measure agreement with a laboratory.</figcaption></figure>
+</section>
+<section id="energy">
+<div class="tag"><span>04</span>Energy and velocity</div>
+<h2>How much motion should remain?</h2>
+<p>Each marker samples the water’s velocity. Average half the squared speed of these equal-mass markers to estimate kinetic energy per unit mass. Compare it with the starting value. The result tells us how much motion remains. We count motion at marker centres. This leaves out gravitational potential energy and the local rotation and stretching each marker also records.</p>
+<p>With viscosity off, the velocity at each fixed point should stay constant. With viscosity on, the swirl should gradually slow down. The dark tick marks the exact energy target at each time.</p>
+<div class="panel controls">@@ENERGY@@</div>
+<p class="sampleHelp">Each bar shows a percentage of initial kinetic energy on a 0–100% scale. The arrows compare v1.2.3 with the trial solver. Energy error is the absolute gap from the target in percentage points. Each number is a separate median across the same 15 full-tank runs, so the error can differ from the gap between the displayed medians.</p>
+<div class="thought">
+<div><h3>What if the flow runs backwards?</h3>
+<p>Try reversing one marker without changing its speed. The arrows show an example with a speed of one unit.</p></div>
+<fieldset><legend>Marker direction</legend><div class="options"><label><input type="radio" name="direction" id="same"><span>Aligned</span></label><label><input type="radio" name="direction" id="opposite" checked><span>Reversed</span></label></div></fieldset>
+<dl class="example"><div class="vector"><dt>Reference</dt><dd><svg viewBox="0 0 180 28" aria-hidden="true"><path d="M5 14H174M162 4L174 14L162 24" fill="none" stroke="#102f41" stroke-width="4"/></svg></dd></div>
+<div class="vector"><dt>Marker</dt><dd><svg class="computed" viewBox="0 0 180 28" aria-hidden="true"><path d="M5 14H174M162 4L174 14L162 24" fill="none" stroke="#007867" stroke-width="4"/></svg></dd></div></dl>
+<div><strong>Same kinetic energy. <span class="parallel">0%</span><span class="opposite">200%</span> velocity error.</strong>
+<p class="parallel">Both velocities point the same way.</p><p class="opposite">From +1 to −1, the velocity changes by two units. Squaring either speed gives one.</p></div>
+</div>
+</section>
+@@INTERVALS@@
+</main>
+<footer class="wrap" id="sources"><div style="padding:28px 0 36px">
+<p><strong>How to read the measurements</strong></p>
+<p>The grid size is the number of cells along the long side. All tests use APIC with eight markers per initially full cell. Sections 1–4 use fixed intervals. Seed 42 uses the water preset’s placement. Viscosity, gravity, surface tension and pressure tolerances are set for each test. The free-surface solver keeps its original defaults.</p>
+<p>The raw observations, programs and decision rules for the first four sections are in <code>research/vortex</code>. The controls and graphs here work offline.</p>
+<p>For the relation between viscosity and kinetic energy, see <a href="https://math.stanford.edu/~ryzhik/notes-256B-24.pdf#page=28">Stanford’s notes on incompressible flow, §3.4</a>. The earlier 84.57% figure used a separate set of 18 inviscid runs.</p>
+<p>Primary references include the <a href="https://link.springer.com/article/10.1007/s42967-024-00367-0">Taylor–Green velocity solution</a>, <a href="https://ocw.mit.edu/courses/18-357-interfacial-phenomena-fall-2010/229785489c81648500f89044a97c0e51_MIT18_357F10_Lecture19.pdf#page=1">MIT’s linear wave equations</a>, <a href="https://www.cs.ucr.edu/~craigs/papers/2019-mac-apic/paper.pdf#page=16">Ding, Shinar and Schroeder on transfer losses</a> and <a href="https://www.cs.ucr.edu/~craigs/papers/2023-second-order-c/paper.pdf#page=4">Jiang and Schroeder on time integration</a>.</p>
+<p>The nonlinear calculation uses <a href="https://math.berkeley.edu/~wilken/papers/water2.pdf#page=4">Wilkening and Yu’s free-surface equations</a> and <a href="https://math.berkeley.edu/~wilken/papers/afm_dno.pdf#page=6">the potential expansion described by Wilkening and Vasan</a>.</p>
+<a href="#top">Back to the top ↑</a></div></footer>
+</body></html>

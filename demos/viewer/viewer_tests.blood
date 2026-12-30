@@ -17,6 +17,7 @@ test "Deluge Studio renders truecolor half-block canvas and responds to controls
         assert bytes > 0
         assert app.contains("DELUGE STUDIO")
         assert app.contains("Water") && app.contains("AgX")
+        assert app.contains("Preview[v]")
         assert state.frame_w == 80 && state.frame_h > 0
         assert state.frame.pixels.len() == state.frame_w * state.frame_h * 3
         // Layout audit must report zero structural defects.
@@ -64,7 +65,8 @@ test "space steps despite button focus and a same-batch export captures the curr
             { _d,_l,mut _g => {} },
         )
         let start = s.linear.clone()
-        let density = s.surface.density.clone()
+        let .Some(first) = s.view else { assert false; return }
+        let density = first.volume.field.density.clone()
         let key = terminal.Event.Key { code:32,mods:0,kind:terminal.KEY_PRESS }
         let .Some(msg) = studio_event(mut app.rt,key) else { assert false; return }
         assert msg is .Step
@@ -72,15 +74,84 @@ test "space steps despite button focus and a same-batch export captures the curr
         assert s.dirty_render && s.step_count == 2 && !s.playing
         let _ = apply_input(mut s,.CycleMaterial,96,26)
         let _ = apply_input(mut s,.ExportFrame,96,26)
-        assert !s.dirty_render && s.linear != start && s.surface.density != density
+        let .Some(current) = s.view else { assert false; return }
+        assert !s.dirty_render && s.linear != start && current.volume.field.density != density
         let xyz = Vec.new<f32>()
         s.sim.positions(mut xyz)
         let expected = deluge.reconstruct(xyz,s.sim.grid.h,deluge.SurfaceOptions { samples_per_cell:1.25 })?
-        assert expected.density == s.surface.density
-        assert deluge.extract_mesh(s.surface).triangle_count() > 0
+        assert expected.density == current.volume.field.density
+        assert deluge.extract_mesh(current.volume.field).triangle_count() > 0
         let png = optics.png_decode(s.frame.png())?
         assert png.pixels == s.frame.pixels
         let _ = apply_input(mut s,.ExportFrame,80,19)
         assert s.frame_w == 80 && s.frame_h == 30 && !s.dirty_render
+    }
+}
+
+priv fn check_current(s: Studio) fails { deluge.SurfaceError } {
+    let cfg = configuration(s.quality,s.frame_w,s.frame_h)
+    let fresh = cfg.prepare_serial(s.sim.snapshot().xyz,s.sim.grid.h,s.preset.liquid(),
+                                   room(s.azimuth_deg,s.frame_w,s.frame_h),[])?
+    let .Some(view) = s.view else { assert false; return }
+    assert fresh.volume.field.density == view.volume.field.density
+    assert cfg.render_serial(fresh) == s.linear
+    assert optics.develop_with(s.linear,s.frame_w,s.frame_h,s.tonemap).pixels == s.frame.pixels
+}
+
+test "Studio cycles quality on a frozen simulation and reuses only compatible views" {
+    provide { std.tasks.PoolTasks } {
+        let s = Studio.new()
+        let press = terminal.Event.Key { code:118,mods:0,kind:terminal.KEY_PRESS }
+        assert key_to_msg(press) is .Some(.CycleQuality)
+        s.advance(2)
+        let initial = s.sim.save_checkpoint()
+        let modes = [DisplayQuality.Preview,.Fast,.Standard,.Final,.Detail,.Preview]
+        let expected = [1u64,2,2,3,3,4]
+        for i in 0..modes.len() {
+            if i > 0 { assert update(mut s,.CycleQuality) is .Redraw }
+            s.render_frame(35,21)
+            assert s.quality == modes[i] && s.reconstructions == expected[i] && s.exposures == i+1
+            check_current(s)?
+        }
+        assert s.sim.save_checkpoint() == initial
+        let pixels = s.frame.pixels.clone()
+        let linear = s.linear.clone()
+        let _ = update(mut s,.CycleToneMap)
+        s.render_frame(35,21)
+        assert s.linear == linear && s.exposures == 6 && s.frame.pixels != pixels
+        let _ = update(mut s,.OrbitRight)
+        s.render_frame(35,21)
+        assert s.linear != linear && s.exposures == 7
+        let _ = update(mut s,.CycleMaterial)
+        s.render_frame(38,20)
+        assert s.exposures == 8 && s.reconstructions == 4
+        check_current(s)?
+        let _ = update(mut s,.Step)
+        let _ = update(mut s,.CycleToneMap)
+        let _ = apply_input(mut s,.ExportFrame,38,14)
+        assert s.reconstructions == 5 && s.exposures == 9
+        check_current(s)?
+        let _ = update(mut s,.Reset)
+        s.render_frame(38,20)
+        assert s.reconstructions == 6 && s.exposures == 10 && s.step_count == 0
+        check_current(s)?
+    }
+}
+
+// An unchanged surface should survive a camera move without a deep copy.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn keep_scene(mut s: Studio,cfg: optics.RenderSettings,move env: optics.Environment)
+        needs { std.tasks.Tasks } fails { deluge.SurfaceError } {
+    let view = prepared(mut s,cfg,env)?
+    s.view = .Some(view)
+}
+
+test "Studio carries geometry through a camera edit with no allocation or copy" {
+    provide { std.tasks.PoolTasks } {
+        let s = Studio.new()
+        s.render_frame(22,18)
+        let _ = update(mut s,.OrbitLeft)
+        keep_scene(mut s,configuration(s.quality,22,18),room(s.azimuth_deg,22,18))?
+        assert s.reconstructions == 1
     }
 }

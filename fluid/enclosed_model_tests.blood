@@ -1,0 +1,93 @@
+// Missing face velocities near free-slip walls. Apply each transition
+// to the same workspace twice, including growth and shrinkage of holes.
+namespace deluge
+
+@derive(Copy, Eq, Hash)
+priv struct FaceGap {
+    side: u64 = 0
+    location: u64 = 0
+    holes: u64 = 0
+    valid: bool = true
+}
+
+@derive(Copy, Eq)
+priv enum GapAction { Rotate, Move, Resize }
+@derive(Copy)
+priv struct GapModel {}
+
+// A linear ramp away from the selected wall satisfies the discrete
+// equation exactly near each missing face. Its wall-normal value is zero
+// at that wall, and tangential derivatives vanish on all four side walls.
+priv fn recover_ramp(mut s: Solver,mut box: EnclosedFaces,test_case: FaceGap) -> bool {
+    let g = s.grid
+    let strides = [1u64,g.nx,g.slab]
+    let a = test_case.side/2
+    let b = (a+1)%3
+    let c = (a+2)%3
+    let reversed = test_case.side%2 == 1
+    let offset = [1u64,1,2,3][test_case.location]
+    let along = if reversed { 6-offset } else { offset }
+    let across = [0u64,5,3,3][test_case.location]
+    let other = [5u64,3,0,2][test_case.location]
+    let centre = 2*(1+g.nx+g.slab)+along*strides[a]+across*strides[b]+other*strides[c]
+    let second = if across == 5 { centre-strides[b] } else { centre+strides[b] }
+    std.slice.fill(mut s.velocity,0.0)
+    std.slice.fill(mut s.mass,0.0)
+    for i in g.slab..g.size-g.slab {
+        if s.solid[i] != 0 { continue }
+        for d in 0..3u64 {
+            if s.solid[i-strides[d]] != 0 { continue }
+            let f = 3*i+d
+            s.mass[f] = 2.0*FACE_EPSILON
+            let k = (i/strides[d])%g.nx-2
+            s.velocity[f] = if reversed { (6-k).to_f32()*0.125 } else { -k.to_f32()*0.125 }
+        }
+    }
+    let target = s.velocity.clone()
+    if test_case.holes > 0 {
+        s.mass[3*centre+a] = FACE_EPSILON
+        s.velocity[3*centre+a] = 0.0
+    }
+    if test_case.holes > 1 {
+        s.mass[3*second+a] = 0.0
+        s.velocity[3*second+a] = 0.0
+    }
+    extend_enclosed_faces(mut s,mut box)
+    if box.voids.len() != test_case.holes { return false }
+    for i in 0..target.len() {
+        if s.mass[i] > FACE_EPSILON && s.velocity[i] != target[i] { return false }
+        if !(std.f32.abs(s.velocity[i]-target[i]) < 2.0e-7) { return false }
+    }
+    true
+}
+
+impl verify.Model<FaceGap, GapAction> for GapModel {
+    fn init(_m: GapModel,mut out: Vec<FaceGap>) { out.push(FaceGap {}) }
+    fn actions(_m: GapModel,_s: FaceGap,mut out: Vec<GapAction>) {
+        out.push(.Rotate)
+        out.push(.Move)
+        out.push(.Resize)
+    }
+    fn step(_m: GapModel,state: FaceGap,a: GapAction) -> Option<FaceGap> {
+        let next = state
+        match a {
+            .Rotate => { next.side = (state.side+1)%6 },
+            .Move => { next.location = (state.location+1)%4 },
+            .Resize => { next.holes = (state.holes+1)%3 },
+        }
+        let s = Solver.new(Grid.new(6.0,6.0,6.0,1.0),0,Options {})
+        fill_enclosed_cells(mut s)
+        let box = EnclosedFaces { enabled:true }
+        next.valid = recover_ramp(mut s,mut box,state) && recover_ramp(mut s,mut box,next)
+        .Some(next)
+    }
+    fn check(_m: GapModel,state: FaceGap,mut broken: Vec<verify.FailureId>) {
+        if !state.valid { broken.push(verify.FailureId.invariant("face",.Custom("wrong_harmonic_velocity"))) }
+    }
+}
+
+test "verify model: enclosed interpolation preserves supported faces and recovers gaps by walls" {
+    let spec = verify.spec<GapModel, FaceGap, GapAction>(GapModel {})
+    let graph = spec.explore(verify.ExploreOptions { name:"enclosed_faces" })
+    assert graph.is_exhausted() && graph.states_len() == 6*4*3 && graph.generated_edges() == 6*4*3*3
+}

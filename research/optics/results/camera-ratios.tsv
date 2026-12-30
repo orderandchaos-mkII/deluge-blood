@@ -1,0 +1,13 @@
+run	scene	setting	paired_ratio	up_ratio	down_ratio	faster_of_12
+first	break	preview	0.8152	0.8428	0.7929	12
+first	break	standard	1.0034	1.0211	0.9897	5
+first	break	final	0.9723	1.0048	0.9063	7
+first	twist	preview	1.0707	0.9098	1.1342	4
+first	twist	standard	0.9784	1.0219	0.9515	7
+first	twist	final	1.1120	1.1160	1.0598	5
+repeat	break	preview	0.8470	0.8418	0.8498	11
+repeat	break	standard	1.0854	1.0569	1.1031	2
+repeat	break	final	0.9672	0.9672	0.9610	8
+repeat	twist	preview	0.8916	1.0421	0.8726	8
+repeat	twist	standard	1.0624	1.0624	1.0645	3
+repeat	twist	final	1.0155	1.0405	0.9502	6

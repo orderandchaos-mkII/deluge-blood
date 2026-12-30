@@ -1,0 +1,5 @@
+Package {
+    name: "impulse"
+    entry: "impulse.main"
+    deps: [ Dep { name: "deluge", caps: [.Scheduler] } ]
+}

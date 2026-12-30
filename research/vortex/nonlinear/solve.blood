@@ -1,0 +1,109 @@
+namespace surface
+
+priv const WAVE_HEADER: str = "n\thalf_layers\tforce\tseed\tmethod\tlaunch\tsteps\tmarkers\tdt\tomega\tinitial_height\tsample\ttime\theight\tvelocity\tparticle_rms\tpeak_speed\tmax_residual\tpeak_cfl\tinitial_speed\tmin_wet\tmax_wet"
+priv const FORCES: [str;3] = ["gravity","capillary","both"]
+
+priv fn write(root: str,file: str,data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_str(data)
+    std.sys.Fs.write_atomic("$root/$file",bytes)?
+}
+
+priv fn read(lines: [str],index: u64) -> f64 fails { std.Malformed } {
+    let x = std.num.parse_f64(lines[index])?
+    if !std.f64.is_finite(x) { fail std.Malformed { at:index } }
+    x
+}
+
+@derive(Copy)
+priv struct Geometry {
+    n: u64
+    layers: u64
+    force: u64
+    omega: f64
+    end: f64
+    steps: u64
+}
+
+priv struct Target {
+    g: Geometry
+    curve: Trace
+    // Difference from the linear target, in units of amplitude.
+    shift: [f64;2]
+}
+
+priv fn geometry(line: str,n: u64,layers: u64,force: u64) -> Geometry fails { std.Malformed,std.Overflow } {
+    let x = std.text.split(line,"\t")
+    if x.len() != 22 || x[0] != "$n" || x[1] != "$layers" || x[2] != FORCES[force] ||
+        x[3] != "0" || x[4] != "release" || x[5] != "1.0" || x[11] != "64" { fail std.Malformed { at:0 } }
+    let omega = read(x,9)?
+    let steps = std.num.parse_u64(x[6])?
+    let end = read(x,12)?*omega
+    if std.f64.abs(omega-tank(n,layers,force).omega) > 1.0e-10 || steps < 192 || steps%64 != 0 ||
+       std.f64.abs(end-2.0*std.f64.PI) > 1.0e-6 { fail std.Malformed { at:9 } }
+    Geometry { n,layers,force,omega,end,steps }
+}
+
+priv fn solution(g: Geometry,mut checks: str,mut signals: str) -> Target {
+    let b = tank(g.n,g.layers,g.force)
+    let coarse = run(b,12,2048,g.end,AMP)
+    let mid = run(b,20,2048,g.end,AMP)
+    let early = run(b,28,512,g.end,AMP)
+    let late = run(b,28,1024,g.end,AMP)
+    let fine = run(b,28,2048,g.end,AMP)
+    let reverse = run(b,28,2048,g.end,-AMP)
+    let s1 = gap(coarse,mid,1.0)
+    let s2 = gap(mid,fine,1.0)
+    let t1 = gap(early,late,1.0)
+    let t2 = gap(late,fine,1.0)
+    let mirror = gap(fine,reverse,-1.0)
+    for k in 0..2u64 {
+        assert s2[k] < 1.0e-8 && t2[k] < 1.0e-8 && mirror[k] < 1.0e-9
+    }
+    let energy = std.num.max(fine.energy,reverse.energy)
+    let mean = std.num.max(fine.mean,reverse.mean)
+    assert energy < 1.0e-8 && mean < 1.0e-12
+    let key = "${g.n}\t${g.layers}\t${FORCES[g.force]}"
+    let h = 0.0f64
+    let v = 0.0f64
+    for i in 0..64u64 {
+        let time = g.end*(i+1).to_f64()/64.0
+        let (s,c) = std.f64.sin_cos(time)
+        let dh = fine.height[i]-s
+        let dv = fine.velocity[i]-c
+        h += dh*dh
+        v += dv*dv
+        signals.push("$key\t${i+1}\t$time\t$s\t${fine.height[i]}\t$c\t${fine.velocity[i]}\n")
+    }
+    let shift = [std.f64.sqrt(h/64.0),std.f64.sqrt(v/64.0)]
+    checks.push("$key\t${g.omega}\t${g.end}")
+    for k in 0..2u64 {
+        checks.push("\t${s1[k]}\t${s2[k]}\t${t1[k]}\t${t2[k]}\t${mirror[k]}\t${shift[k]}")
+    }
+    checks.push("\t$energy\t$mean\n")
+    Target { g,curve:fine,shift }
+}
+
+priv fn targets(lines: [str],dir: str) -> Vec<Target> needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.Overflow } {
+    if lines.len() != 13825 || lines[0] != WAVE_HEADER { fail std.Malformed { at:0 } }
+    let traces = Vec.new<Target>()
+    let checks = "n\thalf_layers\tforce\tomega\tend_phase"
+    for m in ["height","velocity"] {
+        for label in ["nodes12_20","nodes20_28","steps512_1024","steps1024_2048","mirror","target_rms"] {
+            checks.push("\t${m}_$label")
+        }
+    }
+    checks.push("\tenergy_error\tmean_level\n")
+    let signals = "n\thalf_layers\tforce\tsample\tphase\tlinear_height\tnonlinear_height\tlinear_velocity\tnonlinear_velocity\n"
+    for n in [16u64,24] {
+        for layers in [n,n+1] {
+            for force in 0..3u64 {
+                let g = geometry(lines[64+1152*traces.len()],n,layers,force)?
+                traces.push(solution(g,mut checks,mut signals))
+            }
+        }
+    }
+    write(dir,"resolution.tsv",checks)?
+    write(dir,"signals.tsv",signals)?
+    traces
+}

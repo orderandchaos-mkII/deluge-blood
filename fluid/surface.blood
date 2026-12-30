@@ -111,123 +111,181 @@ priv struct Search {
     warp: f32
 }
 
+@derive(Copy)
+priv struct Moments {
+    w: f32
+    mx: f32
+    my: f32
+    mz: f32
+    xx: f32
+    yy: f32
+    zz: f32
+    xy: f32
+    xz: f32
+    yz: f32
+}
+
+@inline(always)
+priv fn ellipsoid(x: f32,y: f32,z: f32,volume: f32,cfg: Search,m: Moments) -> Kernel {
+    let voxels = cfg.voxels
+    let mean = cfg.mean
+    let floor_z = cfg.floor_z
+    let threshold = cfg.threshold
+    let warp = cfg.warp
+    let support = cfg.radius*voxels
+    let r2 = support*support
+    let w = m.w
+    let mx = m.mx
+    let my = m.my
+    let mz = m.mz
+    let xx = m.xx
+    let yy = m.yy
+    let zz = m.zz
+    let xy = m.xy
+    let xz = m.xz
+    let yz = m.yz
+    // Disconnected markers are rendered as separate moving droplets.
+    if w < threshold {
+        return Kernel { weight:w }
+    }
+    let scale = 1.0 / w
+    mx *= scale
+    my *= scale
+    mz *= scale
+    xx = xx * scale - mx * mx
+    yy = yy * scale - my * my
+    zz = zz * scale - mz * mz
+    xy = xy * scale - mx * my
+    xz = xz * scale - mx * mz
+    yz = yz * scale - my * mz
+    let trace = xx + yy + zz
+    let reg = 0.019 + 0.088 * trace + (1.0 - warp)*trace/3.0
+    xx *= warp
+    yy *= warp
+    zz *= warp
+    xy *= warp
+    xz *= warp
+    yz *= warp
+    xx += reg
+    yy += reg
+    zz += reg
+    let a11 = yy * zz - yz * yz
+    let a22 = xx * zz - xz * xz
+    let a33 = xx * yy - xy * xy
+    let a12 = xz * yz - xy * zz
+    let a13 = xy * yz - xz * yy
+    let a23 = xy * xz - yz * xx
+    let det = xx * a11 + xy * a12 + xz * a13
+    let norm = std.f32.cbrt(det)
+    let factor = norm / (r2 * det)
+    let ax = a11 * factor
+    let ay = a22 * factor
+    let az = a33 * factor
+    let axy = 2.0 * a12 * factor
+    let axz = 2.0 * a13 * factor
+    let ayz = 2.0 * a23 * factor
+    let rx = std.f32.sqrt(r2 * xx / norm)
+    let ry = std.f32.sqrt(r2 * yy / norm)
+    let rz = std.f32.sqrt(r2 * zz / norm)
+    let cx = (x + mean * mx) * voxels
+    let cy = (y + mean * my) * voxels
+    let cz = (z + mean * mz) * voxels
+    // Bridge the wetting film at the foot of the wave. Amplify sparse
+    // sheet contributions gradually so the rim does not pop on/off.
+    let gain = 1.0 + 0.51 * (1.0 - ease((w - 1.35) / 5.6))
+    if z - floor_z < 0.48 {
+        gain *= 1.25
+    }
+    gain *= volume
+    Kernel { cx,cy,cz,rx,ry,rz,ax,ay,az,axy,axz,ayz,gain,weight:w }
+}
+
 @overflow(wrap)
 priv fn fit(ordered: [f32], start: [u32], volumes: [f32], cfg: Search, first: u64, mut result: [Kernel]) {
     let inv = cfg.inv
     let row = cfg.row
     let slab = cfg.slab
-    let voxels = cfg.voxels
-    let radius = cfg.radius
-    let mean = cfg.mean
-    let floor_z = cfg.floor_z
-    let threshold = cfg.threshold
-    let warp = cfg.warp
-    let inv2 = inv * inv
-    let support = radius * voxels
-    let r2 = support * support
-    for index in 0..result.len() {
-        let a = first + index
-        let p = 3 * a
-        let x = ordered[p]
-        let y = ordered[p + 1]
-        let z = ordered[p + 2]
-        let b = bucket(x, y, z, row, slab, inv) - 1 - row - slab
-        let w: f32 = 0.0
-        let mx: f32 = 0.0
-        let my: f32 = 0.0
-        let mz: f32 = 0.0
-        let xx: f32 = 0.0
-        let yy: f32 = 0.0
-        let zz: f32 = 0.0
-        let xy: f32 = 0.0
-        let xz: f32 = 0.0
-        let yz: f32 = 0.0
-        // Three adjacent x bins are a contiguous run.
+    let inv2 = inv*inv
+    let zero = std.simd.f32x4.splat(0.0)
+    let one = std.simd.f32x4.splat(1.0)
+    let factor2 = std.simd.f32x4.splat(inv2)
+    let offset = 0u64
+    // Sorted markers in a bin see the same neighbour ranges. Vectorize
+    // across targets, preserving the addition order within each fit.
+    // Repeat the final target in unused lanes and discard those results.
+    while offset < result.len() {
+        let first_id = first+offset
+        let base = 3*first_id
+        let centre = bucket(ordered[base],ordered[base+1],ordered[base+2],row,slab,inv)
+        let b = centre-1-row-slab
+        let stop = start[centre+1].to_u64()
+        assert stop > first_id
+        let size = std.num.min(4u64,std.num.min(result.len()-offset,stop-first_id))
+        let p1 = base+3*std.num.min(1u64,size-1)
+        let p2 = base+3*std.num.min(2u64,size-1)
+        let p3 = base+3*(size-1)
+        let xs = std.simd.f32x4.from_array([ordered[base],ordered[p1],ordered[p2],ordered[p3]])
+        let ys = std.simd.f32x4.from_array([ordered[base+1],ordered[p1+1],ordered[p2+1],ordered[p3+1]])
+        let zs = std.simd.f32x4.from_array([ordered[base+2],ordered[p1+2],ordered[p2+2],ordered[p3+2]])
+        let v_w = zero
+        let v_mx = zero
+        let v_my = zero
+        let v_mz = zero
+        let v_xx = zero
+        let v_yy = zero
+        let v_zz = zero
+        let v_xy = zero
+        let v_xz = zero
+        let v_yz = zero
         for k in 0..3u64 {
             for j in 0..3u64 {
-                let bin = b + slab * k + row * j
-                for other in start[bin].to_u64()..start[bin + 3].to_u64() {
-                    let o = 3 * other
-                    let dx = ordered[o] - x
-                    let dy = ordered[o + 1] - y
-                    let dz = ordered[o + 2] - z
-                    let q = 1.0 - (dx * dx + dy * dy + dz * dz) * inv2
-                    if q <= 0.0 {
-                        continue
-                    }
-                    let t = q * q
-                    if !volumes.is_empty() { t *= volumes[other] }
-                    let tx = t * dx
-                    let ty = t * dy
-                    let tz = t * dz
-                    w += t
-                    mx += tx
-                    my += ty
-                    mz += tz
-                    xx += tx * dx
-                    yy += ty * dy
-                    zz += tz * dz
-                    xy += tx * dy
-                    xz += tx * dz
-                    yz += ty * dz
+                let bin = b+slab*k+row*j
+                for other in start[bin].to_u64()..start[bin+3].to_u64() {
+                    let o = 3*other
+                    let dx = std.simd.f32x4.splat(ordered[o])-xs
+                    let dy = std.simd.f32x4.splat(ordered[o+1])-ys
+                    let dz = std.simd.f32x4.splat(ordered[o+2])-zs
+                    let q = one-(dx*dx+dy*dy+dz*dz)*factor2
+                    if std.simd.boolx4.bitmask(q > zero) == 0 { continue }
+                    let active = std.simd.f32x4.max(q,zero)
+                    let t = active*active
+                    if !volumes.is_empty() { t *= std.simd.f32x4.splat(volumes[other]) }
+                    let tx = t*dx
+                    let ty = t*dy
+                    let tz = t*dz
+                    v_w += t
+                    v_mx += tx
+                    v_my += ty
+                    v_mz += tz
+                    v_xx += tx*dx
+                    v_yy += ty*dy
+                    v_zz += tz*dz
+                    v_xy += tx*dy
+                    v_xz += tx*dz
+                    v_yz += ty*dz
                 }
             }
         }
-        result[index].weight = w
-        // Disconnected markers are rendered as separate moving droplets.
-        if w < threshold {
-            continue
+        for lane in 0..size {
+            let index = offset+lane
+            let a = first+index
+            let x = ordered[3*a]
+            let y = ordered[3*a+1]
+            let z = ordered[3*a+2]
+            let w = std.simd.f32x4.lane(v_w,lane)
+            let mx = std.simd.f32x4.lane(v_mx,lane)
+            let my = std.simd.f32x4.lane(v_my,lane)
+            let mz = std.simd.f32x4.lane(v_mz,lane)
+            let xx = std.simd.f32x4.lane(v_xx,lane)
+            let yy = std.simd.f32x4.lane(v_yy,lane)
+            let zz = std.simd.f32x4.lane(v_zz,lane)
+            let xy = std.simd.f32x4.lane(v_xy,lane)
+            let xz = std.simd.f32x4.lane(v_xz,lane)
+            let yz = std.simd.f32x4.lane(v_yz,lane)
+            let volume = if volumes.is_empty() { 1.0f32 } else { volumes[a] }
+            result[index] = ellipsoid(x,y,z,volume,cfg,Moments { w,mx,my,mz,xx,yy,zz,xy,xz,yz })
         }
-        let scale = 1.0 / w
-        mx *= scale
-        my *= scale
-        mz *= scale
-        xx = xx * scale - mx * mx
-        yy = yy * scale - my * my
-        zz = zz * scale - mz * mz
-        xy = xy * scale - mx * my
-        xz = xz * scale - mx * mz
-        yz = yz * scale - my * mz
-        let trace = xx + yy + zz
-        let reg = 0.019 + 0.088 * trace + (1.0 - warp)*trace/3.0
-        xx *= warp
-        yy *= warp
-        zz *= warp
-        xy *= warp
-        xz *= warp
-        yz *= warp
-        xx += reg
-        yy += reg
-        zz += reg
-        let a11 = yy * zz - yz * yz
-        let a22 = xx * zz - xz * xz
-        let a33 = xx * yy - xy * xy
-        let a12 = xz * yz - xy * zz
-        let a13 = xy * yz - xz * yy
-        let a23 = xy * xz - yz * xx
-        let det = xx * a11 + xy * a12 + xz * a13
-        let norm = std.f32.cbrt(det)
-        let factor = norm / (r2 * det)
-        let ax = a11 * factor
-        let ay = a22 * factor
-        let az = a33 * factor
-        let axy = 2.0 * a12 * factor
-        let axz = 2.0 * a13 * factor
-        let ayz = 2.0 * a23 * factor
-        let rx = std.f32.sqrt(r2 * xx / norm)
-        let ry = std.f32.sqrt(r2 * yy / norm)
-        let rz = std.f32.sqrt(r2 * zz / norm)
-        let cx = (x + mean * mx) * voxels
-        let cy = (y + mean * my) * voxels
-        let cz = (z + mean * mz) * voxels
-        // Bridge the wetting film at the foot of the wave. Amplify sparse
-        // sheet contributions gradually so the rim does not pop on/off.
-        let gain = 1.0 + 0.51 * (1.0 - ease((w - 1.35) / 5.6))
-        if z - floor_z < 0.48 {
-            gain *= 1.25
-        }
-        if !volumes.is_empty() { gain *= volumes[a] }
-        result[index] = Kernel { cx,cy,cz,rx,ry,rz,ax,ay,az,axy,axz,ayz,gain,weight:w }
+        offset += size
     }
 }
 

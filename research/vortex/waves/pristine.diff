@@ -1,0 +1,18 @@
+--- a/waves/main.blood
++++ b/waves/main.blood
+@@ -71,3 +71 @@
+-    let history = method == "history"
+-    let order = if history { deluge.Schedule.History } else { deluge.Schedule.Release }
+-    if history { opt.probe = .Laplace }
++    assert method == "release"
+@@ -92 +89,0 @@
+-    let trial = deluge.VortexTrial.new()
+@@ -102 +99 @@
+-        trial.advance(mut s,dt,order)
++        s.step(dt)
+@@ -107 +104 @@
+-        cfl = std.num.max(cfl,std.num.max(speed*dt/g.h,trial.peak_move))
++        cfl = std.num.max(cfl,speed*dt/g.h)
+@@ -132 +129 @@
+-    if method != "release" && method != "history" { fail std.Malformed { at:4 } }
++    if method != "release" { fail std.Malformed { at:4 } }

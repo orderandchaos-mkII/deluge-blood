@@ -1,0 +1,225 @@
+// Independent reduction of the public API measurements. Neither the
+// reference values copied into its driver nor its summaries are inputs.
+namespace balance
+
+priv const LIQUIDS: [str;5] = ["capillary","water","rel","abs","both"]
+priv const FACE_SEEDS: [u64;10] = [0,42,11817853,15097351,19285459,24742831,29312923,34916111,41592043,53492093]
+priv const FACE_ID: str = "n\thalf_layers\tmode\tcells\tliquid"
+priv const FACE_VALUES: str = "seed\tmarkers\tdt\treference\tplus\tminus\tzero\todd\teven\tdifference\tover_01\tover_05\tupper_plus\tupper_minus\tupper_zero\tchanged\tpeak\tmax_iterations\tresidual"
+priv const FACE_GROUP: str = "lattice\tseed42\tminimum\tmedian\tmaximum\tmedian_abs_gap\tover_01\tover_05\tchanged_sets"
+priv const TOLERANCES: str = "setting\tlayout\tfill\tmode\tpairs\tcloser\tsame\tfarther\tmove_over_01\tmove_over_05\tcloser_over_05\tfarther_over_05\tmedian_error_default\tmedian_error_trial\tmax_iterations\n"
+
+priv fn face_order(controls: bool) -> Order {
+    let o = Order { header:"$FACE_ID\t$FACE_VALUES" }
+    for n in [32u64,48] {
+        for j in [1u64,5] {
+            for depth in [n,n+1] {
+                let markers = n*n*depth
+                for cells in ["0.03125","0.0625"] {
+                    for k in 0..LIQUIDS.len() {
+                        if (k >= 2) != controls { continue }
+                        let prefix = "$n\t$depth\t$j\t$cells\t${LIQUIDS[k]}"
+                        for seed in FACE_SEEDS { o.keys.push("$prefix\t$seed\t$markers") }
+                    }
+                }
+            }
+        }
+    }
+    o
+}
+
+priv fn overlap(t: Table,n: u64,mode: u64,gain: f64) {
+    let hits = 0u64
+    for i in 0..t.rows.len() {
+        if index(t,i,"n") == n && index(t,i,"mode") == mode &&
+           index(t,i,"map") == 1 && get(t,i,"cells") == 0.03125 {
+            assert abs(gain-get(t,i,"face")) <= 0.00001
+            hits += 1
+        }
+    }
+    assert hits == 1
+}
+
+priv fn check_face(t: Table,i: u64,lattice: f64) {
+    let n = index(t,i,"n")
+    let j = get(t,i,"mode")
+    let layers = index(t,i,"half_layers")
+    let water = index(t,i,"liquid") > 0
+    let h = 0.01/n.to_f64()
+    let a = h*get(t,i,"cells")
+    let dt = 0.2*std.f64.sqrt(h*h*h/(2.0*std.f64.PI*0.0000728))
+    let k = std.f64.PI*j/0.01
+    let g = if water { 9.81f64 } else { 0.0f64 }
+    // Independently evaluate the height factor with nonpositive exponents.
+    let x = 0.005*k
+    let d = 0.5*layers.to_f64()*h*k
+    let f = std.f64.exp(x-d)*(1.0-std.f64.exp(-2.0*x))/(1.0+std.f64.exp(-2.0*d))
+    let v = dt*a*k*(g+0.0000728*k*k)*f
+    assert abs(get(t,i,"dt")/dt-1.0) < 1.0e-6 && abs(get(t,i,"reference")/v-1.0) < 1.0e-6
+    let p = get(t,i,"plus")
+    let m = get(t,i,"minus")
+    let odd = get(t,i,"odd")
+    assert close(0.5*(p-m),odd) && close(0.5*(p+m),get(t,i,"even"))
+    let diff = odd-lattice
+    assert close(get(t,i,"difference"),diff)
+    assert index(t,i,"over_01") == (if abs(diff) > 0.01 { 1u64 } else { 0u64 })
+    assert index(t,i,"over_05") == (if abs(diff) > 0.05 { 1u64 } else { 0u64 })
+    let u = index(t,i,"upper_plus")
+    let w = index(t,i,"upper_minus")
+    let z = index(t,i,"upper_zero")
+    let r = index(t,i,"changed")
+    let limit = if layers == n { 0u64 } else { n*n/4 }
+    assert u <= limit && w <= limit && z <= limit && r <= limit
+    assert u+w >= r && (u+w-r)%2 == 0 && u+w+r <= 2*limit && u+r >= w && w+r >= u
+    assert get(t,i,"peak") >= 0.0 && get(t,i,"residual") >= 0.0
+    let it = index(t,i,"max_iterations")
+    assert (water && it < 60) || (!water && it <= 160)
+}
+
+priv fn face_report(t: Table,base: Table,extra: Table) -> str {
+    let out = "$FACE_ID\t$FACE_GROUP\n"
+    for group in 0..t.rows.len()/10 {
+        let start = group*10
+        let n = index(t,start,"n")
+        let mode = index(t,start,"mode")
+        let depth = index(t,start,"half_layers")
+        let cells = get(t,start,"cells")
+        let liquid = LIQUIDS[index(t,start,"liquid")]
+        let regular = get(t,start,"odd")
+        let preset = get(t,start+1,"odd")
+        if liquid == "capillary" && cells == 0.03125 && depth == n {
+            if mode == 1 { overlap(base,n,mode,regular) }
+            else { overlap(extra,n,mode,regular) }
+        }
+        let odd = Vec.new<f64>()
+        let gaps = Vec.new<f64>()
+        let one = 0u64
+        let five = 0u64
+        let changed = 0u64
+        for i in start..start+10 {
+            check_face(t,i,regular)
+            if i < start+2 { continue }
+            let v = get(t,i,"odd")
+            odd.push(v)
+            gaps.push(abs(v-regular))
+            one += index(t,i,"over_01")
+            five += index(t,i,"over_05")
+            if index(t,i,"changed") > 0 { changed += 1 }
+        }
+        let s = spread(mut odd)
+        let d = spread(mut gaps)
+        out.push("$n\t$depth\t$mode\t$cells\t$liquid\t$regular\t$preset\t${s.lo}\t${s.mid}\t${s.hi}\t${d.mid}\t$one\t$five\t$changed\n")
+    }
+    out
+}
+
+// Per 20 planned cases (10 capillary, 10 water), the controls repeat
+// the water block three times, with the relative, absolute or both
+// tolerances changed. Keep every other setting paired, including sign.
+priv fn water_row(i: u64) -> u64 { 20*(i/30)+10+i%10 }
+
+priv fn sensitivity(mut out: str,t: Table,u: Table,trial: u64,layout: str,fill: str,mode: u64) {
+    let a = Vec.new<f64>()
+    let b = Vec.new<f64>()
+    let closer = 0u64
+    let worse = 0u64
+    let one = 0u64
+    let five = 0u64
+    let up = 0u64
+    let down = 0u64
+    let it = 0u64
+    for i in 0..u.rows.len() {
+        if index(u,i,"liquid") != trial { continue }
+        let j = water_row(i)
+        let seed = index(u,i,"seed")
+        if layout != "all" {
+            let id = if seed == 0 { "lattice" } else if seed == 42 { "seed42" } else { "fresh" }
+            let half = index(u,i,"n") < index(u,i,"half_layers")
+            if id != layout || index(u,i,"mode") != mode || (fill == "half") != half { continue }
+        }
+        for name in ["n","half_layers","mode","cells","seed","markers","dt","reference","upper_plus","upper_minus","upper_zero","changed"] {
+            assert get(t,j,name) == get(u,i,name)
+        }
+        let x = get(t,j,"odd")
+        let y = get(u,i,"odd")
+        a.push(abs(x-1.0))
+        b.push(abs(y-1.0))
+        if abs(y-1.0) < abs(x-1.0) { closer += 1 }
+        if abs(y-1.0) > abs(x-1.0) { worse += 1 }
+        if abs(y-x) > 0.01 { one += 1 }
+        if abs(y-x) > 0.05 {
+            five += 1
+            if abs(y-1.0) > abs(x-1.0) { up += 1 }
+            if abs(y-1.0) < abs(x-1.0) { down += 1 }
+        }
+        it = std.num.max(it,index(u,i,"max_iterations"))
+    }
+    let n = a.len()
+    assert n == (if layout == "all" { 160u64 } else if layout == "fresh" { 32u64 } else { 4u64 })
+    let same = n-closer-worse
+    let av = spread(mut a)
+    let bv = spread(mut b)
+    let label = if mode == 0 { "all" } else { "$mode" }
+    out.push("${LIQUIDS[trial]}\t$layout\t$fill\t$label\t$n\t$closer\t$same\t$worse\t$one\t$five\t$down\t$up\t${av.mid}\t${bv.mid}\t$it\n")
+}
+
+// Summarize the fresh-seed comparisons by waterline. The "planned"
+// rows combine the original capillary and water groups only.
+priv fn pooled(mut out: str,t: Table,k: u64,half: bool,mode: u64) {
+    let gap = Vec.new<f64>()
+    let changed = 0u64
+    let one = 0u64
+    let five = 0u64
+    for i in 0..t.rows.len() {
+        if i%10 < 2 || (k < LIQUIDS.len() && index(t,i,"liquid") != k) { continue }
+        if index(t,i,"mode") != mode || (index(t,i,"n") < index(t,i,"half_layers")) != half { continue }
+        gap.push(abs(get(t,i,"difference")))
+        one += index(t,i,"over_01")
+        five += index(t,i,"over_05")
+        if index(t,i,"changed") > 0 { changed += 1 }
+    }
+    let n = gap.len()
+    assert n == (if k == LIQUIDS.len() { 64u64 } else { 32u64 })
+    let d = spread(mut gap)
+    let name = if k == LIQUIDS.len() { "planned" } else { LIQUIDS[k] }
+    let fill = if half { "half" } else { "full" }
+    out.push("$name\t$fill\t$mode\t$n\t${d.lo}\t${d.mid}\t${d.hi}\t$one\t$five\t$changed\n")
+}
+
+priv fn study_faces(root: str,out: str) needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed } {
+    let base = load(root,"impulse-base",impulse_order(false))?
+    let extra = load(root,"impulse-modes",impulse_order(true))?
+    let t = load(root,"cases",face_order(false))?
+    let u = load(root,"controls",face_order(true))?
+    write(out,"groups.tsv",face_report(t,base,extra))?
+    write(out,"settings.tsv",face_report(u,base,extra))?
+    let by_fill = "liquid\tfill\tmode\tpairs\tmin_abs_gap\tmedian_abs_gap\tmax_abs_gap\tover_01\tover_05\tchanged_sets\n"
+    for half in [false,true] {
+        for mode in [1u64,5] {
+            pooled(mut by_fill,t,LIQUIDS.len(),half,mode)
+            for k in 0..2u64 { pooled(mut by_fill,t,k,half,mode) }
+            for k in 2..5u64 { pooled(mut by_fill,u,k,half,mode) }
+        }
+    }
+    write(out,"pooled.tsv",by_fill)?
+    let rows = TOLERANCES.clone()
+    for k in 2..5u64 {
+        sensitivity(mut rows,t,u,k,"all","all",0)
+        for layout in ["lattice","seed42","fresh"] {
+            for fill in ["full","half"] {
+                for mode in [1u64,5] { sensitivity(mut rows,t,u,k,layout,fill,mode) }
+            }
+        }
+    }
+    write(out,"sensitivity.tsv",rows)?
+}
+
+test "public face tests match signs, seeds and the water control block" {
+    let a = face_order(false)
+    let b = face_order(true)
+    assert a.keys.len() == 320 && b.keys.len() == 480
+    assert water_row(0) == 10 && water_row(19) == 19 && water_row(20) == 10
+    assert water_row(30) == 30 && water_row(479) == 319
+    assert a.keys[10] == "32\t32\t1\t0.03125\twater\t0\t32768"
+    assert b.keys[479] == "48\t49\t5\t0.0625\tboth\t53492093\t112896"
+}

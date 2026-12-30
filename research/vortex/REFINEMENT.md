@@ -1,0 +1,5 @@
+# What happens with more cells?
+
+A follow-up using the same frozen time integrator, trilinear APIC, pressure and extension rules. Up to 64 cells across the long side, velocity error generally decreased with resolution for the selected method in the one-roll example. Released APIC was sensitive to the regular lattice. Continue those series to 80 and 96, one lattice run and one run with stratified seed 93871 at each size. Use a fixed step h/4, end time 2 and the same four observation times. Use a pristine client for the released solver and the trial client for the unchanged candidate. Compare marker and grid accuracy, sampled kinetic energy and pressure coverage. Use the higher resolutions to look for failures and diminishing returns. This extends a known example. It is not a fresh test of the choice of algorithm or a convergence proof.
+
+Record peak memory for each process if available. Each process includes the diagnostic arrays, compiler runtime and CLI. Use the platform's peak resident set size, in bytes on macOS. These jobs can overlap with other runs and are unsuitable for comparing wall times.

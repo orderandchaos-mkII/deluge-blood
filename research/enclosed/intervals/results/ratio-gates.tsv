@@ -1,0 +1,9 @@
+ratio	schedule	both_lower	worst_group_median	pass
+3:1	block_sl	18	1.131366735	false
+3:1	block_ls	18	1.115577006	false
+3:1	alt_sl	24	0.598976813	true
+3:1	alt_ls	24	0.607631612	true
+5:3	block_sl	18	1.120738319	false
+5:3	block_ls	18	1.113012794	false
+5:3	alt_sl	24	0.708068485	true
+5:3	alt_ls	24	0.721367078	true

@@ -1,0 +1,72 @@
+// Experimental traversal of complete tiles. Only built in a scratch copy.
+namespace optics
+
+@overflow(wrap)
+priv fn fill_rectangles<T: Texture + std.Shareable>(viewer: View,drops: SprayIndex,fi: FoamIndex,
+                                                    settings: Exposure,shader: T,mut out: AovBuffers,
+                                                    mut batch: Vec<PixelAov>) needs { std.tasks.Tasks } {
+    let cam = viewer.scene.projection.lens
+    let scale = viewer.scene.projection.frame_width/settings.width.to_f32()
+    let dy = viewer.scene.projection.frame_height/settings.height.to_f32()
+    let dof = settings.aperture_radius > 0.0
+    let clear = PixelAov { beauty:ZERO,albedo:ZERO,normal:ZERO,depth:viewer.scene.far_clip,variance:0.0,sample_count:0 }
+    let n = settings.width*settings.height
+    assert settings.width%16 == 0 && settings.height%8 == 0 && CAMERA_RUN == 128 && AOV_BATCH%128 == 0
+    let across = settings.width/16
+    let capacity = std.num.min(n,AOV_BATCH)
+    if batch.len() < capacity {
+        batch.reserve(capacity-batch.len())
+        while batch.len() < capacity { batch.push(clear) }
+    }
+    let first = 0u64
+    while first < n {
+        let base = first
+        let size = std.num.min(n-base,capacity)
+        std.tasks.par_for_chunks_mut(mut batch.slice_mut(0,size),CAMERA_RUN) { k,mut part =>
+            if std.tasks.scope_cancelled() { std.slice.fill(mut part,clear) }
+            else {
+                let tile = base/CAMERA_RUN+k
+                let x = (tile%across)*16
+                let y = (tile/across)*8
+                for j in 0..part.len() {
+                    part[j] = trace_pixel_aov(viewer,drops,fi,settings,cam,scale,dy,dof,
+                                              x+j%16,y+j/16,shader)
+                }
+            }
+        }
+        for k in 0..size/CAMERA_RUN {
+            let tile = base/CAMERA_RUN+k
+            let x = (tile%across)*16
+            let y = (tile/across)*8
+            for v in 0..8u64 {
+                let offset = (y+v)*settings.width+x
+                for u in 0..16u64 { store_aov(mut out,offset+u,batch[CAMERA_RUN*k+v*16+u]) }
+            }
+        }
+        first += size
+    }
+}
+
+@overflow(wrap)
+priv fn View.tiles_with<T: Texture + std.Shareable>(viewer: View, settings: Exposure, shader: T) -> AovBuffers needs { std.tasks.Tasks } {
+    assert (try settings.validate()).is_ok() && (try viewer.validate()).is_ok()
+    if std.tasks.scope_cancelled() { return empty_aovs(settings.width,settings.height,viewer.scene.far_clip) }
+    if std.tasks.Tasks.width() < 2 || settings.width * settings.height < 4096 {
+        return viewer.expose_aov_serial_with(settings, shader)
+    }
+    let drops = spray_index(viewer.drops, viewer.scene.projection, settings)
+    let fi = build_foam_index(viewer.foam, viewer.volume.field.dx * 2.0)
+    let out = empty_aovs(settings.width,settings.height,viewer.scene.far_clip)
+    let batch = Vec.new<PixelAov>()
+    fill_rectangles(viewer,drops,fi,settings,shader,mut out,mut batch)
+    out
+}
+
+pub fn RenderSettings.render_tiles_with<T: Texture + std.Shareable>(settings: RenderSettings,view: View,shader: T)
+    -> Vec<f32> needs { std.tasks.Tasks } {
+    if settings.denoise_passes == 0 { return view.expose_with(settings.exposure,shader) }
+    let aovs = view.tiles_with(settings.exposure,shader)
+    let filter = WaveletScratch {}
+    filter_capture(settings,mut aovs,mut filter)
+    aovs.beauty
+}

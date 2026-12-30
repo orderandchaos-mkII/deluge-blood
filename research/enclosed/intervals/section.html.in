@@ -1,0 +1,11 @@
+<section id="intervals">
+<div class="tag"><span>05</span>Changing the time step</div>
+<h2>What happens when the time step changes?</h2>
+<p>Try 32 cells and viscosity 1/256. Blocks starting with short steps bring the energy much closer to its target. Yet the velocity error gets worse. Switch between markers and grid faces to check both measurements.</p>
+<p>Deluge v1.3.0 includes the full-box method as <code>EnclosedFlow</code>. It reproduced the earlier rotating-tank measurements. Each run below covers two seconds in a full tank. Fixed keeps one interval throughout. The other schedules split their steps equally between 50% and 150% of that interval. Blocks switch every eight steps. Alternate switches every step. Each switch resets the solver’s velocity history.</p>
+<div class="panel schedulePanel">@@SCHEDULES@@</div>
+<p class="sampleHelp">The bars span 0 to 12% relative velocity error. Shorter is better. Energy left is the fraction of the starting kinetic energy at marker centres. Each number is a median across three layouts of a horizontal roll. These are separate runs from the 15-case comparison above.</p>
+<p>Alternating intervals increased both velocity errors in all 24 comparisons with fixed steps, in either order. At the highest viscosity, blocks improved both errors on both grids. This test changes the interval and the history together. It cannot tell how much of the difference each caused.</p>
+<p>We then kept the interval fixed and forced a restart at every step. This alone raised both velocity errors in all 24 cases. In another test, keeping history with adjusted weights helped on alternating steps but made the blocks worse at the highest viscosity. That trial stayed out of the library.</p>
+<p class="sampleHelp">The horizontal roll follows <a href="https://web.stanford.edu/group/tfsa/TF_reports/TF-026_Lowery.pdf#page=70">Lowery and Reynolds, §4.2.3</a> over half a wavelength with free-slip walls. See <code>research/enclosed/intervals</code> for the measurements.</p>
+</section>

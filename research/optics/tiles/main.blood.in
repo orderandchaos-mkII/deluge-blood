@@ -1,0 +1,52 @@
+namespace shoot
+
+priv fn expose(view: optics.View,config: optics.RenderSettings,tiled: bool)
+        -> (u64,Vec<f32>) needs { std.sys.Clock,std.tasks.Tasks } {
+    let watch = std.time.Timer.start()
+    let image = if tiled { config.render_tiles_with(view,Backdrop {}) }
+                else { config.render_parallel_with(view,Backdrop {}) }
+    let elapsed = watch.elapsed_ns()
+    (elapsed,image)
+}
+
+priv fn two_orders(src: str,shot: str,k: u64,mode: str)
+        needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks,std.sys.Stdio }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError } {
+    let (h,xyz) = coordinates("$src/$shot-$k.xyz")?
+    let cfg = parameters(640,shot,k,mode)?
+    let view = cfg.prepare(xyz,h,liquid(shot),studio(shot),[])?
+    let workers = std.tasks.Tasks.width()
+    let check = 0u32
+    for i in 0..3u64 {
+        let tile_first = if shot == "break" { i%2 == 0 } else { i%2 == 1 }
+        let (a,x) = expose(view,cfg,tile_first)
+        let (b,y) = expose(view,cfg,!tile_first)
+        let code = optics.encode_pfm(x,640,400)
+        assert code == optics.encode_pfm(y,640,400)
+        let crc = std.hash.crc32(code)
+        if i == 0 { check = crc; continue }
+        assert check == crc
+        let order = if tile_first { "tile" } else { "row" }
+        let row = if tile_first { b } else { a }
+        let tile = if tile_first { a } else { b }
+        std.sys.Stdio.write_out("$shot\t$k\t$mode\t$order\t$workers\t$row\t$tile\t$crc\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError } {
+    let args = std.os.args()
+    if args.len() != 2 || (args[1] != "screen" && args[1] != "check") { fail std.Malformed { at:0 } }
+    std.sys.Stdio.write_out("scene\tframe\tsetting\tfirst\tworkers\trow_ns\ttile_ns\tcrc_pfm\n")?
+    provide { std.tasks.PoolTasks } {
+        for shot in ["break","twist"] {
+            if args[1] == "screen" {
+                for k in [0u64,2,4] { two_orders(args[0],shot,k,"standard")? }
+            } else {
+                for mode in ["fast","standard","final","detail"] {
+                    for k in [1u64,3,5] { two_orders(args[0],shot,k,mode)? }
+                }
+            }
+        }
+    }
+}

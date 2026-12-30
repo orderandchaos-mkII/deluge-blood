@@ -1,0 +1,11 @@
+stage	scene	setting	pow_filter_ms	square_filter_ms	trace_ratio	filter_ratio	filter_wins	camera_ratio	camera_wins	pass
+screen	break	standard	133.9008	72.2151	0.9809	0.5272	6	0.8839	5	true
+screen	twist	standard	132.8590	79.4505	1.0383	0.6316	6	0.9194	5	true
+check	break	fast	68.8369	37.4347	1.0151	0.5380	6	0.9223	6	true
+check	break	standard	135.5374	68.1193	1.0492	0.4900	6	0.9362	4	true
+check	break	final	197.1419	86.5665	0.9407	0.4065	6	0.8917	4	true
+check	break	detail	68.3059	37.5138	1.0058	0.5331	6	0.9986	3	true
+check	twist	fast	62.4250	36.4264	1.0074	0.5372	6	0.8432	6	true
+check	twist	standard	114.5306	69.6356	0.9976	0.5650	6	0.8988	6	true
+check	twist	final	200.8463	106.3057	1.0323	0.5359	6	0.9648	5	true
+check	twist	detail	61.3112	33.5551	0.9471	0.5477	6	0.9397	5	true

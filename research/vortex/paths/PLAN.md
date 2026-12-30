@@ -1,0 +1,9 @@
+# Does a marker arrive where it should?
+
+This follow-up starts after the early three-dimensional check. It uses the original steady analytic whirlpool for four times the original duration and the same two methods. The candidate remains frozen. Streamline labels cannot see motion along a streamline, so a particle can orbit at the wrong rate while keeping its label.
+
+Compare 16, 32 and 48 cells on the wide side, on a regular lattice and with stratified seeds 67121 and 232939. Keep dt = h/4 and track all velocity and energy errors at half-time intervals through model time 8. For a small orbit near the centre the period tends to 2. Outer orbits are slower. Confirm all identities stay present and ordered. Count cells without a marker centre independently of the pressure mask. An empty sample cell need not mean an empty volume.
+
+Before evolving, select 1,009 persistent indices by taking the midpoint of each of 1,009 equal bins in the particle array, rounded down. Compare three-dimensional positions with independent double precision trajectories integrated in the exact field by the classical fourth-order Runge–Kutta method. The x position stays constant in the reference. Integrate each half interval in 64 and 128 substeps, and report the largest difference between the two reference positions. Require agreement within 10⁻⁶ tank widths throughout. Check a known separatrix and a stationary point independently. Never use a reference to update a particle. At times 2 and 8 report both RMS and worst displacement from the reference in units of the wide side, alongside velocity, energy and coverage. Include regressions and absolute errors even if large improvements are observed.
+
+The nine pairs explore long-time drift. They use different jitter seeds from the development and confirmation sets, but repeat the resolution and lattice controls. They cannot serve as a second independent selection study.

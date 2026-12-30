@@ -1,0 +1,57 @@
+namespace shoot
+
+// Measure tracing and filtering separately. Use the same camera code and
+// the normal render path's two-pass spatial filter on the same geometry.
+priv fn photo(view: optics.View,cfg: optics.RenderSettings,square: bool)
+        -> (u64,u64,Vec<f32>) needs { std.sys.Clock,std.tasks.Tasks } {
+    let clock = std.time.Timer.start()
+    let a = view.expose_aov_with(cfg.exposure,Backdrop {})
+    let rays = clock.elapsed_ns()
+    optics.filter_trial(cfg,mut a,square)
+    let total = clock.elapsed_ns()
+    (rays,total,a.beauty)
+}
+
+priv fn compare(root: str,shot: str,k: u64,width: u64,mode: str)
+        needs { std.sys.Fs,std.sys.Clock,std.tasks.Tasks,std.sys.Stdio }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError } {
+    let (h,xyz) = coordinates("$root/frames/$shot-$k.xyz")?
+    let cfg = parameters(width,shot,k,mode)?
+    let view = cfg.prepare(xyz,h,liquid(shot),studio(shot),[])?
+    let workers = std.tasks.Tasks.width()
+    let ref_bytes = std.sys.Fs.read("$root/pictures/current/$shot-$k-$width-$mode.pfm")?
+    let crc = std.hash.crc32(ref_bytes)
+    for rep in 0..3u64 {
+        let sq = if shot == "break" { rep%2 == 0 } else { rep%2 == 1 }
+        let (ra,ta,x) = photo(view,cfg,sq)
+        let (rb,tb,y) = photo(view,cfg,!sq)
+        assert ref_bytes == optics.encode_pfm(x,width,cfg.exposure.height)
+        assert ref_bytes == optics.encode_pfm(y,width,cfg.exposure.height)
+        let order = if sq { "square" } else { "pow" }
+        let (r0,t0,r1,t1) = if sq { (rb,tb,ra,ta) } else { (ra,ta,rb,tb) }
+        std.sys.Stdio.write_out("$shot\t$k\t$mode\t$rep\t$order\t$workers\t$r0\t${t0-r0}\t$t0\t$r1\t${t1-r1}\t$t1\t$crc\n")?
+    }
+}
+
+pub fn main() needs { std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio }
+        fails { std.sys.IoError,std.Malformed,deluge.SurfaceError } {
+    let args = std.os.args()
+    if args.len() != 2 { fail std.Malformed { at:0 } }
+    std.sys.Stdio.write_out("scene\tframe\tsetting\trep\tfirst\tworkers\tpow_trace_ns\tpow_filter_ns\tpow_camera_ns\tsquare_trace_ns\tsquare_filter_ns\tsquare_camera_ns\tcrc_pfm\n")?
+    provide { std.tasks.PoolTasks } {
+        for shot in ["break","twist"] {
+            match args[1] {
+                "preflight" => { compare(args[0],shot,0,240,"standard")? }
+                "screen" => {
+                    for k in [0u64,2,4] { compare(args[0],shot,k,640,"standard")? }
+                }
+                "check" => {
+                    for mode in ["fast","standard","final","detail"] {
+                        for k in [1u64,3,5] { compare(args[0],shot,k,640,mode)? }
+                    }
+                }
+                _ => { fail std.Malformed { at:1 } }
+            }
+        }
+    }
+}

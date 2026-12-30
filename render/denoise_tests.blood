@@ -167,3 +167,19 @@ test "temporal history rejects invalid old or current hit depths and can run at 
     assert out == raw
     for age in h.age { assert age == 1 }
 }
+
+test "normal weights preserve the general power function and custom exponents" {
+    for exponent in [1.0f32,2.5,16.0,31.999,32.0,32.001,64.0] {
+        for x in [0.0f32,0.01,0.03125,0.0388,0.05,0.25,0.5,0.96,0.99,0.9999,1.0] {
+            assert std.f32.to_bits(normal_weight(x,exponent)) == std.f32.to_bits(std.f32.pow(x,exponent))
+        }
+    }
+    // Sample adjacent floats near zero weight, near alignment and at
+    // intermediate angles. Compare bits so that subnormal values count.
+    for base in [0x3d1ef000u32,0x3eb00000,0x3f600000,0x3f7ff000] {
+        for i in 0..4096u64 {
+            let x = std.f32.from_bits(base+i.to_u32())
+            assert std.f32.to_bits(normal_weight(x,32.0)) == std.f32.to_bits(std.f32.pow(x,32.0))
+        }
+    }
+}

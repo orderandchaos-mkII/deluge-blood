@@ -14,7 +14,7 @@ Deluge simulates 3D liquids in [Blood](https://blood-lang.org/). [Optics](render
 
 The elevator film opens on a brass dial and follows the wave all the way to the lens. The separate [technical reel](demos/README.md#showreel) shows surface tension, buoyancy, viscosity, two liquids, whitewater, caustics, tone mapping and denoising. Both films were rendered with v1.1.0 and run at 1080p and 24 fps with chapter marks and optional English visual descriptions.
 
-[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [API](API.md) · [Surface balance](docs/BALANCE.md) · [Wave accuracy](docs/ACCURACY.md) · [Wave damping](docs/DAMPING.md) · [Filtered FLIP](docs/TRANSFER.md) · [Wave stability](docs/STABILITY.md) · [Free surfaces](docs/FREE_SURFACE.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
+[Install](#getting-started) · [Simulate](#use-the-solver-independently) · [Render](#render-a-particle-cloud) · [Presets](#control-cost-and-appearance) · [Render comparisons](research/optics/README.md) · [API](API.md) · [Surface balance](docs/BALANCE.md) · [Wave accuracy](docs/ACCURACY.md) · [Wave damping](docs/DAMPING.md) · [Filtered FLIP](docs/TRANSFER.md) · [Wave stability](docs/STABILITY.md) · [Free surfaces](docs/FREE_SURFACE.md) · [Research audit](docs/AUDIT.md) · [Validation](#3-validation-against-a-collapsing-column) · [Changes](CHANGELOG.md) · [License](#license)
 
 | Clear water | Amber liquid | Thick black oil |
 | :---: | :---: | :---: |
@@ -30,8 +30,8 @@ Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22) 
 Inside an existing Blood package, add `deluge` first. Add `optics` if you need the renderer. Give your package the `.Scheduler` capability if it has an explicit capability list. Rendering to a file also needs `.Fs`.
 
 ```sh
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.3 --name=deluge --path=fluid --caps=Scheduler
-blood pkg add github:orderandchaos-mkII/deluge-blood@v1.2.3 --name=optics --path=render --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.3.0 --name=deluge --path=fluid --caps=Scheduler
+blood pkg add github:orderandchaos-mkII/deluge-blood@v1.3.0 --name=optics --path=render --caps=Scheduler
 blood pkg lock
 ```
 
@@ -39,12 +39,14 @@ You can also add these dependencies to `package.blood` and run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.3", path: "fluid" }, caps: [.Scheduler] }
-    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.2.3", path: "render" }, caps: [.Scheduler] }
+    Dep { name: "deluge", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.3.0", path: "fluid" }, caps: [.Scheduler] }
+    Dep { name: "optics", source: .Git { url: "https://github.com/orderandchaos-mkII/deluge-blood.git", tag: "v1.3.0", path: "render" }, caps: [.Scheduler] }
 ]
 ```
 
-The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/deluge-blood-1.2.3.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
+The [standalone ZIP](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/deluge-blood-1.3.0.zip) includes both libraries, their tests, a locked workspace and the [compiler launcher](tools/blood). The launcher uses the installed compiler. On Apple Silicon with Apple Clang 16 it substitutes Darwin’s stack probe in a temporary LLVM module. Run these checks in the extracted directory or the full checkout.
+
+**Offline guides** &nbsp; [Compare render settings](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-Optics.html) · [Inspect a moving tank](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-Aquarium.html) · [Explore velocity and energy](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-Vortex-Accuracy.html) · [Measure wave height](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-Wave-Diagnostics.html). Download a guide and open it in a browser.
 
 ```sh
 tools/blood pkg fetch
@@ -54,7 +56,7 @@ tools/blood test --engine native
 
 All source files in [fluid](fluid/) and [render](render/) are Blood. [GitHub Linguist](https://github.com/github-linguist/linguist/blob/main/lib/linguist/languages.yml) currently omits `.blood` from its language statistics. The full repository also includes [demos](demos/README.md), shell scripts, a [Python binding](extras/cabi/deluge.py) and an [Objective-C test host](extras/gpu/metal_host.m) for [Metal shaders](extras/gpu/).
 
-Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test the workspace, numerical benchmarks, [standing-wave analysis](research/damping/README.md), [surface study](research/balance/README.md), standalone archive, README examples and bindings. The checks also use `gzip`, `shasum` or `sha256sum`, `zip`, `unzip` and Python 3 for the optional SDK test. The [Blood model checks](docs/TRANSFER.md#model-checking) cover filter workspaces, [boundary updates and marker metadata](docs/STABILITY.md#model-checking) and [pressure assembly at the waterline](fluid/centre_model_tests.blood). The [transfer study](docs/TRANSFER.md) and [audit](docs/AUDIT.md) give numerical results and limits.
+Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test the workspace, numerical benchmarks, [standing-wave analysis](research/damping/README.md), [surface study](research/balance/README.md), [dam-break scores](research/column/README.md), [still-water and capillary measurements](research/water/README.md), [vortex and particle tracking study](research/vortex/README.md), [wave comparisons](research/wave-components/README.md), [render measurements](research/optics/README.md), standalone archive, README examples and bindings. The checks also use `gzip`, `shasum` or `sha256sum`, `zip`, `unzip` and Python 3 for the optional SDK test. The [Blood model checks](docs/TRANSFER.md#model-checking) cover filter workspaces, [boundary updates and marker metadata](docs/STABILITY.md#model-checking), [pressure assembly at the waterline](fluid/centre_model_tests.blood) and [velocity extension in full tanks](fluid/enclosed_model_tests.blood). The [transfer study](docs/TRANSFER.md) and [audit](docs/AUDIT.md) give numerical results and limits.
 
 ## 1. Library packages
 
@@ -62,7 +64,7 @@ Run [`tools/verify-release.sh`](tools/verify-release.sh) from its root to test t
 | --- | --- |
 | [`deluge`](fluid/) | PIC, FLIP and APIC transfers on a 3D staggered grid, pressure projection, viscosity and surface tension. Includes moving bodies, multiphase flow, secondary particles, mesh extraction and restart files. |
 | [`optics`](render/) | Particle surfaces, dielectric ray tracing, HDR environments, floor lighting, caustics, foam, camera guides, denoising and PNG or PFM output. Depends on `deluge` for geometry and math. |
-| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/Deluge-WebGPU.html). |
+| [`deluge.gpu`](extras/gpu/) | Optional WebGPU and Metal preview shaders, buffer layouts and a browser snapshot exporter. [Download the interactive WebGPU example](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-WebGPU.html). |
 | [`deluge.cabi`](extras/cabi/) | Optional Blood entry points for native and Wasm hosts. Blood emits the C11 header. A Python `ctypes` wrapper is included. |
 
 ### Use the solver independently
@@ -143,6 +145,8 @@ The serial `step` call mutates only the solver. For parallel execution call `wat
 
 Use `solver.seed` for custom marker regions with spatially varying velocities and `grid.voxelize` for static obstacle predicates. A rectangular [inflow](fluid/boundary.blood) accepts any of the six domain faces. Clear the previous fluxes with `solver.clear_boundary()` before calling each source’s `emit_checked(mut solver, speed, dt)?` once per substep. Retain the source between calls so fractional flow carries forward. For manual injection, pair `solver.prescribe_checked(face, u, v, inward)?` with marker insertion. Prescriptions persist until cleared. Repeated writes to a face cell update its speed in place. Coordinates are zero-based interior cell indices along the two remaining axes in x, y, z order. Positive velocity points inward.
 
+For a **completely full box** with fixed, free-slip walls, use [`EnclosedFlow`](API.md#fully-filled-tanks). It keeps the velocity history of each marker. The [replay](research/enclosed/README.md) measures the difference on rotating flows. Keep using `Solver` for splashes, waves and moving objects.
+
 ### Render a particle cloud
 
 Copy `render/` alongside `fluid/`. Set the workspace members to `["fluid", "render", "tank"]`. Update `tank/package.blood` with the dependencies and file capability.
@@ -196,15 +200,23 @@ Use `solver.snapshot()` for full-precision positions or fill a reusable `Vec<f32
 
 Choose an editable [preset](render/settings.blood). Width and height must be positive, with at most 268,435,456 pixels. Call `settings.exposure.validate()?` and `view.validate()?` before exposing user-supplied settings. Plan the memory for the scene, image and filter buffers separately.
 
-| Preset | Samples per cell edge | Voxel cap | Rays per pixel | Noise limit | Interfaces | Filter passes |
+| Preset | Samples per cell edge | Voxel cap | Camera samples per pixel | Noise limit | Interfaces | Filter passes |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `.Preview` | 1 | 32 million | 1 | Off | 4 | 0 |
+| `RenderSettings.fast(w,h)` | 2 | 128 million | 2 | Off | 10 | 1 |
 | `.Standard` | 2 | 128 million | 4–8 | 0.025 | 10 | 2 |
 | `.Final` | 3 | 512 million | 8–24 | 0.008 | 16 | 3 |
+| `RenderSettings.detail(w,h)` | 3 | 512 million | 16–64 | 0.006 | 16 | 1 |
+
+**Fast and Detail are new in v1.3.0.** Use Fast to frame a shot on the Standard surface. Try Detail for close-ups on the Final surface. In [two 640 × 400 shots](research/optics/weights/README.md#time-to-a-png) on an M2 Max, Fast saved 42.6% and 51.2% of frame time versus Standard. [Displayed RGB error](research/optics/README.md#measured-at-640--400) rose by 0.81–1.91 levels on an 8-bit scale. Detail took 2.19× and 2.37× Final and reduced the error by 48–49% against a higher-sample reference. Timings are medians of paired ratios through PNG encoding. They exclude simulation and disk writes. Press `v` in the [viewer](demos/README.md#interactive-terminal-viewer) to compare settings without advancing the simulation.
+
+For motion, [compare the glass tank](research/optics/motion/README.md). Both water and camera move across 12 frames. Fast saved 29.6% of the paired frame time versus Standard at 320 × 200. Detail reduced mean displayed error from 2.29 to 0.91 levels versus Final. The offline viewer includes slow playback, magnification and a choice of three timing sessions.
+
+To [preview the final silhouette](API.md#preview-a-final-surface), prepare Detail once and reduce just the image size and sample count. For a sequence, reuse an [`optics.RenderWorkspace`](render/workspace.blood) and call `settings.render_png_parallel(mut work, view, .AgX)?` inside a task provider. The [materials demo](demos/materials/main.blood) also shows the custom texture variant.
 
 - **Geometry** — Increasing `surface.samples_per_cell` from 2 to 4 needs roughly eight times as many voxels. Set `surface.smoothing` to 0–32 for optional curvature smoothing. Use `deluge.plan_surface(xyz, h, settings.surface)?` to inspect `voxels()` and `work_bytes()`. The `surface.memory_limit` budget covers estimated reconstruction storage, including smoothing scratch.
 - **Sampling** — `exposure.samples` sets the maximum. Every four rays, starting at or above `min_samples`, the sampler checks each linear RGB channel’s estimated standard error. Set `noise_limit` to zero to use every ray. Use `render_serial` or `render_parallel` to include the preset’s spatial filter. Calling `view.expose` returns the raw exposure.
-- **Lighting** — `transport.interfaces` and `cutoff` bound transmission. Standard and Final enable spray and an incident-light grid. Set `scatter` to `.None` to skip that grid. The [camera](render/camera.blood) takes a world-space eye, target and up vector. Focal length and principal point use projection pixels. `scene.far_clip` limits each ray segment in metres.
+- **Lighting** — `transport.interfaces` and `cutoff` bound transmission. Standard and Final, including their Fast and Detail variants, enable spray and an incident-light grid. Set `scatter` to `.None` to skip that grid. The [camera](render/camera.blood) takes a world-space eye, target and up vector. Focal length and principal point use projection pixels. `scene.far_clip` limits each ray segment in metres.
 - **Material** — `Liquid.from_linear_transmission(rgb, depth)?` takes linear fractions from 0 to 1 measured through a thickness in metres. Edit `ior`, `roughness` and `return_color` independently. Use [`Pigment.from_particles`](render/pigment.blood) for spatially varying transmission.
 - **Sequences** — Reuse a [`RenderWorkspace`](render/workspace.blood) and `View` with `refresh_serial` or `refresh_parallel`. Refresh replaces the field and clears per-frame effects. Restore pigment, drops, foam and lighting maps before exposure. After `settings.render_png_serial(mut rws, view, .AgX)?` the byte stream is in `rws.png_bytes`. [Tests](render/workspace_tests.blood) check for zero Blood heap allocations and buffer copies on the warmed serial path at sufficient capacity.
 - **Output** — Use [`develop_with`](render/tonemap.blood) or `develop_16` for display images and `encode_pfm` for a linear floating-point master. [`extract_mesh`](fluid/mesh.blood) exports indexed marching tetrahedra. [DLG frames](fluid/frames.blood) retain quantized positions. [WET files](fluid/wet_cache.blood) store coating and airborne droplets. [Interpolation](fluid/interpolate.blood) assumes append-only primary markers and increasing spray IDs. Use a [checkpoint](fluid/checkpoint.blood) to restart a simulation.
@@ -243,7 +255,9 @@ This implementation estimates volume fractions from deposited marker weights, us
 
 #### Wave timing and amplitude
 
-[Surface balance in v1.2.3](docs/BALANCE.md) explains why a level pool could accelerate sideways when the waterline crossed a pressure sample. Across 2,064 tests the worst horizontal face speed in the surface layer fell from 50% of a gravity step to less than three millionths. Rotating the wave and its particles together also resolved most of an apparent directional difference. Mirrored starting positions reduced amplitude error in 81 of 96 comparisons and increased timing error in 86. The seeding options stay unchanged. [Illustrated report](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/Deluge-Surface-Balance.pdf) · [Study archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/Deluge-v1.2.3-Surface-Balance.zip)
+[Surface balance in v1.2.3](docs/BALANCE.md) explains why a level pool could accelerate sideways when the waterline crossed a pressure sample. Across 2,064 tests the worst horizontal face speed in the surface layer fell from 50% of a gravity step to less than three millionths. The [median over those cases](research/balance/results/summary.tsv) was unchanged. Rotating the wave and its particles together also resolved most of an apparent directional difference. Mirrored starting positions reduced amplitude error in 81 of 96 comparisons and increased timing error in 86. The seeding options stay unchanged. [Illustrated report](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/Deluge-Surface-Balance.pdf) · [Study archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.3/Deluge-v1.2.3-Surface-Balance.zip)
+
+A [follow-up on still water and surface tension](research/water/README.md) found that adjusting the initial particles reduced median RMS speed by 26% and 33% at two depths. We rejected the adjustment because it made some waves less accurate. In a separate first-step test, the solver applied only 46.22% of the ideal pressure jump for the fifth mode on a 32-cell regular grid. The [calculation](research/water/impulse/README.md) predicted 46.24% for that case. At the [first expected crossing](research/water/public/CROSSING.md), about half the initial displacement remained in two runs of that wave. A [separate first-step test](research/water/public/README.md) measured sensitivity to waterline height and pressure tolerance.
 
 With `ghost_surface` enabled, Deluge [reconstructs the liquid level](docs/ACCURACY.md#estimating-a-level-from-moving-markers) from adjacent marker volumes and smooths along connected surface columns. The [pressure filter](docs/ACCURACY.md#why-a-pressure-filter-changes-the-period) compensates for part of the long-wave delay introduced by the grid and marker transfers. Near air, small volume errors produce smaller position corrections.
 
@@ -255,7 +269,7 @@ The [standing-wave study](docs/DAMPING.md) tests how marker placement affects th
 
 * **Start with APIC** for the water preset. Across [18 longer runs](docs/ACCURACY.md#gravity-waves) all three transfers improved in phase. Final amplitude error fell in five of six APIC cases, two of six fully filtered FLIP cases and three of six 98% FLIP cases.
 * **Check peak speeds** with [FLIP and subcell pressure](docs/ACCURACY.md#fast-particles-with-flip). At 32 cells, unfiltered 100% FLIP reached 7.09 times the reference surface speed in a gravity wave. A 98% blend reached 1.30 in the same window. The full velocity fit can overshoot the target amplitude. [Capillary waves](docs/ACCURACY.md#waves-with-surface-tension) have different tradeoffs.
-* **Check marker placement** when refining the grid. In a [full rotating tank](docs/ACCURACY.md#rotating-tank) a regular lattice developed gaps even when particles followed the analytic flow. Stratified sampling improved pressure coverage in that test.
+* **Check marker placement** when refining the grid. In a [full rotating tank](docs/ACCURACY.md#rotating-tank) a regular lattice developed gaps even when particles followed the analytic flow. Stratified sampling improved pressure coverage in that test. A [follow-up study](research/vortex/README.md) found lower velocity error in full tanks but higher errors in some wave heights. The new [full-tank API](API.md#fully-filled-tanks) keeps this assumption separate. [Tests of the individual changes](research/wave-components/README.md) explain why the water preset retains its existing step.
 
 Download the [offline comparison](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Comparison.html) to explore the wave and column runs and compare 30 splash renders. The [measurement archive](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.2.1/Deluge-v1.2.1-Measurements.zip) includes the CSVs, Blood programs, alternative methods and model-checking counterexamples. See the earlier studies on [transfer](docs/TRANSFER.md), [wave stability](docs/STABILITY.md) and [free surfaces](docs/FREE_SURFACE.md).
 
@@ -317,7 +331,9 @@ The inviscid control’s final height was 6.60% low with APIC and 6.55% low with
 
 In the [serial wave tests](docs/ACCURACY.md#cost-of-the-velocity-fit) on an Apple M2 Max, fully filtered FLIP used **10.8–11.1% less median CPU time** in v1.2.1 than in v1.2.0. APIC and unfiltered FLIP used 0.4–1.2% more. At 100% FLIP, enabling the fit still added 38.6–39.4% at the two grid sizes. These timings cover simulation and diagnostics. Rendering is separate.
 
-[Particle transfers](fluid/concurrency_tests.blood) preserve the order of contributions to a given face across worker counts. Parallel work includes particle updates, grid operations, reconstruction, irradiance and tiled exposure. The checks compare serial and pooled results within a build. Floating-point results may vary by compiler, hardware and particle order.
+In [two render sequences](research/optics/README.md#what-changed-at-the-same-settings), Preview, Standard and Final matched v1.2.3 byte for byte in both linear RGB and PNG across 72 paired renders. In a [separate timing run](research/optics/weights/README.md#comparing-with-v123) at 640 × 400, 70 of 72 repeated comparisons of those settings favoured v1.3.0. In the separate 1920 × 1200 run before the filter change, six more pairs matched and peak process memory fell by 24–44%. [Orbiting a paused shot](research/optics/orbit/README.md) can skip surface reconstruction entirely.
+
+[Particle transfers](fluid/concurrency_tests.blood) preserve the order of contributions to a given face across worker counts. Parallel work includes particle updates, grid operations, reconstruction, irradiance and camera exposure in runs of 128 pixels. The checks compare serial and pooled results within a build. Floating-point results may vary by compiler, hardware and particle order. For a reproducible shot, [keep one compiler version](research/optics/versions/README.md) throughout.
 
 For the water image above, switching from Preview to Final grew the density field from **520,905 to 12,398,265 voxels** at the same 640 × 400 output size. The solver still took 126 steps. If the field is too large, reduce `samples_per_cell`. If reflections look noisy, increase the ray budget. [Render the materials study](demos/README.md#materials) to see separate times for the solve, view construction and tracing.
 
