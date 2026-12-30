@@ -177,9 +177,9 @@ tools/blood build drops.main --opt 3 -o .work/drops/measure
 
 ## Elevator
 
-The published elevator film, stills and technical showreel use v1.1.0. New renders use the current solver. The default output names include v1.3.0 so you can keep both sets.
+The published elevator footage, stills and technical showreel use v1.1.0. The v1.3.0 edit corrects the film title, chapter and captions while preserving the shot and soundtrack. New renders use the current solver. Set `OUTPUT` to a fresh path when keeping a downloaded film beside your own edit.
 
-[*The Shinning Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.1.0/Deluge-v1.1.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
+[*The Shining Elevator*](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-v1.3.0-Elevator.mp4) opens with a four-second silent title. The brass dial turns and the doors open onto a 24-second slow-motion shot. The solver moves the chair about a pivot. Spray hits the walls and leaves a film. The render measures the wave’s approach to the camera to time the final wash. The default set uses [procedural architecture and materials](elevator/lobby.blood). The release uses a local background plate and a recording supplied for the elevator sequence. The source plate and audio tracks stay outside the repository. To project your own plate, place it at `demos/elevator/reference/01.png`.
 
 ![The geometric set in four stages, from the empty brass and enamel lobby through the incoming wave and spray](elevator/lobby.jpg)
 

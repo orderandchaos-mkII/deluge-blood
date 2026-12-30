@@ -31,7 +31,7 @@ center() {
 }
 
 if [ "$edit" != studies ]; then
-    mask elevator 1920x1080 "$(center "$serif" 'THE SHINNING ELEVATOR' 111 453),$(center "$label" 'D E L U G E    /    W R I T T E N   I N   B L O O D' 36 708)"
+    mask elevator 1920x1080 "$(center "$serif" 'THE SHINING ELEVATOR' 111 453),$(center "$label" 'D E L U G E    /    W R I T T E N   I N   B L O O D' 36 708)"
 fi
 if [ "$edit" = elevator ]; then exit 0; fi
 mask intro 1920x1080 "$(center "$sans" 'DELUGE  +  OPTICS' 143 277),$(center "$label" 'F L U I D   S I M U L A T I O N   I N   B L O O D' 40 543)"

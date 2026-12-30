@@ -2,6 +2,7 @@
 
 ## v1.3.0 (2026-12-30)
 
+- Correct the title card, chapter, captions and metadata for [The Shining Elevator](https://github.com/orderandchaos-mkII/deluge-blood/releases/download/v1.3.0/Deluge-v1.3.0-Elevator.mp4). The original 24-second shot and audio are unchanged.
 - Add [Fast and Detail](README.md#control-cost-and-appearance) for framing a shot and resolving fine reflections. The existing Preview, Standard and Final settings keep their defaults. Press `v` in the [terminal viewer](demos/README.md#interactive-terminal-viewer) to compare exposures.
 - Batch surface fits and volume estimates, reuse [camera and filter storage](API.md#reusable-animation-buffers) for linear RGB and PNG output, and skip unused work on visibility rays. The [render study](research/optics/README.md) records image differences, frame times, memory use and the limits of each comparison.
 - Speed up the [normal weight](research/optics/weights/README.md) in both spatial filters. Preserve the general power function for custom exponents. Compare three timing sessions on the same images in the offline viewers.
